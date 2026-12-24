@@ -1,0 +1,53 @@
+// beanlens가 쓰는 초기화 스크립트. 프로젝트 파일은 고치지 않는다.
+// 값은 환경 변수로만 받으므로 이 파일의 내용은 늘 같다.
+def value = { String k -> System.getenv('BEANLENS_' + k) ?: null }
+def list = { String k -> value(k) == null ? [] : value(k).split('\u0001', -1) as List<String> }
+def clean = { Map<String, Object> env ->
+    env.findAll { !it.key.startsWith('BEANLENS_') || it.key == 'BEANLENS_JOB' }
+}
+def mainClassName = value('MAIN')
+def moduleDir = value('MODULE')
+def debug = value('DEBUG')
+
+if (mainClassName && moduleDir) {
+    def wanted = new File(moduleDir).canonicalFile
+    allprojects { p ->
+        if (p.projectDir.canonicalFile != wanted) return
+        p.afterEvaluate {
+            def sets = p.extensions.findByName('sourceSets') ?: (p.hasProperty('sourceSets') ? p.sourceSets : null)
+            if (sets == null) return
+            p.tasks.create('beanlensRun', JavaExec) { t ->
+                t.classpath = sets.getByName(value('SOURCES') ?: 'main').runtimeClasspath
+                // `mainClass`는 6.4부터 있다.
+                if (t.hasProperty('mainClass')) t.mainClass.set(mainClassName) else t.main = mainClassName
+                t.jvmArgs list('JVM')
+                if (debug) t.jvmArgs debug
+                t.args list('ARGS')
+                t.workingDir = new File(value('CWD') ?: moduleDir)
+                if (value('JAVA')) t.executable = value('JAVA')
+                t.environment = clean(t.environment)
+                t.standardInput = System.in
+            }
+        }
+    }
+} else if (debug) {
+    // 사용자가 고른 작업에만 디버거를 붙인다. 코드 생성 같은 다른 JavaExec는 그대로 둔다.
+    def asked = gradle.startParameter.taskNames.collect { it.tokenize(':') }.findAll { it }.collect { it.last() }
+    allprojects { p ->
+        p.tasks.withType(JavaExec).all { t ->
+            if (asked.contains(t.name)) {
+                t.jvmArgs debug
+                t.environment = clean(t.environment)
+            }
+        }
+        p.tasks.withType(Test).all { t ->
+            t.jvmArgs debug
+            t.maxParallelForks = 1
+            t.outputs.upToDateWhen { false }
+            t.environment = clean(t.environment)
+        }
+    }
+}
+if (value('TEST_JVM')) {
+    allprojects { p -> p.tasks.withType(Test).all { t -> t.jvmArgs list('TEST_JVM') } }
+}

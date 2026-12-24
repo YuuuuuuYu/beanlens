@@ -1,0 +1,261 @@
+//! 실행 구성. IntelliJ·Eclipse의 설정과 소스에서 찾아 하나의 모양으로 만든다.
+//!
+//! 읽기만 하고 아무것도 실행하지 않는다. 실행할 명령은 [`plan`]이 만든다.
+
+mod eclipse;
+mod intellij;
+mod launch;
+mod xml;
+
+pub use launch::{Launch, PlanError, Step, error, note, plan};
+
+use crate::facts::SourceFacts;
+use crate::index::Index;
+use crate::parse::config;
+use crate::project::{FileData, Project, module_of};
+use std::path::{Path, PathBuf};
+
+/// 어디에서 온 구성인가
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    IntelliJ,
+    Eclipse,
+    /// 소스에서 찾은 main 클래스
+    Source,
+}
+
+impl Origin {
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            Origin::IntelliJ => Some("IntelliJ"),
+            Origin::Eclipse => Some("Eclipse"),
+            Origin::Source => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunConfig {
+    pub name: String,
+    pub origin: Origin,
+    pub kind: RunKind,
+    /// 값에는 비밀번호가 들어 있을 수 있다. 화면이나 파일에 적지 않는다
+    pub env: Vec<(String, String)>,
+    pub cwd: Option<PathBuf>,
+    pub notes: Vec<RunNote>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RunKind {
+    Main(MainClass),
+    Gradle {
+        tasks: Vec<String>,
+    },
+    Maven {
+        goals: Vec<String>,
+    },
+    Test {
+        select: TestSelect,
+        vm: Vec<String>,
+    },
+    /// 떠 있는 JVM에 디버거를 붙인다
+    Attach {
+        host: String,
+        port: u16,
+    },
+    /// 옮길 수 없는 종류. 원래 종류의 이름을 담는다
+    Unsupported(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MainClass {
+    /// JVM이 쓰는 이름. 중첩 클래스는 `$`로 잇는다
+    pub class: String,
+    pub vm: Vec<String>,
+    pub args: Vec<String>,
+    /// 쓸 JDK의 폴더
+    pub java_home: Option<PathBuf>,
+    pub boot: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TestSelect {
+    Class(Vec<String>),
+    Method { class: String, method: String },
+    Package(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunNote {
+    /// 이 프로그램에서는 알 수 없는 변수
+    UnknownVariable(String),
+    /// 이름만 적힌 JDK라 찾을 수 없다. 지금 환경의 JDK를 쓴다
+    NamedJdk(String),
+    /// Gradle·Maven 자신에게 주는 VM 옵션
+    BuildToolVmOptions,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RunConfigs {
+    pub configs: Vec<RunConfig>,
+    /// IDE에서 마지막으로 골라 둔 구성
+    pub selected: Option<usize>,
+}
+
+/// 구성을 모두 찾는다. 읽을 수 없는 파일은 건너뛴다.
+pub fn find(p: &Project, ix: &Index) -> RunConfigs {
+    let (mut configs, selected) = intellij::read(&p.root);
+    configs.extend(eclipse::read(p));
+    let selected = selected.and_then(|(kind, name)| {
+        let hit = |c: &RunConfig| c.origin == Origin::IntelliJ && c.name == name;
+        // `Spring Boot.shop`처럼 종류가 앞에 붙는다. 이름이 겹치면 종류까지 본다.
+        let same_kind = |c: &RunConfig| match &c.kind {
+            RunKind::Main(m) => (kind == "Spring Boot") == m.boot,
+            RunKind::Gradle { .. } => kind == "Gradle",
+            RunKind::Maven { .. } => kind == "Maven",
+            RunKind::Test { .. } => kind == "JUnit",
+            _ => false,
+        };
+        configs.iter().position(|c| hit(c) && same_kind(c)).or_else(|| configs.iter().position(hit))
+    });
+    for class in boot_mains(ix) {
+        let known = configs.iter().any(|c| matches!(&c.kind, RunKind::Main(m) if m.class == class));
+        if !known {
+            let simple = class.rsplit(['.', '$']).next().unwrap_or(&class);
+            configs.push(RunConfig {
+                name: simple.strip_suffix("Kt").unwrap_or(simple).to_string(),
+                origin: Origin::Source,
+                kind: RunKind::Main(MainClass { class, boot: true, ..Default::default() }),
+                env: vec![],
+                cwd: None,
+                notes: vec![],
+            });
+        }
+    }
+    let selected = selected
+        .or_else(|| configs.iter().position(|c| matches!(&c.kind, RunKind::Main(m) if m.boot)))
+        .or_else(|| configs.iter().position(|c| !matches!(c.kind, RunKind::Unsupported(_))));
+    RunConfigs { configs, selected }
+}
+
+/// `@SpringBootApplication`이 붙은 타입의 main. Kotlin은 파일의 최상위 `main`일 수 있다.
+fn boot_mains(ix: &Index) -> Vec<String> {
+    let mut out = vec![];
+    for (t, node) in ix.types.iter().enumerate() {
+        if ix.annotated(t, "SpringBootApplication") || ix.annotated(t, "EnableAutoConfiguration") {
+            let s = ix.src(node.file);
+            let name = &ix.ty(t).name;
+            let main = s.types.iter().find(|x| {
+                let own = x.name == *name || x.name == format!("{name}.Companion");
+                (own || x.name.ends_with("Kt")) && x.methods.iter().any(|m| m.name == "main" && m.has_body)
+            });
+            if let Some(m) = main {
+                out.push(jvm_name(s, m.name.trim_end_matches(".Companion")));
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn jvm_name(s: &SourceFacts, ty: &str) -> String {
+    let ty = ty.replace('.', "$");
+    if s.package.is_empty() { ty } else { format!("{}.{ty}", s.package) }
+}
+
+/// main 클래스가 있는 파일
+pub(crate) struct Found<'a> {
+    pub module: &'a str,
+    pub is_test: bool,
+}
+
+pub(crate) fn locate<'a>(p: &'a Project, class: &str) -> Option<Found<'a>> {
+    // 테스트보다 본 소스를 먼저 본다.
+    [false, true].into_iter().find_map(|test| {
+        p.files.iter().filter(|f| f.is_test == test).find_map(|f| match &f.data {
+            FileData::Source(_, s) => s
+                .types
+                .iter()
+                .any(|t| jvm_name(s, &t.name) == class)
+                .then(|| Found { module: module_of(&f.path), is_test: f.is_test }),
+            _ => None,
+        })
+    })
+}
+
+/// 공백으로 나누고 따옴표 안은 하나로 본다. IDE의 입력 칸과 같은 규칙이다.
+pub(crate) fn split_args(s: &str, single_quotes: bool) -> Vec<String> {
+    let mut out = vec![];
+    let mut cur = String::new();
+    let (mut quote, mut any) = (None, false);
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        match (quote, c) {
+            (_, '\\') if it.peek() == Some(&'"') => cur.push(it.next().unwrap_or('"')),
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => cur.push(c),
+            (None, '"') => (quote, any) = (Some('"'), true),
+            (None, '\'') if single_quotes => (quote, any) = (Some('\''), true),
+            (None, c) if c.is_whitespace() => {
+                if any || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                any = false;
+            }
+            (None, c) => cur.push(c),
+        }
+    }
+    if any || !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// `-Ddb.password=1234` → `-Ddb.password=***`
+pub fn mask(arg: &str) -> String {
+    match arg.split_once('=') {
+        Some((k, v)) if !v.is_empty() && config::is_secret(k.trim_start_matches("-D").trim_start_matches('-')) => {
+            format!("{k}=***")
+        }
+        _ => arg.to_string(),
+    }
+}
+
+/// 설정 파일은 크지 않다. 비정상으로 큰 파일은 읽지 않는다.
+fn read_small(p: &Path) -> Option<String> {
+    let m = std::fs::metadata(p).ok()?;
+    (m.is_file() && m.len() <= 8 * 1024 * 1024).then(|| crate::project::read_lossy(p)).flatten()
+}
+
+fn files_in(dir: &Path, ext: &str) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().ends_with(ext)))
+        .collect();
+    v.sort();
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_like_an_ide() {
+        assert_eq!(split_args(r#"-Xmx1g  -Da="x y" "" --q=\"z\""#, false), ["-Xmx1g", "-Da=x y", "", "--q=\"z\""]);
+        assert_eq!(split_args("-Dp=C:\\dir 'a b'", false), ["-Dp=C:\\dir", "'a", "b'"]);
+        assert_eq!(split_args("'a b'\n-c", true), ["a b", "-c"]);
+    }
+
+    #[test]
+    fn hides_secrets_in_options() {
+        assert_eq!(mask("-Ddb.password=1234"), "-Ddb.password=***");
+        assert_eq!(mask("--spring.datasource.password=a=b"), "--spring.datasource.password=***");
+        assert_eq!(mask("-Xmx512m"), "-Xmx512m");
+        assert_eq!(mask("--server.port=0"), "--server.port=0");
+    }
+}

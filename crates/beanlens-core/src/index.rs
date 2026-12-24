@@ -388,6 +388,11 @@ impl Index {
         self.ann_depth(anns, file, name, 0)
     }
 
+    /// 타입에 이 애너테이션이 붙었는가. 합성 애너테이션도 펼쳐 본다.
+    pub fn annotated(&self, ty: usize, name: &str) -> bool {
+        self.ann(&self.ty(ty).annotations, self.types[ty].file, name).is_some()
+    }
+
     fn ann_depth<'a>(&'a self, anns: &'a [Annotation], file: usize, name: &str, d: usize) -> Option<&'a Annotation> {
         anns.iter().find(|a| a.simple() == name).or_else(|| {
             if d >= 3 {
