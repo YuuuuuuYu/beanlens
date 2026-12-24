@@ -655,6 +655,10 @@ impl Workspace {
             if this.bps.iter().any(|b| b.path == p) {
                 this.follow_breakpoints(&p, &now);
             }
+            if this.debug.as_ref().is_some_and(|d| d.here.as_ref().is_some_and(|h| h.path == p)) {
+                this.locate_stop(cx);
+                this.mark_debug();
+            }
             if let Some(c) = this.codes.iter_mut().find(|c| c.path == p && !c.removed) {
                 let dirty = now.as_ref() != c.disk.replace("\r\n", "\n");
                 if dirty != c.dirty {
@@ -741,6 +745,7 @@ impl Workspace {
                 replace_text(&c.editor, &text, window, cx);
             }
         }
+        self.locate_stop(cx);
         self.follow_all_breakpoints(cx);
         self.update_diff(cx);
     }

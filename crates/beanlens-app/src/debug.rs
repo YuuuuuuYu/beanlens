@@ -8,7 +8,6 @@ use beanlens_core::run::{self, RunConfig, RunKind};
 use beanlens_debug::{Breakpoint, Command, Debugger, Depth, Event, Frame, Sink, Sources, Stop, Variable};
 use beanlens_run::Step;
 use std::path::Path;
-use std::time::SystemTime;
 
 /// 소스에 걸어 둔 중단점
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,12 +23,24 @@ pub struct Bp {
     pub places: Option<usize>,
 }
 
+/// 멈춘 곳을 지금 소스에서 찾은 결과
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Here {
+    pub path: String,
+    pub line: u32,
+    /// 거짓이면 그 줄이 바뀌어 정확한 자리를 모른다
+    pub sure: bool,
+}
+
 pub struct Session {
     pub d: Debugger,
     /// 우리가 띄운 작업. 떠 있는 JVM에 붙었으면 없다
     pub job: Option<JobId>,
     pub title: String,
-    pub connected: Option<SystemTime>,
+    pub connected: bool,
+    /// 실행할 때의 소스. 그 뒤에 고쳐도 멈춘 줄을 찾을 수 있다
+    pub started_with: HashMap<String, String>,
+    pub here: Option<Here>,
     pub stop: Option<Stop>,
     pub frame: usize,
     pub vars: Option<Vec<Variable>>,
@@ -37,7 +48,7 @@ pub struct Session {
     /// 펼친 변수의 위치
     pub open: HashSet<String>,
     pub all_frames: bool,
-    pub _events: Task<()>,
+    pub _tasks: [Task<()>; 2],
 }
 
 impl Workspace {
@@ -60,8 +71,11 @@ impl Workspace {
                 Some(l) if at(&self.bps, l).is_none() => {
                     self.next_bp += 1;
                     let content = text.lines().nth(l as usize - 1).unwrap_or("").trim().to_string();
-                    let places = self.debug.as_ref().filter(|d| d.connected.is_some()).map(|_| 0);
-                    self.bps.push(Bp { id: self.next_bp, path, line: l, text: content, jvm_line: l, places });
+                    let places = self.debug.as_ref().filter(|d| d.connected).map(|_| 0);
+                    // 실행 중인 코드에는 실행할 때의 줄로 건다.
+                    let old = self.debug.as_ref().and_then(|d| d.started_with.get(&path));
+                    let jvm_line = old.and_then(|old| map_line(&text, old, l)).unwrap_or(l);
+                    self.bps.push(Bp { id: self.next_bp, path, line: l, text: content, jvm_line, places });
                 }
                 Some(_) => {}
             }
@@ -161,14 +175,11 @@ impl Workspace {
 
     /// 편집기에 중단점과 멈춘 줄을 표시한다.
     pub(super) fn mark_debug(&self) {
-        let here = self.debug.as_ref().and_then(|d| {
-            let f = d.stop.as_ref()?.frames.get(d.frame)?;
-            Some((self.path_of(f)?, f.line?, d.frame == 0))
-        });
+        let here = self.debug.as_ref().and_then(|d| d.here.as_ref().map(|h| (h, d.frame == 0)));
         for c in self.codes.iter().filter(|c| !c.removed) {
             *c.marks.breaks.borrow_mut() =
                 self.bps.iter().filter(|b| b.path == c.path).map(|b| (b.line, b.places != Some(0))).collect();
-            *c.marks.here.borrow_mut() = here.as_ref().filter(|h| h.0 == c.path).map(|h| (h.1, h.2));
+            *c.marks.here.borrow_mut() = here.filter(|(h, _)| h.path == c.path).map(|(h, top)| (h.line, top));
         }
     }
 
@@ -302,18 +313,39 @@ impl Workspace {
                 }
             }
         });
+        let (root, paths): (PathBuf, Vec<String>) = match &self.model {
+            Some(m) => {
+                let source = |f: &&Arc<beanlens_core::project::FileFacts>| matches!(f.data, FileData::Source(..));
+                (m.project.root.clone(), m.project.files.iter().filter(source).map(|f| f.path.clone()).collect())
+            }
+            None => Default::default(),
+        };
+        let read = cx.background_executor().spawn(async move {
+            let text = |p: String| Some((beanlens_core::project::read_lossy(&root.join(&p))?, p));
+            paths.into_iter().filter_map(text).map(|(t, p)| (p, t)).collect::<HashMap<_, _>>()
+        });
+        let snapshot = cx.spawn(async move |this, cx| {
+            let all = read.await;
+            let _ = this.update(cx, |this, _| {
+                if let Some(d) = &mut this.debug {
+                    d.started_with = all;
+                }
+            });
+        });
         self.debug = Some(Session {
             d,
             job,
             title,
-            connected: None,
+            connected: false,
+            started_with: HashMap::new(),
+            here: None,
             stop: None,
             frame: 0,
             vars: None,
             children: HashMap::new(),
             open: HashSet::new(),
             all_frames: false,
-            _events: events,
+            _tasks: [events, snapshot],
         });
         if self.settings.layout == Layout::Command && job.is_none() {
             self.set_layout(Layout::Split, window, cx);
@@ -325,7 +357,7 @@ impl Workspace {
         let Some(d) = &mut self.debug else { return };
         match e {
             Event::Connected(_) => {
-                d.connected = Some(SystemTime::now());
+                d.connected = true;
                 self.bps.iter_mut().for_each(|b| b.places = Some(0));
             }
             Event::Bound { id, places } => {
@@ -347,7 +379,7 @@ impl Workspace {
                 window.activate_window();
             }
             Event::Resumed => {
-                (d.stop, d.vars) = (None, None);
+                (d.stop, d.vars, d.here) = (None, None, None);
             }
             Event::Locals { stop, frame, vars } => {
                 if d.stop.as_ref().is_some_and(|s| s.no == stop) && d.frame == frame {
@@ -360,7 +392,7 @@ impl Workspace {
                 }
             }
             Event::Disconnected => {
-                (d.stop, d.vars, d.connected) = (None, None, None);
+                (d.stop, d.vars, d.here, d.connected) = (None, None, None, false);
                 self.bps.iter_mut().for_each(|b| b.places = None);
                 if d.job.is_none() {
                     self.debug = None;
@@ -378,12 +410,15 @@ impl Workspace {
 
     pub(super) fn select_frame(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(d) = &mut self.debug else { return };
-        let Some(f) = d.stop.as_ref().and_then(|s| s.frames.get(i)).cloned() else { return };
+        if d.stop.as_ref().is_none_or(|s| i >= s.frames.len()) {
+            return;
+        }
         d.frame = i;
         d.vars = None;
         d.open.clear();
         d.d.send(Command::Locals { frame: i });
-        if let (Some(path), Some(line)) = (self.path_of(&f), f.line) {
+        self.locate_stop(cx);
+        if let Some(Here { path, line, .. }) = self.debug.as_ref().and_then(|d| d.here.clone()) {
             self.title = None;
             // 이미 보고 있는 파일이면 화면을 덜 흔든다.
             let same = self.active.is_some_and(|a| self.codes[a].path == path && !self.codes[a].removed);
@@ -452,13 +487,49 @@ impl Workspace {
         all.first().map(|x| x.path.clone())
     }
 
-    /// 실행한 뒤에 소스가 바뀌어 줄이 어긋날 수 있는가
-    pub(super) fn is_stale(&self, d: &Session) -> bool {
-        let path = d.stop.as_ref().and_then(|s| self.path_of(s.frames.get(d.frame)?));
-        let changed =
-            path.zip(self.root.as_ref()).and_then(|(p, r)| std::fs::metadata(r.join(p)).ok()?.modified().ok());
-        matches!((changed, d.connected), (Some(c), Some(t)) if c > t)
+    /// 지금 소스의 글. 고치는 중이면 편집기의 내용이다.
+    fn current_text(&self, path: &str, cx: &App) -> Option<String> {
+        if let Some(c) = self.codes.iter().find(|c| c.path == path && !c.removed) {
+            return Some(c.editor.read(cx).value().to_string());
+        }
+        match code::load(&self.root.as_ref()?.join(path)) {
+            Loaded::Text(t) | Loaded::Lossy(t) => Some(t),
+            Loaded::Unreadable => None,
+        }
     }
+
+    /// 멈춘 줄이 지금 소스의 몇 번째 줄인지 찾는다. 실행한 뒤에 위아래로 줄이 생겼어도 따라간다.
+    pub(super) fn locate_stop(&mut self, cx: &App) {
+        let Some(d) = &self.debug else { return };
+        let at = d.stop.as_ref().and_then(|s| {
+            let f = s.frames.get(d.frame)?;
+            let (path, line) = (self.path_of(f)?, f.line?);
+            let moved = d
+                .started_with
+                .get(&path)
+                .zip(self.current_text(&path, cx))
+                .map(|(old, now)| if same_text(old, &now) { Some(line) } else { map_line(old, &now, line) });
+            Some(match moved {
+                Some(Some(line)) => Here { path, line, sure: true },
+                // 멈춘 줄 자체가 바뀌었거나 사라졌다.
+                Some(None) => Here { path, line, sure: false },
+                None => Here { path, line, sure: true },
+            })
+        });
+        if let Some(d) = &mut self.debug {
+            d.here = at;
+        }
+    }
+}
+
+fn same_text(a: &str, b: &str) -> bool {
+    a == b || a.lines().eq(b.lines())
+}
+
+/// 예전 글의 줄이 새 글에서는 몇 번째인가
+fn map_line(old: &str, new: &str, line: u32) -> Option<u32> {
+    let content = old.lines().nth(line as usize - 1)?.trim();
+    relocate(new, line, content)
 }
 
 /// 디버거 스레드의 소식을 화면 쪽으로 옮긴다.
@@ -518,7 +589,7 @@ pub(super) const OUT: Command = Command::Step(Depth::Out);
 
 #[cfg(test)]
 mod tests {
-    use super::{relocate, shown};
+    use super::{map_line, relocate, same_text, shown};
 
     #[test]
     fn breakpoints_follow_their_line() {
@@ -528,6 +599,10 @@ mod tests {
         assert_eq!(relocate(s, 4, "x();"), Some(4));
         assert_eq!(relocate(s, 1, "gone"), None);
         assert_eq!(relocate("\n\n", 1, ""), None);
+        // 실행한 뒤에 위에 두 줄이 생기고, 다른 줄이 바뀌었다.
+        let (old, new) = ("a();\nb();\nc();\n", "// 1\n// 2\na();\nB();\nc();\n");
+        assert_eq!([1, 2, 3].map(|l| map_line(old, new, l)), [Some(3), None, Some(5)]);
+        assert!(same_text("a\r\nb\r\n", "a\nb\n") && !same_text("a", "b"));
     }
 
     #[test]

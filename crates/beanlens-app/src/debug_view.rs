@@ -116,7 +116,7 @@ impl Workspace {
                 let why = if s.breakpoints.is_empty() { "" } else { l.pick("중단점에서 ", "breakpoint, ") };
                 format!("{why}{}   {}", l.pick("멈춤", "stopped"), s.thread)
             }
-            (Some(d), None) if d.connected.is_some() => {
+            (Some(d), None) if d.connected => {
                 format!("{}   {}", l.pick("실행 중. 중단점을 기다립니다", "Running, waiting for a breakpoint"), d.title)
             }
             (Some(d), None) => format!("{}   {}", l.pick("JVM을 기다립니다", "Waiting for the JVM"), d.title),
@@ -233,10 +233,10 @@ impl Workspace {
         let l = self.lang;
         let t = cx.theme();
         let (muted, border, sidebar) = (t.muted_foreground, t.border, t.sidebar);
-        let stale = self.is_stale(d).then(|| {
+        let stale = d.here.as_ref().is_some_and(|h| !h.sure).then(|| {
             div().px_3().py_1().text_size(px(12.)).text_color(t.warning).child(l.pick(
-                "실행한 뒤에 바뀐 파일입니다. 보이는 줄이 실제로 멈춘 줄과 다를 수 있습니다",
-                "This file changed after the program started. Lines may not match",
+                "멈춘 줄이 실행한 뒤에 바뀌었습니다. 다시 실행하면 맞는 줄을 보여줍니다",
+                "The line it stopped at changed after the program started. Run again to see the right line",
             ))
         });
 
@@ -254,6 +254,7 @@ impl Workspace {
                 div()
                     .id(("folded", i))
                     .h(LINE)
+                    .flex_none()
                     .px_2()
                     .pl(px(24.))
                     .text_color(muted)
@@ -298,7 +299,7 @@ impl Workspace {
                         h_resizable("debug-panes")
                             .child(
                                 resizable_panel()
-                                    .size(px(300.))
+                                    .size(px(240.))
                                     .size_range(px(160.)..px(700.))
                                     .child(pane("frames", rows)),
                             )
@@ -314,13 +315,20 @@ impl Workspace {
         let own = f.file.is_some();
         let on = d.frame == i;
         let role = own.then(|| self.role(f)).flatten();
-        let place = match (&f.file, f.line) {
+        // 고른 프레임은 지금 소스에서 찾은 줄을 보여준다.
+        let now = d.here.as_ref().filter(|_| on).map(|h| h.line);
+        let place = match (&f.file, now.or(f.line)) {
+            // 파일 이름이 클래스와 같으면 줄만 보여준다.
+            (Some(n), Some(l)) if n.rsplit_once('.').is_some_and(|(n, _)| f.class.split('$').next() == Some(n)) => {
+                format!(":{l}")
+            }
             (Some(n), Some(l)) => format!("{n}:{l}"),
             _ => f.package.clone(),
         };
         h_flex()
             .id(("frame", i))
             .h(LINE)
+            .flex_none()
             .px_2()
             .gap_2()
             .items_center()
@@ -335,7 +343,7 @@ impl Workspace {
                     .rounded_full()
                     .map(|x| if own { x.bg(t.primary) } else { x.border_1().border_color(t.muted_foreground) }),
             )
-            .child(div().flex_none().max_w(relative(0.62)).truncate().child(method_name(self.lang, f)))
+            .child(div().flex_none().max_w(relative(0.75)).truncate().child(method_name(self.lang, f)))
             .children(role.map(|r| div().flex_none().text_size(px(11.)).text_color(t.primary).child(r)))
             .child(div().flex_1().min_w_0().truncate().text_size(px(11.)).text_color(t.muted_foreground).child(place))
             .on_click(cx.listener(move |t, _, w, cx| t.select_frame(i, w, cx)))
@@ -381,6 +389,7 @@ impl Workspace {
                     out.push(
                         div()
                             .h(LINE)
+                            .flex_none()
                             .pl(px(36. + 14. * depth as f32))
                             .text_color(cx.theme().muted_foreground)
                             .child(more)
@@ -416,6 +425,7 @@ impl Workspace {
         h_flex()
             .id(("var", n))
             .h(LINE)
+            .flex_none()
             .pr_2()
             .pl(px(8. + 14. * depth as f32))
             .gap_1p5()
