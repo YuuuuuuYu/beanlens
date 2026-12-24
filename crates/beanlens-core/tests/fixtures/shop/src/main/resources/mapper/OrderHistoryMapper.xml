@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.shop.order.OrderHistoryMapper">
+    <sql id="table">order_history</sql>
+
+    <insert id="insertHistory">
+        insert into <include refid="table"/> (order_id, status)
+        values (#{orderId}, #{status})
+    </insert>
+
+    <update id="updateStatus">
+        update <include refid="table"/>
+        <set>
+            <if test="status != null">status = #{status},</if>
+        </set>
+        where order_id = #{orderId}
+    </update>
+</mapper>

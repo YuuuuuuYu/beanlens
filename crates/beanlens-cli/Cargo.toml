@@ -1,0 +1,15 @@
+[package]
+name = "beanlens-cli"
+description = "Command line for beanlens"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "beanlens"
+path = "src/main.rs"
+
+[dependencies]
+beanlens-core.workspace = true
+serde_json.workspace = true

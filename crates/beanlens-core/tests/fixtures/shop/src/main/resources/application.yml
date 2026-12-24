@@ -1,0 +1,8 @@
+api:
+  prefix: /api/v1
+order:
+  max-count: 10
+  notify-url: http://localhost/notify
+spring:
+  datasource:
+    password: local-secret
