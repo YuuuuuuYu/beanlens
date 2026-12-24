@@ -1108,6 +1108,8 @@ fn apply_look(look: Look, window: &mut Window, cx: &mut App) {
         let h = &mut Arc::make_mut(&mut t.highlight_theme).style;
         h.editor_background = Some(bg);
         h.editor_gutter_background = Some(bg);
+        // 커서가 있는 줄의 색이 바뀐 줄과 멈춘 줄의 색을 가리지 않게 한다.
+        h.editor_active_line = Some(t.colors.foreground.opacity(0.035));
     });
 }
 

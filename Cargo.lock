@@ -748,6 +748,7 @@ dependencies = [
  "alacritty_terminal",
  "async-channel",
  "beanlens-core",
+ "beanlens-debug",
  "beanlens-run",
  "gpui-kit",
  "notify",

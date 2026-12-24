@@ -56,7 +56,7 @@ impl LineDecorationProvider for Marks {
             });
             let unit = unit.as_ref().is_some_and(|u| u.contains(&n)).then(|| t.muted.opacity(0.55));
             let stopped = here.filter(|h| h.0 == n).map(|h| h.1);
-            let background = stopped.map(|top| t.info.opacity(if top { 0.32 } else { 0.16 })).or(mark).or(unit);
+            let background = stopped.map(|top| t.info.opacity(if top { 0.24 } else { 0.12 })).or(mark).or(unit);
             let icon = match (stopped, breaks.get(&n)) {
                 (Some(true), b) => Some(("here", if b.is_some() { t.danger } else { t.info })),
                 (_, Some(true)) => Some(("breakpoint", t.danger)),

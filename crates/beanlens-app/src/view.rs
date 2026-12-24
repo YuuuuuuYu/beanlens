@@ -350,7 +350,10 @@ impl Workspace {
                             format!("{lead} {}", t.label).into()
                         }))
                     })
-                    .when(title.is_none(), |d| d.child(div().flex_1()))
+                    .when(title.is_none(), |d| {
+                        let name = c.path.rsplit('/').next().unwrap_or(&c.path).to_string();
+                        d.child(div().flex_1().min_w_0().truncate().font_semibold().child(name))
+                    })
                     .when(!removed, |d| {
                         d.child(
                             Button::new("diff")
