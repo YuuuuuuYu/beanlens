@@ -139,5 +139,12 @@ jobs:
           grep -q "^version = \"${TAG#v}\"$" Cargo.toml || { echo "tag $TAG does not match Cargo.toml"; exit 1; }
           (cd dist && sha256sum beanlens-* > SHA256SUMS)
           sed "s/@TAG@/$TAG/g" packaging/release-notes.md > notes.md
-          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
-            --title "beanlens $TAG (시험판)" --notes-file notes.md
+          title="beanlens $TAG (시험판)"
+          # 웹에서 릴리스를 먼저 만들었으면 설명과 파일을 채운다.
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease --title "$title" --notes-file notes.md
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+              --title "$title" --notes-file notes.md
+          fi
