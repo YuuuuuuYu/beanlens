@@ -1,0 +1,11 @@
+[package]
+name = "beanlens-run"
+description = "Runs agents and commands with limits on count, memory and time"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+portable-pty = "0.9"
+sysinfo = { version = "0.38", default-features = false, features = ["system"] }
