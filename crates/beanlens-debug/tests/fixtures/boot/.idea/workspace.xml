@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="RunManager" selected="Spring Boot.Shop local">
+    <configuration name="Shop local" type="SpringBootApplicationConfigurationType" factoryName="Spring Boot">
+      <option name="ACTIVE_PROFILES" value="local" />
+      <option name="SPRING_BOOT_MAIN_CLASS" value="com.shop.ShopApplication" />
+    </configuration>
+    <configuration name="order test" type="JUnit" factoryName="JUnit">
+      <option name="MAIN_CLASS_NAME" value="com.shop.order.OrderTest" />
+      <option name="METHOD_NAME" value="keepsTheProduct" />
+      <option name="TEST_OBJECT" value="method" />
+    </configuration>
+  </component>
+</project>

@@ -31,7 +31,30 @@ jobs:
       - if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all --check
       - run: cargo clippy --locked --all-targets -- -D warnings
+      # 디버거는 실행 환경에 있는 진짜 JVM으로 시험한다.
       - run: cargo test --locked
+        env:
+          BEANLENS_NEED_JDK: 1
+
+  # 진짜 Spring Boot를 Gradle과 Maven으로 실행하고 디버깅한다.
+  boot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --locked -p beanlens-debug --test boot -- --test-threads=1
+        env:
+          BEANLENS_E2E: 1
+      - run: cargo test --locked -p beanlens-debug --test gradle --test kotlin --test jvm
+        env:
+          BEANLENS_NEED_GRADLE: 1
+          BEANLENS_NEED_JDK: 1
+          BEANLENS_NEED_KOTLIN: 1
 
   # 화면: 의존성이 많아 한 운영체제에서 테스트하고 나머지는 컴파일만 확인한다.
   app:

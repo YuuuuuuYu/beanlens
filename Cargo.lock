@@ -778,6 +778,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "beanlens-debug"
+version = "0.1.0"
+dependencies = [
+ "beanlens-core",
+ "beanlens-run",
+ "tempfile",
+]
+
+[[package]]
 name = "beanlens-run"
 version = "0.1.0"
 dependencies = [
