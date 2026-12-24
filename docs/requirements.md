@@ -1,6 +1,6 @@
 # beanlens 요구사항
 
-상태: 2판 (자체 검토 반영, [검토 기록](design-review.md))
+상태: 3판 (자체 검토 반영, [검토 기록](design-review.md))
 
 ## 1. 목적
 
@@ -50,9 +50,10 @@ IntelliJ/Eclipse의 모든 기능을 옮기는 것이 아니라, 코드를 "쓰�
 - **F17** 소스를 읽고 가볍게 고칠 수 있다. 다른 곳에서 바뀐 파일은 덮어쓰지 않는다.
 
 ### 3.5 이전과 디버깅
-- **F18** IntelliJ / Eclipse 실행 구성을 가져온다.
-- **F19** Java와 Kotlin 코드에 중단점을 걸고 스택과 변수를 본다.
-- **F20** IntelliJ / Eclipse 포맷터·단축키를 가져온다.
+- **F18** IntelliJ / Eclipse 실행 구성을 가져와 실행한다. 없으면 `@SpringBootApplication`을 찾아 바로 실행하게 한다.
+- **F19** Java와 Kotlin 코드에 중단점을 걸고 스택과 변수를 본다. 한 줄씩 실행하고, 떠 있는 JVM에도 연결한다.
+- **F20** 들여쓰기 설정을 가져오고, 디버깅 단축키를 IntelliJ식과 Eclipse식 중에 고른다.
+- **F21** IntelliJ / Eclipse 포맷터와 사용자가 바꾼 단축키를 가져온다.
 
 ### 3.6 선택 기능 (기본 꺼짐)
 HTTP 클라이언트, Actuator 보기, DB 콘솔, Docker Compose, 언어 서버(JDT LS / Kotlin LSP), 에이전트 프로토콜(ACP)
@@ -74,5 +75,5 @@ HTTP 클라이언트, Actuator 보기, DB 콘솔, Docker Compose, 언어 서버(
 | 2 | 변경 리뷰 | F7–F10 | 완료 |
 | 3 | 실행 관리 | F11–F14 | 완료 (macOS·Windows 실제 사용 확인 필요) |
 | 4 | 화면 | F15–F17 | 완료 (macOS·Windows 실제 사용 확인 필요) |
-| 5 | 실행 구성 가져오기, 디버깅 | F18–F19 | 다음 |
-| 6 | 포맷터·단축키, 선택 기능 | F20, 3.6 | 예정 |
+| 5 | 실행 구성 가져오기, 디버깅 | F18–F20 | 진행 중 |
+| 6 | 포맷터·사용자 단축키, 선택 기능 | F21, 3.6 | 예정 |
