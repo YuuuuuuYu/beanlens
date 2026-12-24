@@ -1187,4 +1187,123 @@ mod tests {
             })
         });
     }
+
+    const SERVICE: &str = "src/main/java/com/shop/order/OrderServiceImpl.java";
+
+    fn shop(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext) {
+        let (w, cx) = open(cx);
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../beanlens-core/tests/fixtures/shop");
+        cx.update(|window, cx| {
+            w.update(cx, |w, cx| {
+                let root = beanlens_core::project::canonical(&dir).unwrap();
+                w.model = Some(std::sync::Arc::new(crate::model::load(&root, "HEAD", None).unwrap()));
+                w.root = Some(root);
+                let g = super::Goto { path: SERVICE.into(), line: 1, end_line: 1, removed: false };
+                w.open_file(&g, window, cx);
+            })
+        });
+        cx.run_until_parked();
+        (w, cx)
+    }
+
+    fn line_of(text: &str, part: &str) -> u32 {
+        text.lines().position(|l| l.contains(part)).expect(part) as u32 + 1
+    }
+
+    #[gpui_kit::test]
+    fn breakpoints_snap_follow_and_toggle(cx: &mut TestAppContext) {
+        let (w, cx) = shop(cx);
+        let lines =
+            |cx: &mut VisualTestContext| w.read_with(cx, |w, _| w.bps.iter().map(|b| b.line).collect::<Vec<_>>());
+        let text = w.read_with(cx, |w, cx| w.codes[0].editor.read(cx).value().to_string());
+        let method = line_of(&text, "public Order create(");
+        w.update(cx, |w, cx| w.toggle_breakpoint(method, cx));
+        let at = lines(cx);
+        assert!(at.len() == 1 && at[0] > method, "선언을 누르면 본문의 첫 줄로 간다: {at:?}");
+        // 같은 자리로 옮겨질 곳을 또 눌러도 지워지거나 겹치지 않는다.
+        w.update(cx, |w, cx| w.toggle_breakpoint(method, cx));
+        assert_eq!(lines(cx), at);
+        // 위에 줄이 생기면 따라 내려간다.
+        cx.update(|window, cx| {
+            w.update(cx, |w, cx| {
+                let t = format!("// 1\n// 2\n{text}");
+                w.codes[0].editor.update(cx, |e, cx| e.set_value(t, window, cx));
+                w.follow_all_breakpoints(cx);
+            })
+        });
+        cx.run_until_parked();
+        w.update(cx, |w, cx| {
+            let t = w.codes[0].editor.read(cx).value().to_string();
+            w.follow_breakpoints(SERVICE, &t);
+        });
+        assert_eq!(lines(cx), [at[0] + 2]);
+        w.update(cx, |w, cx| w.toggle_breakpoint(at[0] + 2, cx));
+        assert!(lines(cx).is_empty());
+        w.update(cx, |w, cx| {
+            w.toggle_breakpoint(9999, cx);
+            assert!(w.bps.is_empty() && w.notice.is_some(), "걸 수 없으면 이유를 알린다");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn stopping_shows_the_line_and_frees_keys_afterwards(cx: &mut TestAppContext) {
+        use beanlens_debug::{Event, Frame, Stop};
+        let (w, cx) = shop(cx);
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        cx.update(|window, cx| {
+            w.update(cx, |w, cx| {
+                w.set_layout(Layout::Command, window, cx);
+                w.attach("t".into(), "127.0.0.1".into(), port, window, cx);
+                w.on_debug(Event::Connected("x".into()), window, cx);
+                let frame = |class: &str, file: Option<&str>| Frame {
+                    package: "com.shop.order".into(),
+                    class: class.into(),
+                    method: "create".into(),
+                    file: file.map(Into::into),
+                    line: file.map(|_| 20),
+                };
+                let frames = vec![frame("Library", None), frame("OrderServiceImpl", Some("OrderServiceImpl.java"))];
+                let s = Stop { no: 1, breakpoints: vec![], thread: "main".into(), frames };
+                w.on_debug(Event::Stopped(s), window, cx);
+                let d = w.debug.as_ref().unwrap();
+                assert_eq!(d.frame, 1, "라이브러리보다 프로젝트 코드를 먼저 보여준다");
+                let h = d.here.as_ref().unwrap();
+                assert_eq!((h.path.as_str(), h.line, h.sure), (SERVICE, 20, true));
+                assert_eq!(w.settings.layout, Layout::Split, "멈춘 줄이 보여야 한다");
+                // 지난 멈춤에 대한 늦은 답은 버린다.
+                w.on_debug(Event::Locals { stop: 0, frame: 1, vars: vec![] }, window, cx);
+                assert!(w.debug.as_ref().unwrap().vars.is_none());
+                w.on_debug(Event::Resumed, window, cx);
+                assert!(w.debug.as_ref().unwrap().here.is_none());
+                w.on_debug(Event::Disconnected, window, cx);
+                assert!(w.debug.is_none(), "붙은 JVM이 끝나면 디버깅도 끝난다");
+            })
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn unsupported_configurations_say_why(cx: &mut TestAppContext) {
+        use beanlens_core::run::{Origin, RunConfig, RunConfigs, RunKind};
+        let (w, cx) = shop(cx);
+        cx.update(|window, cx| {
+            w.update(cx, |w, cx| {
+                let mut m = crate::model::load(&w.root.clone().unwrap(), "HEAD", None).unwrap();
+                let kind = RunKind::Unsupported("Tomcat".into());
+                let c = RunConfig {
+                    name: "T".into(),
+                    origin: Origin::IntelliJ,
+                    kind,
+                    env: vec![],
+                    cwd: None,
+                    notes: vec![],
+                };
+                m.configs = RunConfigs { configs: vec![c], selected: None };
+                w.model = Some(std::sync::Arc::new(m));
+                w.run_selected(true, window, cx);
+                assert!(w.notice.as_ref().is_some_and(|n| n.contains("Tomcat")), "{:?}", w.notice);
+                assert!(w.debug.is_none() && w.jobs.is_empty());
+            })
+        });
+    }
 }

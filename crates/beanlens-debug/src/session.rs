@@ -136,8 +136,7 @@ pub(crate) struct Vm<'a> {
     placed: HashMap<(u64, u64), Vec<i32>>,
     by_request: HashMap<i32, u64>,
     step: Option<(i32, u64)>,
-    /// 안으로 들어갈 때 함께 거는 메서드 진입 알림. JVM의 단계 실행만으로는
-    /// Spring 프록시와 트랜잭션 처리를 지나 불리는 첫 메서드를 놓친다
+    /// 안으로 들어갈 때 함께 거는 메서드 진입 알림
     entries: Vec<i32>,
     skips: u32,
     depth: Depth,
@@ -589,11 +588,10 @@ impl<'a> Vm<'a> {
     fn skip(&mut self, at: Location) -> Option<Depth> {
         let c = self.class(at.class).ok()?;
         if c.file.is_none() {
-            // 프록시는 안으로 들어가야 원래 객체에 닿는다. 다른 라이브러리는 빠져나온다.
-            return Some(if self.depth == Depth::Into && c.name.contains("$$") { Depth::Into } else { Depth::Out });
+            return Some(Depth::Out);
         }
         let inlined = c.line(at).is_none_or(|l| c.smap.is_inlined(l));
-        inlined.then_some(if self.depth == Depth::Out { Depth::Over } else { self.depth })
+        inlined.then_some(Depth::Over)
     }
 
     fn stopped(&mut self, on: &Sink, stop: &mut u64) -> Result<()> {
@@ -641,9 +639,12 @@ impl<'a> Vm<'a> {
         const CLASS_EXCLUDE: u8 = 6;
         const COUNT: u8 = 1;
         const LINE: i32 = 1;
+        // "안으로"는 이 줄이 끝나거나 프로젝트의 메서드에 들어가거나, 먼저 오는 쪽이다.
+        // JVM의 단계 실행에 맡기면 프록시와 트랜잭션 처리를 지나는 동안 길을 잃는다.
+        let roots = if self.depth == Depth::Into { roots(&self.packages) } else { vec![] };
         let depth = match d {
-            Depth::Into => 0,
-            Depth::Over => 1,
+            Depth::Into if roots.is_empty() => 0,
+            Depth::Into | Depth::Over => 1,
             Depth::Out => 2,
         };
         let mut o = self.out().u8(STEP).u8(SUSPEND_ALL).i32(self.exclude.len() as i32 + 2);
@@ -653,15 +654,13 @@ impl<'a> Vm<'a> {
         }
         let b = self.ask(15, 1, o.u8(COUNT).i32(1))?;
         self.step = Some((self.input(&b).i32()?, thread));
-        if d == Depth::Into {
+        for p in roots {
             const THREAD_ONLY: u8 = 3;
             const CLASS_MATCH: u8 = 5;
-            for p in roots(&self.packages) {
-                let o = self.out().u8(METHOD_ENTRY).u8(SUSPEND_ALL).i32(2);
-                let o = o.u8(THREAD_ONLY).object(thread).u8(CLASS_MATCH).string(&format!("{p}.*"));
-                let b = self.ask(15, 1, o)?;
-                self.entries.push(self.input(&b).i32()?);
-            }
+            let o = self.out().u8(METHOD_ENTRY).u8(SUSPEND_ALL).i32(2);
+            let o = o.u8(THREAD_ONLY).object(thread).u8(CLASS_MATCH).string(&format!("{p}.*"));
+            let b = self.ask(15, 1, o)?;
+            self.entries.push(self.input(&b).i32()?);
         }
         Ok(())
     }

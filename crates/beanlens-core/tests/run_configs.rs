@@ -267,7 +267,7 @@ fn maven_project_in_an_eclipse_workspace() {
     assert_eq!(java.classpath_files.len(), 2);
     let a = java.argv[1..].join(" ");
     assert!(a.starts_with("-agentlib:jdwp=") && a.contains("-Dspring.profiles.active=dev"), "{a}");
-    assert!(a.contains(&format!("-Dconf={}", p.root.join("tool/conf").display())), "{a}");
+    assert!(a.contains(&format!("-Dconf={}", p.root.join("tool").join("conf").display())), "{a}");
     assert!(a.ends_with("com.shop.ShopApplication --server.port=8082"), "{a}");
     assert!(l.about.iter().any(|x| x.contains("string_prompt")));
 

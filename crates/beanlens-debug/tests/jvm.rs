@@ -39,7 +39,7 @@ fn compile() -> Option<&'static Path> {
                 .unwrap();
             assert!(s.success());
         };
-        run(&["-g"], &["Main.java", "OrderService.java"]);
+        run(&["-g"], &["Main.java", "OrderService.java", "../../org/unknown/Transactions.java"]);
         run(&["-g:none"], &["OrderService$$SpringCGLIB$$0.java"]);
         Some(d)
     })
@@ -188,9 +188,11 @@ fn stops_steps_and_shows_values() {
         "코드가 없는 줄과 다른 패키지: {:?}",
         r.bound
     );
-    // 프록시 프레임에는 줄이 없고, 부른 쪽에는 있다.
-    let names: Vec<_> = s.frames.iter().map(|f| (f.class.as_str(), f.line.is_some())).collect();
-    assert_eq!(names, [("OrderService", true), ("OrderService$$SpringCGLIB$$0", false), ("Main", true)]);
+    // 프록시와 라이브러리 프레임에는 줄이 없고, 부른 쪽에는 있다.
+    let own: Vec<_> = s.frames.iter().filter(|f| f.line.is_some()).map(|f| f.class.as_str()).collect();
+    assert_eq!(own, ["OrderService", "Main"]);
+    assert!(s.frames.iter().any(|f| f.class == "Transactions" && f.package == "org.unknown"));
+    let caller = s.frames.len() - 1;
 
     let v = r.locals(0);
     let shown: Vec<_> = v.iter().map(|v| (v.name.as_str(), v.kind)).collect();
@@ -237,7 +239,7 @@ fn stops_steps_and_shows_values() {
     let stock: Vec<_> = stock.iter().map(|x| (x.name.as_str(), x.value.text.as_str())).collect();
     assert_eq!(stock, [("\"keyboard\"", "3"), ("\"mouse\"", "null")]);
     // 부른 쪽 프레임. 프록시를 펼치면 원래 객체가 나온다.
-    let v = r.locals(2);
+    let v = r.locals(caller);
     let service = get(&v, "service");
     assert_eq!((service.value.ty.as_str(), service.value.note), ("OrderService", Some(Note::Proxy)));
     assert_eq!(get(&r.inside(service), "stock").value.len, Some(2));

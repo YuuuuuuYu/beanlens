@@ -10,7 +10,7 @@ public class OrderService$$SpringCGLIB$$0 extends OrderService {
 
     @Override
     public long place(Order order, int count) {
-        return CGLIB$CALLBACK_0.advised.targetSource.target.place(order, count);
+        return org.unknown.Transactions.run(() -> CGLIB$CALLBACK_0.advised.targetSource.target.place(order, count));
     }
 
     static class Interceptor {
