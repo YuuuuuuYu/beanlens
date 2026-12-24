@@ -222,6 +222,18 @@ pub fn mask(arg: &str) -> String {
     }
 }
 
+/// 사람에게 보여줄 명령. 비밀 값은 가리고, 그대로 붙여 넣을 수 있게 따옴표를 붙인다.
+pub fn command_line(argv: &[String]) -> String {
+    argv.iter()
+        .map(|a| {
+            let a = mask(a);
+            let plain = |c: char| c.is_alphanumeric() || "-_./:=,@%+\\".contains(c);
+            if !a.is_empty() && a.chars().all(plain) { a } else { format!("'{}'", a.replace('\'', "'\\''")) }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// 설정 파일은 크지 않다. 비정상으로 큰 파일은 읽지 않는다.
 fn read_small(p: &Path) -> Option<String> {
     let m = std::fs::metadata(p).ok()?;
@@ -256,6 +268,8 @@ mod tests {
         assert_eq!(mask("-Ddb.password=1234"), "-Ddb.password=***");
         assert_eq!(mask("--spring.datasource.password=a=b"), "--spring.datasource.password=***");
         assert_eq!(mask("-Xmx512m"), "-Xmx512m");
+        let argv = ["mvn", "-Dtest=a b", "-Ddb.password=x", "it's"].map(String::from);
+        assert_eq!(command_line(&argv), "mvn '-Dtest=a b' '-Ddb.password=***' 'it'\\''s'");
         assert_eq!(mask("--server.port=0"), "--server.port=0");
     }
 }

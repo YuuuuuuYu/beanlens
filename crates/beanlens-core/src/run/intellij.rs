@@ -214,7 +214,12 @@ fn build_tool_vm(vm: Vec<String>, to: &mut Vec<String>, notes: &mut Vec<RunNote>
     }
 }
 
+/// `#com.intellij.j2ee.web.tomcat.TomcatRunConfigurationFactory` → `Tomcat`
 fn kind_name(factory: &str, ty: &str) -> String {
-    let n = if factory.is_empty() { ty } else { factory };
-    n.trim_start_matches('#').rsplit('.').next().unwrap_or(n).trim_end_matches("ConfigurationType").to_string()
+    let n = ty.rsplit('.').next().unwrap_or(ty);
+    let n = ["RunConfigurationFactory", "ConfigurationFactory", "RunConfigurationType", "ConfigurationType"]
+        .iter()
+        .find_map(|s| n.strip_suffix(s))
+        .unwrap_or(n);
+    if n.is_empty() { factory.to_string() } else { n.to_string() }
 }

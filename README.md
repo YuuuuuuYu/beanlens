@@ -16,12 +16,16 @@ Instead of a list of changed files, it shows which API goes through which servic
 - **JPA and MyBatis in one flow**: Spring Data, `@Query`, QueryDSL, MyBatis XML, annotations and string statement ids, legacy iBATIS, and JdbcTemplate.
 - **Things to check**: writes inside read-only transactions, `@Transactional` that has no effect on calls within the same class, `${}` substitution, updates and deletes without WHERE, and more.
 - **Java and Kotlin**, Gradle and Maven, multi-module. Projects are read without building or running them.
+- **Debugger**: set breakpoints in the source and step through. The stack shows controller → service → repository and folds proxies and libraries. Looking at a variable never calls a method, so it never triggers lazy loading.
+- **Run configurations**: reads Spring Boot, Application, Gradle, Maven, JUnit and Remote configurations from IntelliJ (`.idea`, `.run`) and Eclipse (`.launch`, workspace). Without any, it finds `@SpringBootApplication` and runs that.
 - **Agent runner**: set how many run at once and the rest wait. When a job ends, its processes are cleaned up, including detached daemons.
 - **Three layouts**: source, commands, split.
 
 ## What it does not do yet
 
-- Debugging and importing IntelliJ/Eclipse settings come next. See the [requirements](docs/requirements.md) (Korean).
+- Expression evaluation, conditional breakpoints and hot swap.
+- Running external servers such as Tomcat. You can attach the debugger to one that is already running.
+- Importing IntelliJ/Eclipse formatters and custom key bindings. See the [requirements](docs/requirements.md) (Korean).
 - No completion or type checking. The editor is for reading and small edits.
 - Renamed files show up as removed and added.
 - WebFlux functional routes (`router { … }`) are not recognised as APIs.
@@ -30,7 +34,22 @@ The analysis is static, so it cannot see reflection, `getBean`, or SQL built at 
 
 ## Install
 
-There are no release binaries yet. Building needs the latest stable [Rust](https://rustup.rs) and `git`.
+Get the file for your system from [Releases](https://github.com/YuuuuuuYu/beanlens/releases). `git` must be installed. These are early, **unsigned** builds.
+
+| System | File | Then |
+|---|---|---|
+| macOS (Apple silicon) | `…-macos-arm64.dmg` | drag beanlens to Applications |
+| macOS (Intel) | `…-macos-x64.dmg` | drag beanlens to Applications |
+| Windows | `…-windows-x64.zip` | unzip, run `beanlens-app.exe` |
+| Linux | `…-linux-x64.tar.gz` | unpack, run `./beanlens-app` (needs a Vulkan driver) |
+
+macOS blocks the first launch because the app is not notarized: open it once, then choose **Open Anyway** in System Settings → Privacy & Security. Windows may show a SmartScreen warning: **More info → Run anyway**.
+
+The command line tool `beanlens` is in the zip and tar.gz; on macOS it is at `beanlens.app/Contents/MacOS/beanlens`.
+
+### Build from source
+
+Needs the latest stable [Rust](https://rustup.rs) and `git`.
 
 ```sh
 git clone https://github.com/YuuuuuuYu/beanlens
@@ -60,6 +79,22 @@ beanlens-app ~/work/my-spring-project
 | ctrl-shift-t | new terminal |
 | ctrl-r | read again |
 
+### Running and debugging
+
+![stopped at a breakpoint](docs/images/debug.png)
+
+Pick a run configuration at the top and press **Run** or **Debug**. Click left of a line number to set a breakpoint. Choose IntelliJ or Eclipse shortcuts in the settings.
+
+| Action | IntelliJ | Eclipse |
+|---|---|---|
+| debug / run | shift-F9 / shift-F10 | F11 / ctrl-F11 |
+| breakpoint | ctrl-F8 | ctrl-shift-b |
+| continue | F9 | F8 |
+| step over | F8 | F6 |
+| step into / out | F7 / shift-F8 | F5 / F7 |
+
+Your project's own Gradle or Maven does the running, and build files are not modified. Values of environment variables in a configuration are never shown.
+
 ## Command line
 
 ```sh
@@ -68,6 +103,7 @@ beanlens review --base main          # changes since the branch left main
 beanlens review --json               # for agents and CI
 beanlens flow 'POST /orders'         # from an API down to tables
 beanlens table orders                # APIs that reach this table
+beanlens runs                        # run configurations and the commands they become
 ```
 
 ## License

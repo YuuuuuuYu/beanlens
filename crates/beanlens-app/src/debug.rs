@@ -247,7 +247,7 @@ impl Workspace {
             .collect();
         let mut intro = String::new();
         for s in &l.steps {
-            intro.push_str(&format!("$ {}\n", shown(&s.argv)));
+            intro.push_str(&format!("$ {}\n", run::command_line(&s.argv)));
         }
         l.about.iter().for_each(|a| intro.push_str(&format!("  {a}\n")));
         let cwd = l.steps.first().map(|s| s.cwd.clone()).unwrap_or_else(|| m.project.root.clone());
@@ -564,18 +564,6 @@ fn relocate(text: &str, line: u32, content: &str) -> Option<u32> {
         .min_by_key(|l| l.abs_diff(line))
 }
 
-/// 터미널에 보여줄 명령. 그대로 붙여 넣어도 되게 따옴표를 붙인다.
-fn shown(argv: &[String]) -> String {
-    argv.iter()
-        .map(|a| {
-            let a = run::mask(a);
-            let plain = |c: char| c.is_alphanumeric() || "-_./:=,@%+\\".contains(c);
-            if !a.is_empty() && a.chars().all(plain) { a } else { format!("'{}'", a.replace('\'', "'\\''")) }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 /// 처음 여는 프로젝트의 단축키. 쓰던 도구의 설정 파일을 보고 정한다.
 pub(super) fn guess_keys(root: &Path) -> Keys {
     let eclipse = [".project", ".classpath", ".settings"].iter().any(|f| root.join(f).exists());
@@ -589,7 +577,7 @@ pub(super) const OUT: Command = Command::Step(Depth::Out);
 
 #[cfg(test)]
 mod tests {
-    use super::{map_line, relocate, same_text, shown};
+    use super::{map_line, relocate, same_text};
 
     #[test]
     fn breakpoints_follow_their_line() {
@@ -603,11 +591,5 @@ mod tests {
         let (old, new) = ("a();\nb();\nc();\n", "// 1\n// 2\na();\nB();\nc();\n");
         assert_eq!([1, 2, 3].map(|l| map_line(old, new, l)), [Some(3), None, Some(5)]);
         assert!(same_text("a\r\nb\r\n", "a\nb\n") && !same_text("a", "b"));
-    }
-
-    #[test]
-    fn commands_are_shown_quoted_and_masked() {
-        let argv = ["mvn", "-Dtest=a b", "-Ddb.password=x", "it's"].map(String::from);
-        assert_eq!(shown(&argv), "mvn '-Dtest=a b' '-Ddb.password=***' 'it'\\''s'");
     }
 }

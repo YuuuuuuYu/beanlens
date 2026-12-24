@@ -2,6 +2,7 @@ use beanlens_core::flow::{FlowNode, flow};
 use beanlens_core::index::{BeanKind, EntryKind, Index, Target};
 use beanlens_core::project::{FileData, Project};
 use beanlens_core::review::{ChangeKind, Review, Status, review};
+use beanlens_core::run::{self, RunKind};
 use beanlens_core::text::{self, Lang};
 use std::io::Write;
 use std::path::PathBuf;
@@ -21,6 +22,7 @@ beanlens - Spring 프로젝트를 실행하지 않고 읽어서 구조와 변경
                      예) beanlens flow 'POST /orders'
                          beanlens flow OrderService.create
   table [이름]       테이블을 쓰는 쿼리와 그 쿼리에 닿는 API
+  runs               IntelliJ·Eclipse 실행 구성과, 실행할 때 쓰는 명령
 
   -C <폴더>          프로젝트 폴더 (기본: 현재 폴더)
   -h, --help         도움말
@@ -43,6 +45,7 @@ Usage: beanlens <command> [args] [-C <project dir>]
                      e.g. beanlens flow 'POST /orders'
                           beanlens flow OrderService.create
   table [name]       queries that use a table and the APIs that reach them
+  runs               IntelliJ/Eclipse run configurations and the commands they become
 
   -C <dir>           project directory (default: current)
   -h, --help         help
@@ -92,7 +95,7 @@ fn run(l: Lang, out: &mut String) -> Result<ExitCode, String> {
         out.push_str(l.pick(HELP_KO, HELP_EN));
         return Ok(ExitCode::SUCCESS);
     };
-    if !matches!(cmd.as_str(), "review" | "scan" | "api" | "flow" | "table") {
+    if !matches!(cmd.as_str(), "review" | "scan" | "api" | "flow" | "table" | "runs") {
         return Err(format!("{}: {cmd} (beanlens --help)", l.pick("모르는 명령입니다", "unknown command")));
     }
     let p = Project::open(&dir).map_err(|e| {
@@ -113,9 +116,34 @@ fn run(l: Lang, out: &mut String) -> Result<ExitCode, String> {
         "scan" => scan(l, &p, &ix, out),
         "api" => api(&ix, &arg, out),
         "flow" => show_flow(l, &ix, &arg, out)?,
+        "runs" => runs(l, &p, &ix, out),
         _ => table(l, &ix, &arg, out),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// 실행하지 않고 보여주기만 한다.
+fn runs(l: Lang, p: &Project, ix: &Index, out: &mut String) {
+    let found = run::find(p, ix);
+    if found.configs.is_empty() {
+        out.push_str(l.pick("실행 구성을 찾지 못했습니다\n", "No run configurations found\n"));
+    }
+    let work = std::env::temp_dir().join("beanlens");
+    for c in &found.configs {
+        let from = c.origin.label().unwrap_or(l.pick("소스에서 찾음", "found in source"));
+        out.push_str(&format!("{}  ({from})\n", c.name));
+        if let RunKind::Attach { host, port } = &c.kind {
+            out.push_str(&format!("  {} {host}:{port}\n", l.pick("디버거 연결", "attach the debugger to")));
+            continue;
+        }
+        match run::plan(c, p, None, &work, l) {
+            Ok(plan) => {
+                plan.steps.iter().for_each(|s| out.push_str(&format!("  $ {}\n", run::command_line(&s.argv))));
+                plan.about.iter().for_each(|a| out.push_str(&format!("    {a}\n")));
+            }
+            Err(e) => out.push_str(&format!("  {}\n", run::error(l, &e))),
+        }
+    }
 }
 
 fn scan(l: Lang, p: &Project, ix: &Index, out: &mut String) {
