@@ -142,7 +142,7 @@ fn gradle_project_with_intellij_files() {
     assert_eq!(env(&l, "BEANLENS_ARGS"), "--server.port=8081\u{1}--title=내 가게");
     let vm = env(&l, "BEANLENS_JVM");
     assert!(vm.starts_with("-Dspring.profiles.active=local\u{1}-Xmx512m"), "{vm}");
-    assert!(vm.contains(&format!("-Dlog.dir={}/logs", p.root.display())), "{vm}");
+    assert!(vm.contains(&format!("-Dlog.dir={}/logs", p.root.display())) && !vm.contains(r"\\?\"), "{vm}");
     assert!(env(&l, "BEANLENS_DEBUG").contains("server=n") && env(&l, "BEANLENS_DEBUG").ends_with("127.0.0.1:4000"));
     // 보여주는 글과 명령에는 비밀 값이 없다.
     let shown = format!("{:?}{:?}", l.about, s.argv);

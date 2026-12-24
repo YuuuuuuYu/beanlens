@@ -136,9 +136,9 @@ pub(crate) struct Vm<'a> {
     placed: HashMap<(u64, u64), Vec<i32>>,
     by_request: HashMap<i32, u64>,
     step: Option<(i32, u64)>,
-    /// JDK 8에서 안으로 들어갈 때 함께 거는 메서드 진입 알림
+    /// 안으로 들어갈 때 함께 거는 메서드 진입 알림. JVM의 단계 실행만으로는
+    /// Spring 프록시와 트랜잭션 처리를 지나 불리는 첫 메서드를 놓친다
     entries: Vec<i32>,
-    needs_entries: bool,
     skips: u32,
     depth: Depth,
     halts: VecDeque<Halt>,
@@ -220,7 +220,6 @@ impl<'a> Vm<'a> {
             by_request: HashMap::new(),
             step: None,
             entries: vec![],
-            needs_entries: false,
             skips: 0,
             depth: Depth::Over,
             halts: VecDeque::new(),
@@ -285,8 +284,6 @@ impl<'a> Vm<'a> {
         let mut i = self.input(&b);
         let (_, _, _) = (i.string()?, i.i32()?, i.i32()?);
         let (version, name) = (i.string()?, i.string()?);
-        // JDK 8의 JVM은 줄 번호 없는 프록시를 지나 들어간 첫 메서드를 놓친다.
-        self.needs_entries = version.starts_with("1.");
         on(Event::Connected(format!("{name} {version}")));
         let wanted = std::mem::take(&mut self.wanted);
         self.set_breakpoints(wanted, on)
@@ -656,7 +653,7 @@ impl<'a> Vm<'a> {
         }
         let b = self.ask(15, 1, o.u8(COUNT).i32(1))?;
         self.step = Some((self.input(&b).i32()?, thread));
-        if d == Depth::Into && self.needs_entries {
+        if d == Depth::Into {
             const THREAD_ONLY: u8 = 3;
             const CLASS_MATCH: u8 = 5;
             for p in roots(&self.packages) {

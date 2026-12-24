@@ -117,9 +117,16 @@ pub fn read_lossy(p: &Path) -> Option<String> {
     })
 }
 
+/// 심볼릭 링크를 푼 절대 경로. Windows가 앞에 붙이는 `\\?\`는 뗀다. `cmd.exe`와 빌드 도구가 읽지 못한다.
+pub fn canonical(p: &Path) -> std::io::Result<PathBuf> {
+    let c = p.canonicalize()?;
+    let plain = c.to_str().and_then(|s| s.strip_prefix(r"\\?\")).filter(|s| s.as_bytes().get(1) == Some(&b':'));
+    Ok(plain.map(PathBuf::from).unwrap_or(c))
+}
+
 impl Project {
     pub fn open(root: &Path) -> std::io::Result<Self> {
-        let root = root.canonicalize()?;
+        let root = canonical(root)?;
         let mut paths = vec![];
         let mut skipped = vec![];
         walk(&root, &root, false, &mut paths, &mut skipped)?;
