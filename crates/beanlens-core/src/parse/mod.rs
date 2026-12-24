@@ -39,21 +39,26 @@ fn is_comment(n: Node) -> bool {
 
 /// 주석과 공백을 뺀 토큰. `skip`이 참인 하위 노드는 통째로 건너뛴다.
 pub(crate) fn tokens<'a>(n: Node, src: &'a str, skip: &dyn Fn(Node) -> bool, out: &mut Vec<&'a str>) {
-    if is_comment(n) || skip(n) {
-        return;
-    }
-    // 문자열은 안의 공백도 의미가 있으므로 통째로 넣는다.
-    if n.child_count() == 0 || n.kind().contains("string_literal") {
-        let t = text(n, src).trim();
-        // 세미콜론과 끝 쉼표는 Kotlin 보정과 서식 차이로 생길 수 있다.
-        if !t.is_empty() && t != ";" {
-            out.push(t);
-        }
-        return;
-    }
     let mut c = n.walk();
-    for ch in n.children(&mut c) {
-        tokens(ch, src, skip, out);
+    loop {
+        let n = c.node();
+        let stop = is_comment(n) || skip(n);
+        // 문자열은 안의 공백도 의미가 있으므로 통째로 넣는다.
+        if !stop && !n.kind().contains("string_literal") && c.goto_first_child() {
+            continue;
+        }
+        if !stop {
+            let t = text(n, src).trim();
+            // 세미콜론과 끝 쉼표는 Kotlin 보정과 서식 차이로 생길 수 있다.
+            if !t.is_empty() && t != ";" {
+                out.push(t);
+            }
+        }
+        while !c.goto_next_sibling() {
+            if !c.goto_parent() {
+                return;
+            }
+        }
     }
 }
 

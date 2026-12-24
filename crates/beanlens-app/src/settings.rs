@@ -1,0 +1,126 @@
+//! 사용자 설정. 프로젝트 폴더가 아니라 사용자 폴더에 저장한다.
+
+use beanlens_core::text::Lang;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Layout {
+    Source,
+    Command,
+    #[default]
+    Split,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Look {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub layout: Layout,
+    pub look: Look,
+    /// `ko`, `en`. 없으면 시스템 언어
+    pub lang: Option<String>,
+    pub max_agents: usize,
+    /// 모든 작업을 합친 메모리 예산(MB)
+    pub memory_budget_mb: Option<u64>,
+    /// 에이전트 하나의 메모리 상한(MB). 넘으면 끝낸다
+    pub agent_memory_mb: Option<u64>,
+    /// 에이전트 하나의 시간 상한(분). 넘으면 끝낸다
+    pub agent_minutes: Option<u64>,
+    /// 마지막으로 실행한 에이전트 명령
+    pub agent_command: String,
+    pub recent: Vec<PathBuf>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            layout: Layout::default(),
+            look: Look::default(),
+            lang: None,
+            max_agents: 1,
+            memory_budget_mb: None,
+            agent_memory_mb: None,
+            agent_minutes: None,
+            agent_command: String::new(),
+            recent: vec![],
+        }
+    }
+}
+
+impl Settings {
+    pub fn file() -> Option<PathBuf> {
+        // 테스트가 사용자의 설정을 읽거나 바꾸지 않게 한다.
+        if cfg!(test) {
+            return None;
+        }
+        let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let dir = if cfg!(windows) {
+            var("APPDATA")?
+        } else if cfg!(target_os = "macos") {
+            var("HOME")?.join("Library/Application Support")
+        } else {
+            var("XDG_CONFIG_HOME").or_else(|| Some(var("HOME")?.join(".config")))?
+        };
+        Some(dir.join("beanlens").join("settings.json"))
+    }
+
+    /// 읽지 못하면 기본값으로 시작한다. 모르는 항목은 무시한다.
+    pub fn load() -> Self {
+        let mut s: Self = Self::file()
+            .and_then(|f| std::fs::read(f).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        s.max_agents = s.max_agents.clamp(1, 32);
+        s
+    }
+
+    pub fn save(&self) {
+        let Some(f) = Self::file() else { return };
+        let Ok(b) = serde_json::to_vec_pretty(self) else { return };
+        if let Some(d) = f.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        // 쓰는 도중에 꺼져도 설정이 깨지지 않게 한다.
+        let tmp = f.with_extension("tmp");
+        if std::fs::write(&tmp, b).is_ok() {
+            let _ = std::fs::rename(tmp, f);
+        }
+    }
+
+    pub fn language(&self) -> Lang {
+        match self.lang.as_deref() {
+            Some("ko") => Lang::Ko,
+            Some(_) => Lang::En,
+            None => Lang::detect(),
+        }
+    }
+
+    pub fn opened(&mut self, p: PathBuf) {
+        self.recent.retain(|r| *r != p);
+        self.recent.insert(0, p);
+        self.recent.truncate(8);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_or_partial_files_still_load() {
+        let s: Settings = serde_json::from_str(r#"{"layout":"command","unknown":1}"#).unwrap();
+        assert_eq!((s.layout, s.max_agents), (Layout::Command, 1));
+        let again: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(s, again);
+    }
+}

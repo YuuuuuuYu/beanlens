@@ -1,6 +1,6 @@
 //! 한 메서드에서 시작해 쿼리와 테이블까지 이어지는 흐름.
 
-use crate::index::{BeanKind, Index, Target};
+use crate::index::{BeanKind, Index, Origin, Target};
 use std::collections::HashSet;
 
 #[derive(Debug, Clone)]
@@ -60,14 +60,12 @@ impl FlowNode {
     /// 매퍼/저장소 메서드와 그 쿼리는 한 줄로 합쳐 보여준다. 합칠 수 있으면 쿼리 번호를 돌려준다.
     pub fn merged_query(&self, ix: &Index) -> Option<usize> {
         let Target::Method(m) = self.target else { return None };
-        let b = ix.bean(ix.methods[m].ty)?;
-        if !matches!(b.kind, BeanKind::Mapper | BeanKind::Repository) || ix.method(m).has_body {
-            return None;
-        }
-        match self.children.as_slice() {
-            [FlowNode { target: Target::Query(q), .. }] => Some(*q),
-            _ => None,
-        }
+        let [FlowNode { target: Target::Query(q), .. }] = self.children.as_slice() else { return None };
+        let mapper = !ix.method(m).has_body
+            && ix.bean(ix.methods[m].ty).is_some_and(|b| matches!(b.kind, BeanKind::Mapper | BeanKind::Repository));
+        // QueryDSL처럼 메서드 본문이 곧 쿼리인 경우
+        let same = ix.queries[*q].origin == Origin::Querydsl;
+        (mapper || same).then_some(*q)
     }
 
     pub fn walk(&self, f: &mut dyn FnMut(&FlowNode)) {

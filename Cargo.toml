@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-default-members = ["crates/beanlens-core", "crates/beanlens-cli"]
+default-members = ["crates/beanlens-core", "crates/beanlens-run", "crates/beanlens-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +11,7 @@ repository = "https://github.com/YuuuuuuYu/beanlens"
 
 [workspace.dependencies]
 beanlens-core = { path = "crates/beanlens-core" }
+beanlens-run = { path = "crates/beanlens-run" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
@@ -23,3 +24,16 @@ lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# 크기를 우선하되, 시간이 가장 많이 드는 소스 읽기만 속도를 우선한다.
+[profile.release.package.beanlens-core]
+opt-level = 3
+
+[profile.release.package.tree-sitter]
+opt-level = 3
+
+[profile.release.package.tree-sitter-java]
+opt-level = 3
+
+[profile.release.package.tree-sitter-kotlin-sg]
+opt-level = 3

@@ -154,3 +154,75 @@ pub fn branches(root: &Path) -> Vec<String> {
 pub fn toplevel(root: &Path) -> Option<PathBuf> {
     text(root, &["rev-parse", "--show-toplevel"]).ok().map(PathBuf::from)
 }
+
+/// 한 파일의 통합 diff. 추적하지 않는 새 파일은 전체를 추가로 만든다.
+pub fn patch(root: &Path, base: &str, path: &str, context: usize) -> Result<String, String> {
+    let u = format!("-U{context}");
+    let d = run(
+        root,
+        &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--relative", &u, base, "--", path],
+    )?;
+    if !d.is_empty() {
+        return Ok(String::from_utf8_lossy(&d).into_owned());
+    }
+    let tracked = !run(root, &["ls-files", "-z", "--", path])?.is_empty();
+    let Some(text) = (!tracked).then(|| crate::project::read_lossy(&root.join(path))).flatten() else {
+        return Ok(String::new());
+    };
+    let n = text.lines().count();
+    if n == 0 {
+        return Ok(String::new());
+    }
+    let mut out = format!("--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{n} @@\n");
+    for l in text.lines() {
+        out.push('+');
+        out.push_str(l);
+        out.push('\n');
+    }
+    if !text.ends_with('\n') {
+        out.push_str("\\ No newline at end of file\n");
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineMark {
+    Added,
+    Changed,
+    /// 이 줄 위에서 지워진 줄이 있다
+    RemovedAbove,
+}
+
+/// `-U0` diff에서 새 파일의 바뀐 줄(1부터)을 읽는다.
+pub fn marks(patch: &str) -> Vec<(u32, LineMark)> {
+    let mut out = vec![];
+    for l in patch.lines().filter(|l| l.starts_with("@@ ")) {
+        let mut it = l.split_whitespace().skip(1);
+        let range = |s: Option<&str>| -> Option<(u32, u32)> {
+            let s = s?.get(1..)?;
+            Some(match s.split_once(',') {
+                Some((a, b)) => (a.parse().ok()?, b.parse().ok()?),
+                None => (s.parse().ok()?, 1),
+            })
+        };
+        let (Some((_, gone)), Some((start, new))) = (range(it.next()), range(it.next())) else { continue };
+        if new == 0 {
+            out.push((start + 1, LineMark::RemovedAbove));
+        }
+        let m = if gone == 0 { LineMark::Added } else { LineMark::Changed };
+        out.extend((start..start + new).map(|n| (n, m)));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_marks() {
+        let p = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n@@ -3,2 +2,0 @@ fn\n-c\n-d\n@@ -9,0 +8,2 @@\n+e\n+f\n";
+        use LineMark::*;
+        assert_eq!(marks(p), [(1, Changed), (3, RemovedAbove), (8, Added), (9, Added)]);
+    }
+}

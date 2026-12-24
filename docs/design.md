@@ -6,9 +6,9 @@
 
 ```
 crates/
-  beanlens-core   분석: 프로젝트 인식, 파싱, Spring 인덱스, 변경 리뷰, 실행 구성 가져오기
+  beanlens-core   분석: 프로젝트 인식, 파싱, Spring 인덱스, 변경 리뷰
   beanlens-run    실행: 대기열, 동시 실행 수, 메모리·시간 상한
-  beanlens-debug  JDWP 디버거
+  beanlens-debug  JDWP 디버거 (5단계 예정)
   beanlens-cli    명령줄 프로그램 `beanlens`
   beanlens-app    화면 프로그램 `beanlens-app` (GPUI Kit)
 ```
@@ -54,9 +54,10 @@ tree-sitter는 문법만 본다. 다음은 확정할 수 없으므로 표시만 
 | 작업별 메모리 상한 | 없음. 정하면 넘는 작업을 종료한다 |
 | 작업별 시간 상한 | 없음. 정하면 넘는 작업을 종료한다 |
 
-작업마다 프로세스 그룹을 만들고, 멈출 때 그룹 전체를 끝낸다. 메모리는 자식까지 더해서 잰다.
+메모리는 자식까지 더해서 잰다. 작업이 끝나거나 멈추면 자손을 모두 끝낸다. 작업마다 환경 변수에 표식을 남겨, Gradle 데몬처럼 부모와 연결을 끊은 프로세스도 찾는다.
+작업이 없을 때는 상태를 살피지 않는다.
 
-## 5. 디버깅
+## 5. 디버깅 (5단계 예정)
 
 JDWP로 JVM에 직접 연결한다. 줄 번호 표를 쓰므로 `.java`와 `.kt`가 같은 방식으로 동작한다.
 범위: 중단점, 스택, 지역 변수·필드 보기, 한 줄 실행, 계속. 식 평가와 핫 스왑은 제외한다.
@@ -87,3 +88,7 @@ JDWP로 JVM에 직접 연결한다. 줄 번호 표를 쓰므로 `.java`와 `.kt`
 | tree-sitter, -java, -kotlin | 파싱 | MIT |
 | quick-xml | MyBatis XML | MIT |
 | alacritty_terminal, portable-pty | 터미널 | Apache-2.0 / MIT |
+| sysinfo | 메모리·프로세스 확인 | MIT |
+| notify | 파일 변화 감지 | CC0-1.0 |
+
+Kotlin 문법은 `tree-sitter-kotlin-sg`를 쓴다. `-ng`와 비교해 읽지 못하는 파일이 적었고(1.7% 대 6.4%, Exposed 991개 파일), 화면 부품이 쓰는 것과 같다. 두 문법은 C 심볼 이름이 같아 함께 넣으면 안 된다.

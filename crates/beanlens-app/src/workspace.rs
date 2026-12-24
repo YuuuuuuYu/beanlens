@@ -1,0 +1,1095 @@
+//! 주 화면: 목록, 소스, 명령을 배치하고 잇는다.
+
+use crate::code::{self, Code, Loaded, Marks, Saved};
+use crate::model::{self, Changed, Model};
+use crate::nav::{self, Goto, Kind, Node};
+use crate::settings::{Layout, Look, Settings};
+use crate::terminal::{START, Terminal, TerminalEvent};
+use beanlens_core::git;
+use beanlens_core::review::Status;
+use beanlens_core::text::{self, Lang};
+use beanlens_run::{End, JobId, JobInfo, JobKind, JobSpec, JobState, Limits, Supervisor, WaitReason};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::diff::{Diff, DiffFile, DiffLinePosition, DiffSide, DiffState};
+use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
+use gpui_kit::component::list::ListItem;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tree::{TreeEvent, TreeItem, TreeState, tree};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _, Theme, ThemeMode,
+    TitleBar, h_flex, v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+actions!(
+    beanlens,
+    [ShowSource, ShowCommand, ShowSplit, Save, Refresh, FocusFilter, NewTerminal, ToggleDiff, OpenFolder, Quit]
+);
+
+/// macOS에서는 cmd, 그 밖에서는 ctrl
+macro_rules! key {
+    ($k:literal) => {
+        if cfg!(target_os = "macos") { concat!("cmd-", $k) } else { concat!("ctrl-", $k) }
+    };
+}
+
+pub fn bind_keys(cx: &mut App) {
+    // 터미널에서는 셸이 쓰는 키(ctrl-r 등)를 빼앗지 않는다.
+    let out = Some("Workspace && !Terminal");
+    let any = Some("Workspace");
+    cx.bind_keys([
+        KeyBinding::new(key!("1"), ShowSource, any),
+        KeyBinding::new(key!("2"), ShowCommand, any),
+        KeyBinding::new(key!("3"), ShowSplit, any),
+        KeyBinding::new(key!("shift-t"), NewTerminal, any),
+        KeyBinding::new(key!("s"), Save, out),
+        KeyBinding::new(key!("r"), Refresh, out),
+        KeyBinding::new(key!("k"), FocusFilter, out),
+        KeyBinding::new(key!("d"), ToggleDiff, out),
+        KeyBinding::new(key!("o"), OpenFolder, out),
+        KeyBinding::new(key!("q"), Quit, any),
+    ]);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavTab {
+    Changes,
+    Structure,
+    Files,
+}
+
+/// 목록 한 줄을 그리는 데 필요한 것
+#[derive(Clone)]
+struct Row {
+    kind: Kind,
+    lead: SharedString,
+    label: SharedString,
+    note: SharedString,
+    status: Option<Status>,
+    unsure: bool,
+    lazy: bool,
+    level: usize,
+    goto: Option<Goto>,
+    details: Vec<String>,
+}
+
+type Rows = Rc<RefCell<HashMap<SharedString, Row>>>;
+
+pub struct Workspace {
+    settings: Settings,
+    lang: Lang,
+    root: Option<PathBuf>,
+    model: Option<Arc<Model>>,
+    error: Option<String>,
+    loading: bool,
+    /// 읽는 동안 들어온 변화. 끝나면 이어서 처리한다
+    pending: Pending,
+    base: String,
+    tab: NavTab,
+    filter: Entity<InputState>,
+    tree: Entity<TreeState>,
+    rows: Rows,
+    /// 사용자가 펼치거나 접은 줄
+    toggled: HashMap<SharedString, bool>,
+    selected: Option<SharedString>,
+    title: Option<Row>,
+    codes: Vec<Code>,
+    active: Option<usize>,
+    notice: Option<String>,
+    sup: Supervisor,
+    jobs: Vec<JobInfo>,
+    terms: HashMap<JobId, Entity<Terminal>>,
+    job: Option<JobId>,
+    job_tabs: ScrollHandle,
+    command: Entity<InputState>,
+    kind: JobKind,
+    ticking: bool,
+    watcher: Option<notify::RecommendedWatcher>,
+    watch_task: Option<Task<()>>,
+    focus: FocusHandle,
+    _subs: Vec<Subscription>,
+    _output: Task<()>,
+}
+
+#[derive(Default)]
+struct Pending {
+    all: bool,
+    git: bool,
+    files: BTreeSet<String>,
+}
+
+impl Pending {
+    fn is_empty(&self) -> bool {
+        !self.all && !self.git && self.files.is_empty()
+    }
+
+    fn add(&mut self, c: Changed) {
+        match c {
+            Changed::All => self.all = true,
+            Changed::Git => self.git = true,
+            Changed::Files(f) => self.files.extend(f),
+        }
+    }
+}
+
+impl Focusable for Workspace {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Workspace {
+    pub fn new(root: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let settings = Settings::load();
+        let lang = settings.language();
+        apply_look(settings.look, window, cx);
+        let filter = cx.new(|cx| InputState::new(window, cx));
+        let command = cx.new(|cx| InputState::new(window, cx).default_value(settings.agent_command.clone()));
+        let tree = cx.new(|cx| TreeState::new(cx));
+
+        // 출력이 화면보다 빨리 쏟아지면 읽기 쪽이 기다린다. 메모리가 한없이 늘지 않는다.
+        let (tx, rx) = async_channel::bounded::<(JobId, Vec<u8>)>(64);
+        let limits = limits_of(&settings);
+        let sup = Supervisor::new(
+            limits,
+            Arc::new(move |id, b| {
+                // 테스트용 실행기는 다른 스레드가 깨우는 것을 허용하지 않는다.
+                if cfg!(test) {
+                    return;
+                }
+                let _ = tx.send_blocking((id, b.to_vec()));
+            }),
+        );
+        let output = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(first) = rx.recv().await {
+                let mut batch = vec![first];
+                while batch.len() < 32
+                    && let Ok(x) = rx.try_recv()
+                {
+                    batch.push(x);
+                }
+                let ok = this.update(cx, |this, cx| {
+                    for (id, b) in batch {
+                        if b.is_empty() {
+                            this.tick(cx);
+                        } else if let Some(t) = this.terms.get(&id) {
+                            t.update(cx, |t, cx| t.output(&b, cx));
+                        }
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+                // 쏟아지는 출력이 화면 갱신을 막지 않게 잠깐 양보한다.
+                cx.background_executor().timer(Duration::from_millis(4)).await;
+            }
+        });
+
+        let subs = vec![
+            cx.subscribe_in(&filter, window, |this, _, e: &InputEvent, _, cx| {
+                if matches!(e, InputEvent::Change) {
+                    this.rebuild(cx);
+                }
+            }),
+            cx.subscribe_in(&command, window, |this, _, e: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = e {
+                    this.run_command(window, cx);
+                }
+            }),
+            cx.subscribe(&tree, |this, _, e: &TreeEvent, cx| {
+                let (id, open) = match e {
+                    TreeEvent::Expanded(id) => (id, true),
+                    TreeEvent::Collapsed(id) => (id, false),
+                };
+                this.toggled.insert(id.clone(), open);
+                let lazy = this.rows.borrow().get(id).is_some_and(|r| r.lazy);
+                if open && lazy {
+                    let id = id.clone();
+                    // 목록이 자기 갱신을 끝낸 다음에 바꾼다.
+                    let this = cx.weak_entity();
+                    cx.defer(move |cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.selected = Some(id);
+                            this.rebuild(cx);
+                        });
+                    });
+                }
+            }),
+            cx.observe_in(&tree, window, |this, tree, window, cx| {
+                if this.rows.borrow().is_empty() && tree.read(cx).focus_handle(cx).is_focused(window) {
+                    this.focus_list(window, cx);
+                }
+                let id = tree.read(cx).selected_item().map(|i| i.id.clone());
+                if id.is_some() && id != this.selected {
+                    this.selected = id;
+                    this.open_selected(window, cx);
+                }
+            }),
+            // 프로그램이 끝날 때 띄운 프로세스를 남기지 않는다.
+            cx.on_app_quit(|this, _| {
+                this.sup.shutdown();
+                async {}
+            }),
+            cx.observe_window_appearance(window, |this, window, cx| {
+                if this.settings.look == Look::System {
+                    apply_look(Look::System, window, cx);
+                }
+            }),
+        ];
+
+        let mut this = Self {
+            lang,
+            root: None,
+            model: None,
+            error: None,
+            loading: false,
+            pending: Pending::default(),
+            base: "HEAD".into(),
+            tab: NavTab::Changes,
+            filter,
+            tree,
+            rows: Rows::default(),
+            toggled: HashMap::new(),
+            selected: None,
+            title: None,
+            codes: vec![],
+            active: None,
+            notice: None,
+            sup,
+            jobs: vec![],
+            terms: HashMap::new(),
+            job: None,
+            job_tabs: ScrollHandle::new(),
+            command,
+            kind: JobKind::Agent,
+            ticking: false,
+            watcher: None,
+            watch_task: None,
+            focus: cx.focus_handle(),
+            settings,
+            _subs: subs,
+            _output: output,
+        };
+        this.placeholders(window, cx);
+        if let Some(r) = root {
+            this.open_root(r, window, cx);
+        }
+        this.focus.focus(window, cx);
+        this
+    }
+
+    fn t<'a>(&self, ko: &'a str, en: &'a str) -> &'a str {
+        self.lang.pick(ko, en)
+    }
+
+    fn placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let f = self.t("API, 메서드, 테이블 찾기", "Find an API, method or table").to_string();
+        self.filter.update(cx, |s, cx| s.set_placeholder(f, window, cx));
+        let c = match self.kind {
+            JobKind::Agent => self.t("에이전트 명령. 예: claude", "Agent command, e.g. claude"),
+            JobKind::Command => self.t("명령. 예: ./gradlew test", "Command, e.g. ./gradlew test"),
+        }
+        .to_string();
+        self.command.update(cx, |s, cx| s.set_placeholder(c, window, cx));
+    }
+
+    // ── 프로젝트 ────────────────────────────────────────────
+
+    fn open_root(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(f) = self.unsaved().first() {
+            self.notice = Some(format!(
+                "{}: {f}",
+                self.t("저장하지 않은 파일이 있습니다. 먼저 저장하세요", "Save this file first")
+            ));
+            cx.notify();
+            return;
+        }
+        let root = root.canonicalize().unwrap_or(root);
+        self.settings.opened(root.clone());
+        self.settings.save();
+        window.set_window_title(&format!("{} - beanlens", name_of(&root)));
+        self.root = Some(root);
+        self.model = None;
+        self.error = None;
+        self.base = "HEAD".into();
+        self.toggled.clear();
+        self.selected = None;
+        self.title = None;
+        self.codes.clear();
+        self.active = None;
+        self.pending = Pending { all: true, ..Default::default() };
+        self.start_watch(window, cx);
+        self.load(window, cx);
+        self.rebuild(cx);
+    }
+
+    fn start_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        let (tx, rx) = async_channel::unbounded::<Changed>();
+        self.watcher = None;
+        self.watch_task = Some(cx.spawn_in(window, async move |this, cx| {
+            // 폴더가 많으면 등록에 시간이 걸리므로 화면을 막지 않고 한다.
+            let w =
+                cx.background_executor().spawn(async move { model::watch(&root, move |c| drop(tx.try_send(c))) }).await;
+            if this.update(cx, |this, _| this.watcher = w).is_err() {
+                return;
+            }
+            while let Ok(first) = rx.recv().await {
+                // 에이전트가 여러 파일을 연달아 고치므로 잠잠해질 때까지 모은다.
+                let mut p = Pending::default();
+                p.add(first);
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(300)).await;
+                    let mut more = false;
+                    while let Ok(c) = rx.try_recv() {
+                        p.add(c);
+                        more = true;
+                    }
+                    if !more {
+                        break;
+                    }
+                }
+                let r = this.update_in(cx, |this, window, cx| {
+                    let restart = p.all && cfg!(target_os = "linux");
+                    this.pending.all |= p.all;
+                    this.pending.git |= p.git;
+                    this.pending.files.extend(p.files);
+                    this.load(window, cx);
+                    if restart {
+                        this.start_watch(window, cx);
+                    }
+                });
+                if r.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.loading || self.pending.is_empty() {
+            return;
+        }
+        let Some(root) = self.root.clone() else { return };
+        let p = std::mem::take(&mut self.pending);
+        let before = self
+            .model
+            .as_ref()
+            .filter(|_| !p.all)
+            .map(|m| (m.project.clone(), p.files.iter().cloned().collect::<Vec<_>>()));
+        let base = self.base.clone();
+        self.loading = true;
+        cx.notify();
+        let asked = (root.clone(), base.clone());
+        let job = cx.background_executor().spawn(async move { model::load(&root, &base, before) });
+        cx.spawn_in(window, async move |this, cx| {
+            let r = job.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.loading = false;
+                // 읽는 사이에 다른 프로젝트나 기준으로 바꿨으면 버린다.
+                let same = this.root.as_ref() == Some(&asked.0) && this.base == asked.1;
+                if same {
+                    match r {
+                        Ok(m) => {
+                            let first = this.model.is_none();
+                            this.model = Some(Arc::new(m));
+                            this.error = None;
+                            let has = this.model.as_ref().is_some_and(|m| {
+                                m.review.as_ref().is_ok_and(|r| !r.changes.is_empty() || !r.others.is_empty())
+                            });
+                            if first && !has {
+                                this.tab = NavTab::Structure;
+                            }
+                            this.sync_codes(window, cx);
+                        }
+                        Err(e) => this.error = Some(e),
+                    }
+                    this.rebuild(cx);
+                }
+                this.load(window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn set_base(&mut self, base: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.base != base {
+            self.base = base;
+            self.tab = NavTab::Changes;
+            self.pending.git = true;
+            self.load(window, cx);
+        }
+    }
+
+    // ── 목록 ────────────────────────────────────────────────
+
+    fn rebuild(&mut self, cx: &mut Context<Self>) {
+        let l = self.lang;
+        let nodes = match &self.model {
+            None => vec![],
+            Some(m) => {
+                let r = m.review.as_ref().ok();
+                match self.tab {
+                    NavTab::Changes => r.map(|r| nav::changes(l, &m.index, r)).unwrap_or_default(),
+                    NavTab::Structure => {
+                        let open: HashSet<String> =
+                            self.toggled.iter().filter(|(_, o)| **o).map(|(k, _)| k.to_string()).collect();
+                        nav::structure(l, &m.index, &open)
+                    }
+                    NavTab::Files => nav::files(&m.project, r),
+                }
+            }
+        };
+        let q = self.filter.read(cx).value().to_string();
+        let nodes = nav::filter(nodes, &q);
+        let mut rows = HashMap::new();
+        let items: Vec<TreeItem> = nodes.into_iter().map(|n| self.item(n, &mut rows)).collect();
+        *self.rows.borrow_mut() = rows;
+        let keep = self.selected.clone();
+        self.tree.update(cx, |t, cx| {
+            t.set_items(items, cx);
+            // 다시 만들어도 보던 줄을 그대로 둔다.
+            if let Some(ix) = keep.and_then(|id| t.index_of(&id)) {
+                t.set_selected_index(Some(ix), cx);
+            }
+        });
+        cx.notify();
+    }
+
+    fn item(&self, n: Node, rows: &mut HashMap<SharedString, Row>) -> TreeItem {
+        let id: SharedString = n.id.into();
+        let open = self.toggled.get(&id).copied().unwrap_or(n.open);
+        let folder = n.lazy || !n.children.is_empty();
+        let children: Vec<TreeItem> = n.children.into_iter().map(|c| self.item(c, rows)).collect();
+        let label: SharedString = n.label.into();
+        rows.insert(
+            id.clone(),
+            Row {
+                kind: n.kind,
+                lead: n.lead.into(),
+                label: label.clone(),
+                note: n.note.into(),
+                status: n.status,
+                unsure: n.unsure,
+                lazy: n.lazy,
+                level: n.level,
+                goto: n.goto,
+                details: n.details,
+            },
+        );
+        TreeItem::new(id, label).folder(folder).expanded(open).children(children)
+    }
+
+    fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.selected.as_ref().and_then(|id| self.rows.borrow().get(id).cloned()) else { return };
+        if let Some(g) = row.goto.clone() {
+            self.open_file(&g, window, cx);
+            self.title = Some(row);
+        }
+        cx.notify();
+    }
+
+    fn set_tab(&mut self, tab: NavTab, cx: &mut Context<Self>) {
+        self.tab = tab;
+        self.rebuild(cx);
+    }
+
+    // ── 소스 ────────────────────────────────────────────────
+
+    fn open_file(&mut self, g: &Goto, window: &mut Window, cx: &mut Context<Self>) {
+        self.notice = None;
+        let Some(m) = self.model.clone() else { return };
+        // 저장하지 않은 파일은 남겨 두고, 나머지는 닫아 메모리를 아낀다.
+        if self.active.is_some_and(|a| {
+            !self.codes[a].dirty && (self.codes[a].path != g.path || self.codes[a].removed != g.removed)
+        }) {
+            let a = self.active.take().expect("열린 파일");
+            self.codes.remove(a);
+        }
+        let found = self.codes.iter().position(|c| c.path == g.path && c.removed == g.removed);
+        let ix = match found {
+            Some(i) => i,
+            None => {
+                let (text, readonly) = if g.removed {
+                    let r = m.review.as_ref().ok();
+                    match r.and_then(|r| r.base_src.get(&g.path).cloned()) {
+                        Some(t) => (t, true),
+                        None => {
+                            self.active = None;
+                            self.notice =
+                                Some(self.t("지워진 파일이라 보여줄 내용이 없습니다", "This file was deleted").into());
+                            return;
+                        }
+                    }
+                } else {
+                    match code::load(&m.project.root.join(&g.path)) {
+                        Loaded::Text(t) => (t, false),
+                        Loaded::Lossy(t) => (t, true),
+                        Loaded::Unreadable => {
+                            self.active = None;
+                            self.notice = Some(format!(
+                                "{}: {}",
+                                g.path,
+                                self.t("글로 볼 수 없는 파일입니다", "not a text file")
+                            ));
+                            return;
+                        }
+                    }
+                };
+                self.codes.push(self.new_code(&g.path, text, readonly, g.removed, window, cx));
+                self.codes.len() - 1
+            }
+        };
+        self.active = Some(ix);
+        self.refresh_marks(ix);
+        let c = &mut self.codes[ix];
+        *c.marks.unit.borrow_mut() = (g.end_line > g.line).then_some(g.line..g.end_line + 1);
+        let line = g.line.saturating_sub(1);
+        // 찾은 줄이 위에서 네 번째쯤 오게 한다.
+        let height = (cx.theme().mono_font_size * 1.5).round();
+        c.editor.update(cx, |e, cx| {
+            e.set_cursor_position(pos(line), window, cx);
+            e.set_scroll_offset(point(px(0.), -height * line.saturating_sub(3) as f32), cx);
+        });
+        self.update_diff(cx);
+        // 커서를 옮기며 가져온 포커스를 목록에 돌려주어 화살표로 계속 훑게 한다.
+        let h = self.tree.read(cx).focus_handle(cx);
+        h.focus(window, cx);
+        cx.notify();
+    }
+
+    fn new_code(
+        &self,
+        path: &str,
+        text: String,
+        readonly: bool,
+        removed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Code {
+        let marks = Rc::new(Marks::default());
+        let editor = cx.new(|cx| {
+            let mut e = EditorState::new(window, cx)
+                .soft_wrap(false)
+                .language(code::language(path))
+                .default_value(text.replace("\r\n", "\n"));
+            e.create_line_decorations_collection(marks.clone(), cx);
+            e
+        });
+        let p = path.to_string();
+        let watch = cx.subscribe_in(&editor, window, move |this, e, ev: &InputEvent, _, cx| {
+            if !matches!(ev, InputEvent::Change) {
+                return;
+            }
+            let now = e.read(cx).value();
+            if let Some(c) = this.codes.iter_mut().find(|c| c.path == p && !c.removed) {
+                let dirty = now.as_ref() != c.disk.replace("\r\n", "\n");
+                if dirty != c.dirty {
+                    c.dirty = dirty;
+                    cx.notify();
+                }
+            }
+        });
+        Code {
+            path: path.into(),
+            editor,
+            disk: text,
+            dirty: false,
+            conflict: false,
+            readonly,
+            removed,
+            marks,
+            diff: None,
+            show_diff: false,
+            _watch: watch,
+        }
+    }
+
+    fn refresh_marks(&self, ix: usize) {
+        let c = &self.codes[ix];
+        let Some(m) = &self.model else { return };
+        let lines = match &m.review {
+            Ok(r) if !c.removed => {
+                git::patch(&m.project.root, &r.base, &c.path, 0).map(|p| git::marks(&p)).unwrap_or_default()
+            }
+            _ => vec![],
+        };
+        *c.marks.lines.borrow_mut() = lines.into_iter().collect();
+    }
+
+    fn update_diff(&mut self, cx: &mut Context<Self>) {
+        let Some(c) = self.active.map(|a| &mut self.codes[a]) else { return };
+        if !c.show_diff {
+            c.diff = None;
+            return;
+        }
+        let Some(m) = &self.model else { return };
+        let Ok(r) = &m.review else { return };
+        let patch = git::patch(&m.project.root, &r.base, &c.path, 4).unwrap_or_default();
+        let files = DiffFile::parse(&patch).unwrap_or_default();
+        match &c.diff {
+            Some(d) => d.update(cx, |d, cx| d.set_files(files, cx)),
+            None => c.diff = Some(cx.new(|cx| DiffState::new(files, cx))),
+        }
+        let at = c.marks.unit.borrow().as_ref().map(|u| u.start as usize);
+        if let (Some(d), Some(line)) = (&c.diff, at) {
+            let p = DiffLinePosition::new(c.path.clone(), DiffSide::Modified, line);
+            d.update(cx, |d, cx| {
+                if d.has_line(&p) {
+                    d.scroll_to_line(p, cx);
+                }
+            });
+        }
+    }
+
+    /// 디스크가 바뀌었을 때 열린 파일을 맞춘다. 고치던 내용은 절대 버리지 않는다.
+    fn sync_codes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(m) = self.model.clone() else { return };
+        for i in 0..self.codes.len() {
+            self.refresh_marks(i);
+            let c = &mut self.codes[i];
+            if c.removed {
+                continue;
+            }
+            let text = match code::load(&m.project.root.join(&c.path)) {
+                Loaded::Text(t) | Loaded::Lossy(t) => t,
+                Loaded::Unreadable => {
+                    c.conflict = c.dirty;
+                    continue;
+                }
+            };
+            if text == c.disk {
+                continue;
+            }
+            if c.dirty {
+                c.conflict = true;
+            } else {
+                c.disk = text.clone();
+                replace_text(&c.editor, &text, window, cx);
+            }
+        }
+        self.update_diff(cx);
+    }
+
+    fn save(&mut self, _: &Save, _: &mut Window, cx: &mut Context<Self>) {
+        let (Some(a), Some(m)) = (self.active, self.model.clone()) else { return };
+        let c = &mut self.codes[a];
+        if c.readonly || !c.dirty {
+            return;
+        }
+        let text = code::restore_newlines(&c.disk, &c.editor.read(cx).value());
+        match code::save(&m.project.root.join(&c.path), &c.disk, &text) {
+            Saved::Ok => {
+                c.disk = text;
+                c.dirty = false;
+                c.conflict = false;
+                self.notice = None;
+            }
+            Saved::Conflict => c.conflict = true,
+            Saved::Failed(e) => self.notice = Some(format!("{}: {e}", self.t("저장하지 못했습니다", "Could not save"))),
+        }
+        cx.notify();
+    }
+
+    /// 충돌 해결: 디스크 내용을 받아들이거나 내 내용으로 덮는다.
+    fn resolve(&mut self, mine: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(a), Some(m)) = (self.active, self.model.clone()) else { return };
+        let c = &mut self.codes[a];
+        let full = m.project.root.join(&c.path);
+        c.conflict = false;
+        if mine {
+            // 지금 디스크에 있는 내용을 본 것으로 치고 다시 저장한다.
+            match code::load(&full) {
+                Loaded::Text(t) => c.disk = t,
+                _ => {
+                    let text = c.editor.read(cx).value().to_string();
+                    if std::fs::write(&full, &text).is_ok() {
+                        c.disk = text;
+                        c.dirty = false;
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
+            self.save(&Save, window, cx);
+        } else if let Loaded::Text(t) = code::load(&full) {
+            c.disk = t.clone();
+            c.dirty = false;
+            replace_text(&c.editor, &t, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_diff(&mut self, _: &ToggleDiff, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(a) = self.active {
+            self.codes[a].show_diff = !self.codes[a].show_diff;
+            self.update_diff(cx);
+            cx.notify();
+        }
+    }
+
+    // ── 명령 ────────────────────────────────────────────────
+
+    fn run_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.command.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        if self.kind == JobKind::Agent {
+            self.settings.agent_command = text.clone();
+            self.settings.save();
+        }
+        self.start_job(text, self.kind, window, cx);
+    }
+
+    fn start_job(&mut self, command: String, kind: JobKind, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cwd) = self.root.clone() else { return };
+        let agent = kind == JobKind::Agent;
+        let title = match command.split_whitespace().next() {
+            Some(_) => command.chars().take(40).collect(),
+            None => self.t("터미널", "Terminal").to_string(),
+        };
+        // 화면을 먼저 만들어야 첫 출력을 놓치지 않는다. 출력은 이 함수가 끝난 뒤에야 전달된다.
+        let id = self.sup.submit(JobSpec {
+            title,
+            command,
+            cwd,
+            kind,
+            memory_limit: self.settings.agent_memory_mb.filter(|_| agent).map(|m| m * 1024 * 1024),
+            time_limit: self.settings.agent_minutes.filter(|_| agent).map(|m| Duration::from_secs(m * 60)),
+            rows: START.0,
+            cols: START.1,
+        });
+        let term = cx.new(Terminal::new);
+        cx.subscribe(&term, move |this, _, e: &TerminalEvent, _| match e {
+            TerminalEvent::Input(b) => this.sup.write(id, b),
+            TerminalEvent::Resize { rows, cols } => this.sup.resize(id, *rows, *cols),
+        })
+        .detach();
+        self.terms.insert(id, term);
+        if self.settings.layout == Layout::Source {
+            self.set_layout(Layout::Split, window, cx);
+        }
+        self.show_job(id, window, cx);
+        self.tick(cx);
+        self.keep_ticking(cx);
+    }
+
+    fn show_job(&mut self, id: JobId, window: &mut Window, cx: &mut Context<Self>) {
+        self.job = Some(id);
+        self.jobs = self.sup.jobs();
+        if let Some(i) = self.jobs.iter().position(|j| j.id == id) {
+            self.job_tabs.scroll_to_item(i);
+        }
+        if let Some(t) = self.terms.get(&id) {
+            t.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn close_job(&mut self, id: JobId, window: &mut Window, cx: &mut Context<Self>) {
+        let done = self.jobs.iter().any(|j| j.id == id && matches!(j.state, JobState::Done(_)));
+        if done {
+            self.sup.remove(id);
+            self.terms.remove(&id);
+        } else {
+            self.sup.stop(id);
+            self.keep_ticking(cx);
+        }
+        self.tick(cx);
+        if done && self.job == Some(id) {
+            match self.jobs.last().map(|j| j.id) {
+                Some(next) => self.show_job(next, window, cx),
+                None => {
+                    self.job = None;
+                    self.focus.focus(window, cx);
+                }
+            }
+        }
+    }
+
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        self.sup.tick();
+        self.jobs = self.sup.jobs();
+        cx.notify();
+    }
+
+    /// 작업이 있을 때만 상태를 살핀다. 쉬고 있을 때는 아무 일도 하지 않는다.
+    fn keep_ticking(&mut self, cx: &mut Context<Self>) {
+        if self.ticking {
+            return;
+        }
+        self.ticking = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                let wait = this.update(cx, |this, cx| {
+                    this.tick(cx);
+                    let ending = this.jobs.iter().any(|j| matches!(j.state, JobState::Ending(_)));
+                    this.ticking = this.sup.is_active();
+                    this.ticking.then(|| Duration::from_millis(if ending { 150 } else { 1000 }))
+                });
+                match wait {
+                    Ok(Some(d)) => cx.background_executor().timer(d).await,
+                    _ => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn set_agents(&mut self, n: usize, cx: &mut Context<Self>) {
+        self.settings.max_agents = n.clamp(1, 32);
+        self.settings.save();
+        self.sup.set_limits(limits_of(&self.settings));
+        self.tick(cx);
+        self.keep_ticking(cx);
+    }
+
+    // ── 배치와 설정 ─────────────────────────────────────────
+
+    /// 목록이 비어 있으면 화면에 없으므로 전체 화면에 포커스를 둔다.
+    fn focus_list(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let empty = self.rows.borrow().is_empty();
+        let h = if empty { self.focus.clone() } else { self.tree.read(cx).focus_handle(cx) };
+        h.focus(window, cx);
+    }
+
+    fn set_layout(&mut self, l: Layout, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.layout = l;
+        self.settings.save();
+        // 사라지는 쪽에 포커스가 남으면 단축키가 먹지 않는다. 보이는 쪽으로 옮긴다.
+        match l {
+            Layout::Source => self.focus_list(window, cx),
+            Layout::Command => match self.job {
+                Some(id) => self.show_job(id, window, cx),
+                None => self.command.update(cx, |c, cx| c.focus(window, cx)),
+            },
+            Layout::Split => {}
+        }
+        cx.notify();
+    }
+
+    fn change_settings(&mut self, f: impl FnOnce(&mut Settings), window: &mut Window, cx: &mut Context<Self>) {
+        f(&mut self.settings);
+        self.settings.save();
+        self.lang = self.settings.language();
+        self.sup.set_limits(limits_of(&self.settings));
+        apply_look(self.settings.look, window, cx);
+        self.placeholders(window, cx);
+        self.rebuild(cx);
+        self.open_selected(window, cx);
+    }
+
+    fn pick_folder(&mut self, _: &OpenFolder, window: &mut Window, cx: &mut Context<Self>) {
+        let rx =
+            cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: None });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(p))) = rx.await
+                && let Some(p) = p.into_iter().next()
+            {
+                let _ = this.update_in(cx, |this, window, cx| this.open_root(p, window, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// 닫아도 되면 참. 저장하지 않은 파일이나 실행 중인 작업이 있으면 묻고, 닫기를 고르면 스스로 닫는다.
+    pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (unsaved, running, l) = (self.unsaved(), self.running(), self.lang);
+        if unsaved.is_empty() && running == 0 {
+            return true;
+        }
+        let mut detail = vec![];
+        if !unsaved.is_empty() {
+            detail.push(format!("{}: {}", l.pick("저장하지 않은 파일", "Unsaved files"), unsaved.join(", ")));
+        }
+        if running > 0 {
+            detail.push(format!("{}: {running}", l.pick("닫으면 멈추는 작업", "Jobs that will stop")));
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            l.pick("beanlens를 닫을까요?", "Close beanlens?"),
+            Some(&detail.join("\n")),
+            &[l.pick("닫기", "Close"), l.pick("취소", "Cancel")],
+            cx,
+        );
+        cx.spawn_in(window, async move |_, cx| {
+            if answer.await == Ok(0) {
+                let _ = cx.update(|window, _| window.remove_window());
+            }
+        })
+        .detach();
+        false
+    }
+
+    fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        if self.may_close(window, cx) {
+            window.remove_window();
+        }
+    }
+
+    fn unsaved(&self) -> Vec<String> {
+        self.codes.iter().filter(|c| c.dirty).map(|c| c.path.clone()).collect()
+    }
+
+    fn running(&self) -> usize {
+        self.jobs.iter().filter(|j| matches!(j.state, JobState::Running)).count()
+    }
+}
+
+fn pos(line: u32) -> gpui_kit::component::input::Position {
+    gpui_kit::component::input::Position::new(line, 0)
+}
+
+/// 내용만 바꾸고 커서, 스크롤, 포커스는 그대로 둔다.
+fn replace_text(e: &Entity<EditorState>, text: &str, window: &mut Window, cx: &mut App) {
+    let back = window.focused(cx);
+    e.update(cx, |e, cx| {
+        let (at, scroll) = (e.cursor_position(), e.scroll_offset());
+        e.set_value(text.replace("\r\n", "\n"), window, cx);
+        e.set_cursor_position(at, window, cx);
+        e.set_scroll_offset(scroll, cx);
+    });
+    if let Some(b) = back {
+        b.focus(window, cx);
+    }
+}
+
+fn name_of(p: &std::path::Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
+}
+
+fn limits_of(s: &Settings) -> Limits {
+    Limits { max_agents: s.max_agents, memory_budget: s.memory_budget_mb.map(|m| m * 1024 * 1024) }
+}
+
+fn apply_look(look: Look, window: &mut Window, cx: &mut App) {
+    let dark = match look {
+        Look::Light => false,
+        Look::Dark => true,
+        Look::System => matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark),
+    };
+    Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, Some(window), cx);
+    Theme::update(cx, |t| {
+        t.radius = px(4.);
+        t.font_size = px(14.);
+        let c = &mut t.colors;
+        if dark {
+            c.background = rgb(0x1b1e1d).into();
+            c.foreground = rgb(0xdfe4e1).into();
+            c.sidebar = rgb(0x171a19).into();
+            c.title_bar = rgb(0x171a19).into();
+            c.border = rgb(0x2e3331).into();
+            c.muted = rgb(0x262b29).into();
+            c.muted_foreground = rgb(0x8f9994).into();
+            c.primary = rgb(0x5fb795).into();
+            c.button_primary = c.primary;
+            c.button_primary_hover = rgb(0x73c5a5).into();
+            c.button_primary_active = rgb(0x52a583).into();
+            c.button_primary_foreground = rgb(0x0f1a15).into();
+            c.primary_foreground = rgb(0x0f1a15).into();
+            c.list_active = rgb(0x243a32).into();
+            c.list_active_border = rgb(0x5fb795).into();
+            c.list_hover = rgb(0x222725).into();
+        } else {
+            c.background = rgb(0xffffff).into();
+            c.foreground = rgb(0x1d2421).into();
+            c.sidebar = rgb(0xf5f7f6).into();
+            c.title_bar = rgb(0xf5f7f6).into();
+            c.border = rgb(0xdce1de).into();
+            c.muted = rgb(0xeef1ef).into();
+            c.muted_foreground = rgb(0x66716c).into();
+            c.primary = rgb(0x1f6b50).into();
+            c.button_primary = c.primary;
+            c.button_primary_hover = rgb(0x287d5f).into();
+            c.button_primary_active = rgb(0x185843).into();
+            c.button_primary_foreground = rgb(0xffffff).into();
+            c.primary_foreground = rgb(0xffffff).into();
+            c.list_active = rgb(0xdcebe4).into();
+            c.list_active_border = rgb(0x1f6b50).into();
+            c.list_hover = rgb(0xebefed).into();
+        }
+        // 줄 번호 자리도 소스와 같은 바탕을 쓴다.
+        let bg = t.colors.background;
+        let h = &mut Arc::make_mut(&mut t.highlight_theme).style;
+        h.editor_background = Some(bg);
+        h.editor_gutter_background = Some(bg);
+    });
+}
+
+#[path = "view.rs"]
+mod view;
+
+#[cfg(test)]
+mod tests {
+    use super::{JobKind, Layout, NavTab, Workspace, bind_keys};
+    use gpui_kit::{Entity, Focusable as _, TestAppContext, VisualTestContext};
+    use std::path::Path;
+
+    fn open(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_keys(cx);
+        });
+        let (w, cx) = cx.add_window_view(|window, cx| Workspace::new(None, window, cx));
+        w.update(cx, |w, cx| {
+            w.root = Some(Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        (w, cx)
+    }
+
+    #[gpui_kit::test]
+    fn shortcuts_work_after_the_focused_side_is_hidden(cx: &mut TestAppContext) {
+        let (w, cx) = open(cx);
+        let layout = |cx: &mut VisualTestContext| w.read_with(cx, |w, _| w.settings.layout);
+        cx.update(|window, cx| w.update(cx, |w, cx| w.start_job("sleep 20".into(), JobKind::Command, window, cx)));
+        cx.run_until_parked();
+        // 터미널에 포커스가 있는 채로 소스만 보기
+        for (key, want) in [("1", Layout::Source), ("2", Layout::Command), ("3", Layout::Split), ("1", Layout::Source)]
+        {
+            let m = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
+            cx.simulate_keystrokes(&format!("{m}-{key}"));
+            cx.run_until_parked();
+            assert_eq!(layout(cx), want);
+        }
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-k" } else { "ctrl-k" });
+        cx.run_until_parked();
+        let focused = cx.update(|window, cx| w.read(cx).filter.read(cx).focus_handle(cx).is_focused(window));
+        assert!(focused, "찾기 칸으로 가야 한다");
+        cx.simulate_input("주문 order");
+        assert_eq!(w.read_with(cx, |w, cx| w.filter.read(cx).value().to_string()), "주문 order");
+        w.update(cx, |w, _| w.sup.shutdown());
+    }
+
+    #[gpui_kit::test]
+    fn agents_wait_their_turn(cx: &mut TestAppContext) {
+        let (w, cx) = open(cx);
+        cx.update(|window, cx| {
+            w.update(cx, |w, cx| {
+                for _ in 0..3 {
+                    w.start_job("sleep 20".into(), JobKind::Agent, window, cx);
+                }
+                assert_eq!(w.running(), 1);
+                w.set_agents(2, cx);
+                assert_eq!(w.running(), 2);
+                w.set_agents(0, cx);
+                assert_eq!(w.settings.max_agents, 1);
+                assert_eq!(w.running(), 2, "줄여도 하던 일은 멈추지 않는다");
+                w.sup.shutdown();
+                assert_eq!(w.tab, NavTab::Changes);
+            })
+        });
+    }
+}
