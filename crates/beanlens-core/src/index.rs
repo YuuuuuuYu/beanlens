@@ -145,6 +145,8 @@ pub struct Bean {
 #[serde(rename_all = "snake_case")]
 pub enum EntryKind {
     Http,
+    /// 여러 요청에 공통으로 걸리는 필터, 인터셉터, AOP, 예외 처리
+    Common,
     Graphql,
     Message,
     Event,
@@ -176,6 +178,8 @@ pub struct ConfigUse {
     /// `@ConfigurationProperties`처럼 앞부분만 가리키는가
     pub prefix: bool,
     pub ty: usize,
+    /// `@Value`가 붙은 필드. 이 필드를 쓰는 메서드만 영향을 받는다.
+    pub field: Option<String>,
     pub line: u32,
 }
 
@@ -234,7 +238,15 @@ const JPA_BASE: &[&str] = &[
     "Neo4jRepository",
 ];
 const PLUS_BASE: &[&str] = &["BaseMapper", "MySqlMapper", "MPJBaseMapper"];
-const SQL_TEMPLATES: &[&str] = &["EntityManager", "JdbcTemplate", "NamedParameterJdbcTemplate", "JdbcClient", "JdbcOperations", "NamedParameterJdbcOperations", "DatabaseClient"];
+const SQL_TEMPLATES: &[&str] = &[
+    "EntityManager",
+    "JdbcTemplate",
+    "NamedParameterJdbcTemplate",
+    "JdbcClient",
+    "JdbcOperations",
+    "NamedParameterJdbcOperations",
+    "DatabaseClient",
+];
 const HTTP: &[(&str, &str)] = &[
     ("GetMapping", "GET"),
     ("PostMapping", "POST"),
@@ -399,13 +411,17 @@ impl Index {
             match &f.data {
                 FileData::Source(_, s) if !f.is_test => {
                     for (di, t) in s.types.iter().enumerate() {
-                        let fqn = if s.package.is_empty() { t.name.clone() } else { format!("{}.{}", s.package, t.name) };
+                        let fqn =
+                            if s.package.is_empty() { t.name.clone() } else { format!("{}.{}", s.package, t.name) };
                         let id = self.types.len();
                         self.by_fqn.entry(fqn.clone()).or_insert(id);
                         let mut own = vec![];
                         for (mi, m) in t.methods.iter().enumerate() {
-                            let args: Vec<_> =
-                                m.params.iter().map(|p| p.ty.as_ref().map(|t| t.display()).unwrap_or_default()).collect();
+                            let args: Vec<_> = m
+                                .params
+                                .iter()
+                                .map(|p| p.ty.as_ref().map(|t| t.display()).unwrap_or_default())
+                                .collect();
                             own.push(self.methods.len());
                             self.methods.push(MethodNode {
                                 ty: id,
@@ -747,8 +763,14 @@ impl Index {
                     notes: vec![],
                 };
                 let q = if let Some(a) = d.annotations.iter().find(|a| a.simple() == "Query") {
-                    let native = a.arg("nativeQuery").is_some_and(|e| *e == Expr::Ref("true".into()) || *e == Expr::Other("true".into()));
-                    let (text, exact) = a.arg("value").or(a.arg("nativeQuery").and(None)).map(|e| self.eval_lossy(t, e)).unwrap_or_default();
+                    let native = a
+                        .arg("nativeQuery")
+                        .is_some_and(|e| *e == Expr::Ref("true".into()) || *e == Expr::Other("true".into()));
+                    let (text, exact) = a
+                        .arg("value")
+                        .or(a.arg("nativeQuery").and(None))
+                        .map(|e| self.eval_lossy(t, e))
+                        .unwrap_or_default();
                     let mut tables = if native { sql::tables(&text) } else { self.entity_tables(&text) };
                     // `#{#entityName}`은 이 저장소의 엔티티다.
                     if text.contains("#entityName") || (tables.is_empty() && !text.is_empty()) {
@@ -761,8 +783,10 @@ impl Index {
                         notes: if exact { vec![] } else { vec![Note::BuiltString] },
                         ..base
                     }
-                } else if let Some(a) =
-                    d.annotations.iter().find(|a| is_mapper && matches!(a.simple(), "Select" | "Insert" | "Update" | "Delete"))
+                } else if let Some(a) = d
+                    .annotations
+                    .iter()
+                    .find(|a| is_mapper && matches!(a.simple(), "Select" | "Insert" | "Update" | "Delete"))
                 {
                     let (text, exact) = a.arg("value").map(|e| self.eval_lossy(t, e)).unwrap_or_default();
                     let script = text.contains("<script>");
@@ -852,7 +876,13 @@ impl Index {
             let ups: Vec<usize> = std::iter::once(t).chain(self.supers[t].iter().filter_map(|s| s.id)).collect();
             let base = if controller {
                 ups.iter()
-                    .find_map(|u| self.ty(*u).annotations.iter().find(|a| a.simple() == "RequestMapping").map(|a| self.paths(*u, a)))
+                    .find_map(|u| {
+                        self.ty(*u)
+                            .annotations
+                            .iter()
+                            .find(|a| a.simple() == "RequestMapping")
+                            .map(|a| self.paths(*u, a))
+                    })
                     .unwrap_or_else(|| vec![String::new()])
             } else {
                 vec![]
@@ -873,20 +903,58 @@ impl Index {
                         for b in &base {
                             for p in &paths {
                                 for v in &verbs {
-                                    out.push(Entry { kind: EntryKind::Http, method: m, label: format!("{v} {}", join(b, p)) });
+                                    out.push(Entry {
+                                        kind: EntryKind::Http,
+                                        method: m,
+                                        label: format!("{v} {}", join(b, p)),
+                                    });
                                 }
                             }
                         }
                         continue;
                     }
                 }
+                let up = |names: &[&str]| self.supers[t].iter().any(|s| names.contains(&s.simple()));
+                let common = match md.name.as_str() {
+                    "doFilterInternal" | "doFilter" => up(&["OncePerRequestFilter", "GenericFilterBean", "Filter"]),
+                    "filter" => up(&["WebFilter", "GlobalFilter"]),
+                    "preHandle" | "postHandle" | "afterCompletion" => {
+                        up(&["HandlerInterceptor", "HandlerInterceptorAdapter"])
+                    }
+                    _ => false,
+                };
+                let advice = d.annotations.iter().any(|a| a.simple() == "Aspect").then(|| {
+                    md.annotations.iter().find(|a| {
+                        matches!(a.simple(), "Around" | "Before" | "After" | "AfterReturning" | "AfterThrowing")
+                    })
+                });
+                let handler = md.annotations.iter().find(|a| a.simple() == "ExceptionHandler");
+                if common {
+                    out.push(Entry { kind: EntryKind::Common, method: m, label: self.method_name(m) });
+                }
+                if let Some(a) = advice.flatten().or(handler) {
+                    let what = a.arg("value").or(a.arg("pointcut")).map(|e| self.eval_list(t, e).join(", "));
+                    out.push(Entry {
+                        kind: EntryKind::Common,
+                        method: m,
+                        label: format!("@{} {}", a.simple(), what.unwrap_or_else(|| self.method_name(m))),
+                    });
+                }
                 if bean.is_none() {
                     continue;
                 }
                 for (n, args) in LISTENERS {
                     if let Some(a) = self.ann(&md.annotations, file, n) {
-                        let what = args.iter().find_map(|k| a.arg(k)).map(|e| self.eval_list(t, e).join(", ")).unwrap_or_default();
-                        out.push(Entry { kind: EntryKind::Message, method: m, label: format!("@{n} {what}").trim().into() });
+                        let what = args
+                            .iter()
+                            .find_map(|k| a.arg(k))
+                            .map(|e| self.eval_list(t, e).join(", "))
+                            .unwrap_or_default();
+                        out.push(Entry {
+                            kind: EntryKind::Message,
+                            method: m,
+                            label: format!("@{n} {what}").trim().into(),
+                        });
                     }
                 }
                 for n in ["QueryMapping", "MutationMapping", "SubscriptionMapping", "SchemaMapping", "BatchMapping"] {
@@ -895,14 +963,22 @@ impl Index {
                         out.push(Entry {
                             kind: EntryKind::Graphql,
                             method: m,
-                            label: format!("{} {}", n.trim_end_matches("Mapping"), what.unwrap_or_else(|| md.name.clone())),
+                            label: format!(
+                                "{} {}",
+                                n.trim_end_matches("Mapping"),
+                                what.unwrap_or_else(|| md.name.clone())
+                            ),
                         });
                     }
                 }
                 for n in ["EventListener", "TransactionalEventListener", "ApplicationModuleListener"] {
                     if md.annotations.iter().any(|a| a.simple() == n) {
                         let ev = md.params.first().and_then(|p| p.ty.as_ref()).map(|t| t.display()).unwrap_or_default();
-                        out.push(Entry { kind: EntryKind::Event, method: m, label: format!("@{n} {ev}").trim().into() });
+                        out.push(Entry {
+                            kind: EntryKind::Event,
+                            method: m,
+                            label: format!("@{n} {ev}").trim().into(),
+                        });
                     }
                 }
                 if let Some(a) = self.ann(&md.annotations, file, "Scheduled") {
@@ -911,7 +987,11 @@ impl Index {
                         .iter()
                         .map(|(k, e)| format!("{k}={}", self.eval(t, e, 0).unwrap_or_else(|| self.eval_lossy(t, e).0)))
                         .collect();
-                    out.push(Entry { kind: EntryKind::Schedule, method: m, label: format!("@Scheduled {}", what.join(", ")) });
+                    out.push(Entry {
+                        kind: EntryKind::Schedule,
+                        method: m,
+                        label: format!("@Scheduled {}", what.join(", ")),
+                    });
                 }
                 let runner = md.name == "run"
                     && self.supers[t].iter().any(|s| matches!(s.simple(), "CommandLineRunner" | "ApplicationRunner"));
@@ -957,7 +1037,8 @@ impl Index {
             let mut dsl_line = 0;
             for c in &calls {
                 // 문자열로 부르는 MyBatis/iBATIS: `selectList("order.find", …)`
-                if let Some(id) = c.arg0.as_ref().and_then(|e| self.eval(t, e, 0)).filter(|s| !s.contains(char::is_whitespace))
+                if let Some(id) =
+                    c.arg0.as_ref().and_then(|e| self.eval(t, e, 0)).filter(|s| !s.contains(char::is_whitespace))
                     && let Some(q) = self.query_by_key.get(&id).copied()
                     && self.queries[q].origin == Origin::MybatisXml
                 {
@@ -965,7 +1046,18 @@ impl Index {
                     continue;
                 }
                 if querydsl
-                    && matches!(c.name.as_str(), "selectFrom" | "from" | "update" | "delete" | "insert" | "join" | "leftJoin" | "innerJoin" | "rightJoin")
+                    && matches!(
+                        c.name.as_str(),
+                        "selectFrom"
+                            | "from"
+                            | "update"
+                            | "delete"
+                            | "insert"
+                            | "join"
+                            | "leftJoin"
+                            | "innerJoin"
+                            | "rightJoin"
+                    )
                     && let Some(Expr::Ref(r)) = &c.arg0
                     && let Some(table) = self.querydsl_table(m, r)
                 {
@@ -977,7 +1069,8 @@ impl Index {
             }
             if !dsl.is_empty() {
                 let d = self.method(m);
-                let write = calls.iter().any(|c| matches!(c.name.as_str(), "update" | "delete" | "insert") && c.arg0.is_some());
+                let write =
+                    calls.iter().any(|c| matches!(c.name.as_str(), "update" | "delete" | "insert") && c.arg0.is_some());
                 let q = Query {
                     key: format!("{}!dsl", self.methods[m].key),
                     name: self.method_name(m),
@@ -1113,12 +1206,8 @@ impl Index {
         let t = self.methods[m].ty;
         let d = self.ty(t);
         let field = d.fields.iter().find(|f| f.name == p[0]);
-        let ctor_param = d
-            .methods
-            .iter()
-            .filter(|m| m.name == "<init>")
-            .flat_map(|m| &m.params)
-            .find(|x| x.name == p[0]);
+        let ctor_param =
+            d.methods.iter().filter(|m| m.name == "<init>").flat_map(|m| &m.params).find(|x| x.name == p[0]);
         let wanted = field
             .map(|f| &f.annotations)
             .into_iter()
@@ -1141,7 +1230,8 @@ impl Index {
 
     fn find_methods(&self, t: usize, name: &str, argc: Option<usize>) -> Vec<usize> {
         for u in std::iter::once(t).chain(self.supers[t].iter().filter_map(|s| s.id)) {
-            let named: Vec<usize> = self.methods_of[u].iter().copied().filter(|m| self.method(*m).name == name).collect();
+            let named: Vec<usize> =
+                self.methods_of[u].iter().copied().filter(|m| self.method(*m).name == name).collect();
             if named.is_empty() {
                 continue;
             }
@@ -1207,7 +1297,11 @@ impl Index {
                         Some(self.rtype(self.methods[x].ty, ret, &none))
                     }
                     // `Optional<T>.orElseThrow()` 같은 포장 풀기
-                    None if matches!(name.as_str(), "orElseThrow" | "orElse" | "orElseGet" | "get" | "getObject" | "getIfAvailable" | "block") => {
+                    None if matches!(
+                        name.as_str(),
+                        "orElseThrow" | "orElse" | "orElseGet" | "get" | "getObject" | "getIfAvailable" | "block"
+                    ) =>
+                    {
                         on.args.first().cloned()
                     }
                     None => None,
@@ -1251,39 +1345,43 @@ impl Index {
         let mut out = vec![];
         for t in 0..self.types.len() {
             let d = self.ty(t);
-            let mut add = |key: &str, prefix: bool, line: u32| {
+            let mut add = |key: &str, prefix: bool, line: u32, field: Option<&str>| {
                 if !key.is_empty() {
-                    out.push(ConfigUse { key: key.to_string(), prefix, ty: t, line });
+                    out.push(ConfigUse { key: key.to_string(), prefix, ty: t, field: field.map(str::to_string), line });
                 }
             };
-            let mut value = |a: &Annotation| {
+            let mut value = |a: &Annotation, field: Option<&str>| {
                 if a.simple() == "Value"
                     && let Some(e) = a.arg("value")
                 {
                     for k in placeholders(&self.eval_lossy(t, e).0) {
-                        add(&k, false, a.line);
+                        add(&k, false, a.line, field);
                     }
                 }
             };
             for f in &d.fields {
-                f.annotations.iter().for_each(&mut value);
+                f.annotations.iter().for_each(|a| value(a, Some(&f.name)));
             }
             for m in &d.methods {
-                m.annotations.iter().for_each(&mut value);
-                m.params.iter().flat_map(|p| &p.annotations).for_each(&mut value);
+                m.annotations.iter().for_each(|a| value(a, None));
+                m.params.iter().for_each(|p| p.annotations.iter().for_each(|a| value(a, Some(&p.name))));
             }
             let anns = d.annotations.iter().chain(d.methods.iter().flat_map(|m| &m.annotations));
             for a in anns {
                 match a.simple() {
                     "ConfigurationProperties" => {
                         if let Some(p) = a.arg("prefix").or(a.arg("value")).and_then(|e| self.eval(t, e, 0)) {
-                            add(&p, true, a.line);
+                            add(&p, true, a.line, None);
                         }
                     }
                     "ConditionalOnProperty" => {
-                        let p = a.arg("prefix").and_then(|e| self.eval(t, e, 0)).map(|p| format!("{p}.")).unwrap_or_default();
+                        let p = a
+                            .arg("prefix")
+                            .and_then(|e| self.eval(t, e, 0))
+                            .map(|p| format!("{p}."))
+                            .unwrap_or_default();
                         for n in a.arg("name").or(a.arg("value")).map(|e| self.eval_list(t, e)).unwrap_or_default() {
-                            add(&format!("{p}{n}"), false, a.line);
+                            add(&format!("{p}{n}"), false, a.line, None);
                         }
                     }
                     _ => {}
@@ -1293,7 +1391,7 @@ impl Index {
                 if matches!(c.name.as_str(), "getProperty" | "getRequiredProperty")
                     && let Some(k) = c.arg0.as_ref().and_then(|e| self.eval(t, e, 0))
                 {
-                    add(&k, false, c.line);
+                    add(&k, false, c.line, None);
                 }
             }
         }
@@ -1309,6 +1407,33 @@ impl Index {
                 x == k || (u.prefix && k.starts_with(&x) && k[x.len()..].starts_with(['.', '[']))
             })
             .collect()
+    }
+
+    /// 이 필드를 쓰는 메서드. 필드를 모르면(생성자에서 다른 이름으로 옮기는 등) 클래스의 모든 메서드.
+    pub fn field_users(&self, t: usize, field: Option<&str>) -> Vec<usize> {
+        let all = &self.methods_of[t];
+        let known = field.filter(|f| self.ty(t).fields.iter().any(|x| x.name == *f));
+        match known {
+            Some(f) => all.iter().copied().filter(|m| self.method(*m).uses.iter().any(|u| u == f)).collect(),
+            None => all.clone(),
+        }
+    }
+
+    /// 본문 없는 메서드를 구현한 메서드들
+    pub fn implementations(&self, m: usize) -> Vec<usize> {
+        let d = self.method(m);
+        if d.has_body {
+            return vec![];
+        }
+        let mut out: Vec<usize> = vec![];
+        for i in self.impls.get(&self.methods[m].ty).into_iter().flatten() {
+            for x in self.find_methods(*i, &d.name, Some(d.params.len())) {
+                if self.method(x).has_body && !out.contains(&x) {
+                    out.push(x);
+                }
+            }
+        }
+        out
     }
 
     // ── 상수 계산 ───────────────────────────────────────────
@@ -1327,7 +1452,9 @@ impl Index {
         }
         match e {
             Expr::Str(s) => Some(s.clone()),
-            Expr::Concat(p) => p.iter().map(|e| self.eval(t, e, depth + 1)).collect::<Option<Vec<_>>>().map(|v| v.concat()),
+            Expr::Concat(p) => {
+                p.iter().map(|e| self.eval(t, e, depth + 1)).collect::<Option<Vec<_>>>().map(|v| v.concat())
+            }
             Expr::List(l) if l.len() == 1 => self.eval(t, &l[0], depth + 1),
             Expr::Ref(r) => {
                 let (owner, field) = match r.rsplit_once('.') {
@@ -1383,7 +1510,13 @@ impl Index {
         // `import static a.Paths.ORDER`, Kotlin 최상위 상수
         for i in &self.src(self.types[t].file).imports {
             let (path, last) = i.path.rsplit_once('.').unwrap_or(("", &i.path));
-            let owner = if i.wildcard { self.by_fqn.get(&i.path) } else if last == name { self.by_fqn.get(path) } else { None };
+            let owner = if i.wildcard {
+                self.by_fqn.get(&i.path)
+            } else if last == name {
+                self.by_fqn.get(path)
+            } else {
+                None
+            };
             if let Some(o) = owner
                 && let Some(f) = self.ty(*o).fields.iter().find(|f| f.name == name)
             {

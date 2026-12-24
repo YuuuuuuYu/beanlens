@@ -24,7 +24,13 @@ pub fn flow(ix: &Index, method: usize, keep: &dyn Fn(Target) -> bool) -> FlowNod
     FlowNode { target: Target::Method(method), sure: true, line: ix.method(method).line, repeated: false, children }
 }
 
-fn expand(ix: &Index, m: usize, keep: &dyn Fn(Target) -> bool, seen: &mut HashSet<usize>, budget: &mut usize) -> Vec<FlowNode> {
+fn expand(
+    ix: &Index,
+    m: usize,
+    keep: &dyn Fn(Target) -> bool,
+    seen: &mut HashSet<usize>,
+    budget: &mut usize,
+) -> Vec<FlowNode> {
     let mut out = vec![];
     for e in &ix.edges[m] {
         if *budget == 0 {

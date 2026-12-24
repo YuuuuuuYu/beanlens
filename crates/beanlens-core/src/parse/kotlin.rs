@@ -34,7 +34,11 @@ fn repair(src: &str) -> Cow<'_, str> {
     let mut b = src.as_bytes().to_vec();
     let mut changed = false;
     for i in 1..b.len() {
-        if b[i] == b'}' && b[i - 1] == b' ' && i >= 2 && !b[i - 2].is_ascii_whitespace() && !matches!(b[i - 2], b'{' | b';')
+        if b[i] == b'}'
+            && b[i - 1] == b' '
+            && i >= 2
+            && !b[i - 2].is_ascii_whitespace()
+            && !matches!(b[i - 2], b'{' | b';')
         {
             b[i - 1] = b';';
             changed = true;
@@ -48,7 +52,7 @@ fn repair(src: &str) -> Cow<'_, str> {
 
 fn read(tree: &Tree, src: &str, file_stem: &str) -> SourceFacts {
     let root = tree.root_node();
-    let mut f = SourceFacts { partial: root.has_error(), ..Default::default() };
+    let mut f = SourceFacts { partial: root.has_error(), fp: node_fp(root, src), ..Default::default() };
     // 최상위 함수와 속성은 JVM에서처럼 `파일이름Kt` 타입에 넣는다.
     let mut top = TypeDecl {
         name: format!("{file_stem}Kt"),
@@ -138,9 +142,7 @@ fn type_decl(n: Node, src: &str, outer: Option<&str>, out: &mut Vec<TypeDecl>) {
         methods: vec![],
         line: line(n),
         end_line: end_line(n),
-        header_fp: node_fp_skip(n, src, &|c| {
-            matches!(c.kind(), "class_body" | "enum_class_body" | "class_parameter")
-        }),
+        header_fp: node_fp_skip(n, src, &|c| matches!(c.kind(), "class_body" | "enum_class_body" | "class_parameter")),
     };
     let mut init = MethodDecl {
         name: "<init>".into(),
@@ -151,6 +153,7 @@ fn type_decl(n: Node, src: &str, outer: Option<&str>, out: &mut Vec<TypeDecl>) {
         has_body: true,
         locals: vec![],
         calls: vec![],
+        uses: vec![],
         line: line(n),
         end_line: line(n),
         fp: 0,
@@ -163,7 +166,8 @@ fn type_decl(n: Node, src: &str, outer: Option<&str>, out: &mut Vec<TypeDecl>) {
                     if p.kind() != "class_parameter" {
                         continue;
                     }
-                    let name = child_of_kind(p, &["simple_identifier"]).map(|x| text(x, src).to_string()).unwrap_or_default();
+                    let name =
+                        child_of_kind(p, &["simple_identifier"]).map(|x| text(x, src).to_string()).unwrap_or_default();
                     let ty = child_of_kind(p, TYPES).map(|x| type_ref(x, src));
                     let anns = annotations(child_of_kind(p, &["modifiers"]), src);
                     init.params.push(Param { name: name.clone(), ty: ty.clone(), annotations: anns.clone() });
@@ -236,6 +240,7 @@ fn type_decl(n: Node, src: &str, outer: Option<&str>, out: &mut Vec<TypeDecl>) {
         init.fp = fingerprint(init_fp);
         t.methods.push(init);
     }
+    keep_fields(&mut t);
     out.push(t);
 }
 
@@ -268,15 +273,13 @@ fn function(n: Node, src: &str) -> MethodDecl {
     let mods = child_of_kind(n, &["modifiers"]);
     let params_node = child_of_kind(n, &["function_value_parameters"]);
     let ret = params_node.and_then(|p| {
-        children(n)
-            .into_iter()
-            .skip_while(|c| c.id() != p.id())
-            .skip(1)
-            .find(|c| TYPES.contains(&c.kind()))
+        children(n).into_iter().skip_while(|c| c.id() != p.id()).skip(1).find(|c| TYPES.contains(&c.kind()))
     });
     let body = child_of_kind(n, &["function_body", "statements"]);
     let mut d = MethodDecl {
-        name: child_of_kind(n, &["simple_identifier"]).map(|x| text(x, src).trim_matches('`').to_string()).unwrap_or_default(),
+        name: child_of_kind(n, &["simple_identifier"])
+            .map(|x| text(x, src).trim_matches('`').to_string())
+            .unwrap_or_default(),
         params: params_node.map(|p| params(p, src)).unwrap_or_default(),
         ret: ret.map(|t| type_ref(t, src)),
         annotations: annotations(mods, src),
@@ -284,6 +287,7 @@ fn function(n: Node, src: &str) -> MethodDecl {
         has_body: body.is_some(),
         locals: vec![],
         calls: vec![],
+        uses: names(n, src),
         line: line(n),
         end_line: end_line(n),
         fp: node_fp(n, src),
@@ -391,11 +395,13 @@ fn expr(n: Node, src: &str) -> Expr {
                     children(args).into_iter().filter_map(|a| children(a).last().map(|c| expr(*c, src))).collect(),
                 ),
                 // 애너테이션 안의 애너테이션: `cron = Scheduled(...)`
-                (Some(name), Some(args)) if name.starts_with(char::is_uppercase) => Expr::Annotation(Box::new(Annotation {
-                    name: name.to_string(),
-                    args: ann_args(Some(args), src),
-                    line: line(n),
-                })),
+                (Some(name), Some(args)) if name.starts_with(char::is_uppercase) => {
+                    Expr::Annotation(Box::new(Annotation {
+                        name: name.to_string(),
+                        args: ann_args(Some(args), src),
+                        line: line(n),
+                    }))
+                }
                 // `"""…""".trimIndent()`
                 _ => match ch.first().filter(|c| c.kind() == "navigation_expression").map(|c| children(*c)) {
                     Some(nav) if nav.first().is_some_and(|c| c.kind().contains("string_literal")) => expr(nav[0], src),
@@ -460,14 +466,11 @@ fn nav_name(n: Node, src: &str) -> String {
 /// 호출의 받는 쪽, 이름, 인자, 인자 수(뒤에 붙은 람다 포함)
 fn call_parts<'a>(n: Node<'a>, src: &str) -> (Recv, String, Vec<Node<'a>>, usize) {
     let args = call_args(n).map(children).unwrap_or_default();
-    let lambda =
-        child_of_kind(n, &["call_suffix"]).is_some_and(|s| child_of_kind(s, &["annotated_lambda"]).is_some());
+    let lambda = child_of_kind(n, &["call_suffix"]).is_some_and(|s| child_of_kind(s, &["annotated_lambda"]).is_some());
     let count = args.len() + lambda as usize;
     let (r, name) = match children(n).first() {
         Some(c) if c.kind() == "simple_identifier" => (Recv::Implicit, text(*c, src).trim_matches('`').to_string()),
-        Some(c) if c.kind() == "navigation_expression" => {
-            (recv(children(*c).first().copied(), src), nav_name(*c, src))
-        }
+        Some(c) if c.kind() == "navigation_expression" => (recv(children(*c).first().copied(), src), nav_name(*c, src)),
         _ => (Recv::Unknown, String::new()),
     };
     (r, name, args, count)
@@ -499,9 +502,7 @@ fn recv(n: Option<Node>, src: &str) -> Recv {
         }
         // `a!!`, `(a)`
         "postfix_expression" | "parenthesized_expression" => recv(children(n).first().copied(), src),
-        "as_expression" => {
-            child_of_kind(n, TYPES).map(|t| Recv::New(type_ref(t, src))).unwrap_or(Recv::Unknown)
-        }
+        "as_expression" => child_of_kind(n, TYPES).map(|t| Recv::New(type_ref(t, src))).unwrap_or(Recv::Unknown),
         _ => Recv::Unknown,
     }
 }

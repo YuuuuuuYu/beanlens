@@ -16,6 +16,8 @@ pub struct SourceFacts {
     pub types: Vec<TypeDecl>,
     /// 문법 오류가 있어 일부를 읽지 못했을 수 있다.
     pub partial: bool,
+    /// 공백과 주석을 뺀 파일 전체의 지문
+    pub fp: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -137,6 +139,8 @@ pub struct MethodDecl {
     pub has_body: bool,
     pub locals: Vec<Local>,
     pub calls: Vec<Call>,
+    /// 본문에 나오는 자기 클래스의 필드 이름
+    pub uses: Vec<String>,
     pub line: u32,
     pub end_line: u32,
     /// 공백과 주석을 뺀 토큰 지문
@@ -170,7 +174,11 @@ pub enum Recv {
     Path(Vec<String>),
     New(TypeRef),
     /// 앞선 호출의 결과
-    Call { recv: Box<Recv>, name: String, argc: usize },
+    Call {
+        recv: Box<Recv>,
+        name: String,
+        argc: usize,
+    },
     Unknown,
 }
 

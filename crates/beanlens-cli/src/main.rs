@@ -1,15 +1,20 @@
 use beanlens_core::flow::{FlowNode, flow};
-use beanlens_core::index::{BeanKind, EntryKind, Index, Note, Target};
+use beanlens_core::index::{BeanKind, EntryKind, Index, Target};
 use beanlens_core::project::{FileData, Project};
+use beanlens_core::review::{ChangeKind, Review, Status, review};
+use beanlens_core::text::{self, Lang};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const HELP: &str = "\
+const HELP_KO: &str = "\
 beanlens - Spring 프로젝트를 실행하지 않고 읽어서 구조와 변경을 보여줍니다
 
 사용법: beanlens <명령> [인자] [-C <프로젝트 폴더>]
 
+  review             마지막 커밋 이후의 변경을 Spring 단위로 정리
+    --base <기준>    비교할 브랜치나 커밋. 현재 브랜치가 갈라진 지점부터 비교
+    --json           다른 도구나 에이전트가 읽을 수 있는 JSON
   scan               프로젝트 요약
   api [검색어]       API와 진입점 목록
   flow <대상>        API나 메서드에서 쿼리·테이블까지의 흐름
@@ -20,11 +25,36 @@ beanlens - Spring 프로젝트를 실행하지 않고 읽어서 구조와 변경
   -C <폴더>          프로젝트 폴더 (기본: 현재 폴더)
   -h, --help         도움말
   -V, --version      버전
+
+언어: BEANLENS_LANG=ko 또는 en (기본: 시스템 언어)
+";
+
+const HELP_EN: &str = "\
+beanlens - reads a Spring project without running it and shows its structure and changes
+
+Usage: beanlens <command> [args] [-C <project dir>]
+
+  review             changes since the last commit, grouped by Spring units
+    --base <rev>     branch or commit to compare with, from where the current branch forked
+    --json           JSON for other tools and agents
+  scan               project summary
+  api [filter]       APIs and other entry points
+  flow <target>      flow from an API or method down to queries and tables
+                     e.g. beanlens flow 'POST /orders'
+                          beanlens flow OrderService.create
+  table [name]       queries that use a table and the APIs that reach them
+
+  -C <dir>           project directory (default: current)
+  -h, --help         help
+  -V, --version      version
+
+Language: BEANLENS_LANG=ko or en (default: system language)
 ";
 
 fn main() -> ExitCode {
     let mut out = String::new();
-    let r = run(&mut out);
+    let l = Lang::detect();
+    let r = run(l, &mut out);
     // 출력이 중간에 끊겨도(`| head`) 오류로 보지 않는다.
     let _ = std::io::stdout().write_all(out.as_bytes());
     match r {
@@ -36,15 +66,19 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(out: &mut String) -> Result<ExitCode, String> {
+fn run(l: Lang, out: &mut String) -> Result<ExitCode, String> {
     let mut args: Vec<String> = vec![];
     let mut dir = PathBuf::from(".");
+    let mut base = "HEAD".to_string();
+    let mut json = false;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
-            "-C" => dir = it.next().ok_or("-C 뒤에 폴더를 적어 주세요")?.into(),
+            "-C" => dir = it.next().ok_or(l.pick("-C 뒤에 폴더를 적어 주세요", "-C needs a directory"))?.into(),
+            "--base" => base = it.next().ok_or(l.pick("--base 뒤에 기준을 적어 주세요", "--base needs a revision"))?,
+            "--json" => json = true,
             "-h" | "--help" => {
-                out.push_str(HELP);
+                out.push_str(l.pick(HELP_KO, HELP_EN));
                 return Ok(ExitCode::SUCCESS);
             }
             "-V" | "--version" => {
@@ -55,25 +89,36 @@ fn run(out: &mut String) -> Result<ExitCode, String> {
         }
     }
     let Some(cmd) = args.first().cloned() else {
-        out.push_str(HELP);
+        out.push_str(l.pick(HELP_KO, HELP_EN));
         return Ok(ExitCode::SUCCESS);
     };
-    if !matches!(cmd.as_str(), "scan" | "api" | "flow" | "table") {
-        return Err(format!("모르는 명령입니다: {cmd} (beanlens --help 참고)"));
+    if !matches!(cmd.as_str(), "review" | "scan" | "api" | "flow" | "table") {
+        return Err(format!("{}: {cmd} (beanlens --help)", l.pick("모르는 명령입니다", "unknown command")));
     }
-    let p = Project::open(&dir).map_err(|e| format!("{}: 폴더를 열 수 없습니다 ({e})", dir.display()))?;
+    let p = Project::open(&dir).map_err(|e| {
+        format!("{}: {} ({e})", dir.display(), l.pick("폴더를 열 수 없습니다", "cannot open directory"))
+    })?;
     let ix = Index::build(&p);
     let arg = args.get(1..).unwrap_or_default().join(" ");
     match cmd.as_str() {
-        "scan" => scan(&p, &ix, out),
+        "review" => {
+            let r = review(&p, &ix, &base)?;
+            if json {
+                out.push_str(&serde_json::to_string_pretty(&r).map_err(|e| e.to_string())?);
+                out.push('\n');
+            } else {
+                show_review(l, &ix, &r, out);
+            }
+        }
+        "scan" => scan(l, &p, &ix, out),
         "api" => api(&ix, &arg, out),
-        "flow" => show_flow(&ix, &arg, out)?,
-        _ => table(&ix, &arg, out),
+        "flow" => show_flow(l, &ix, &arg, out)?,
+        _ => table(l, &ix, &arg, out),
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn scan(p: &Project, ix: &Index, out: &mut String) {
+fn scan(l: Lang, p: &Project, ix: &Index, out: &mut String) {
     let count = |k: BeanKind| ix.beans.iter().filter(|b| b.kind == k).count();
     let (mut java, mut kt, mut partial) = (0, 0, vec![]);
     for f in &p.files {
@@ -92,33 +137,43 @@ fn scan(p: &Project, ix: &Index, out: &mut String) {
         }
     }
     let mut line = |k: &str, v: String| out.push_str(&format!("{k}: {v}\n"));
-    line("프로젝트", p.root.display().to_string());
-    line("Spring Boot", p.boot_version().unwrap_or_else(|| "빌드 파일에서 찾지 못함".into()));
-    line("파일", format!("Java {java}, Kotlin {kt}, 모듈 {}", p.modules().len()));
+    line(l.pick("프로젝트", "Project"), p.root.display().to_string());
     line(
-        "Bean",
-        format!(
-            "컨트롤러 {}, 서비스 {}, 저장소 {}, 매퍼 {}, 컴포넌트 {}, 설정 {}, @Bean {}",
-            count(BeanKind::Controller),
-            count(BeanKind::Service),
-            count(BeanKind::Repository),
-            count(BeanKind::Mapper),
-            count(BeanKind::Component),
-            count(BeanKind::Configuration),
-            count(BeanKind::Method)
-        ),
+        "Spring Boot",
+        p.boot_version().unwrap_or_else(|| l.pick("빌드 파일에서 찾지 못함", "not found in build files").into()),
     );
+    line(
+        l.pick("파일", "Files"),
+        format!("Java {java}, Kotlin {kt}, {} {}", l.pick("모듈", "modules"), p.modules().len()),
+    );
+    let kinds = [
+        (l.pick("컨트롤러", "controllers"), BeanKind::Controller),
+        (l.pick("서비스", "services"), BeanKind::Service),
+        (l.pick("저장소", "repositories"), BeanKind::Repository),
+        (l.pick("매퍼", "mappers"), BeanKind::Mapper),
+        (l.pick("컴포넌트", "components"), BeanKind::Component),
+        (l.pick("설정", "configurations"), BeanKind::Configuration),
+        ("@Bean", BeanKind::Method),
+    ];
+    let kinds: Vec<_> = kinds.iter().map(|(n, k)| format!("{n} {}", count(*k))).collect();
+    line("Bean", kinds.join(", "));
     let http = ix.entries.iter().filter(|e| e.kind == EntryKind::Http).count();
-    line("진입점", format!("API {http}, 기타 {}", ix.entries.len() - http));
-    line("쿼리", format!("{} (엔티티 {})", ix.queries.len(), ix.entities.len()));
+    line(
+        l.pick("진입점", "Entry points"),
+        format!("API {http}, {} {}", l.pick("기타", "other"), ix.entries.len() - http),
+    );
+    line(
+        l.pick("쿼리", "Queries"),
+        format!("{} ({} {})", ix.queries.len(), l.pick("엔티티", "entities"), ix.entities.len()),
+    );
     if !partial.is_empty() {
-        line("일부만 읽은 파일", format!("{}", partial.len()));
+        line(l.pick("일부만 읽은 파일", "Partly read files"), partial.len().to_string());
         for f in partial.iter().take(10) {
             out.push_str(&format!("  {f}\n"));
         }
     }
     for f in &p.skipped {
-        out.push_str(&format!("너무 커서 읽지 않은 파일: {f}\n"));
+        out.push_str(&format!("{}: {f}\n", l.pick("너무 커서 읽지 않은 파일", "Skipped (too large)")));
     }
 }
 
@@ -128,14 +183,20 @@ fn api(ix: &Index, q: &str, out: &mut String) {
         let name = ix.method_name(e.method);
         if q.is_empty() || e.label.to_lowercase().contains(&q) || name.to_lowercase().contains(&q) {
             let module = ix.module(e.method).map(|m| format!("[{m}] ")).unwrap_or_default();
-            out.push_str(&format!("{:<44} {module}{name}  {}:{}\n", e.label, ix.method_path(e.method), ix.method(e.method).line));
+            out.push_str(&format!(
+                "{:<44} {module}{name}  {}:{}\n",
+                e.label,
+                ix.method_path(e.method),
+                ix.method(e.method).line
+            ));
         }
     }
 }
 
 fn find(ix: &Index, q: &str) -> Vec<(String, usize)> {
     let l = q.to_lowercase();
-    let exact: Vec<_> = ix.entries.iter().filter(|e| e.label.to_lowercase() == l).map(|e| (e.label.clone(), e.method)).collect();
+    let exact: Vec<_> =
+        ix.entries.iter().filter(|e| e.label.to_lowercase() == l).map(|e| (e.label.clone(), e.method)).collect();
     if !exact.is_empty() {
         return exact;
     }
@@ -149,72 +210,169 @@ fn find(ix: &Index, q: &str) -> Vec<(String, usize)> {
     ix.entries.iter().filter(|e| e.label.to_lowercase().contains(&l)).map(|e| (e.label.clone(), e.method)).collect()
 }
 
-fn show_flow(ix: &Index, q: &str, out: &mut String) -> Result<(), String> {
+fn show_flow(l: Lang, ix: &Index, q: &str, out: &mut String) -> Result<(), String> {
     if q.is_empty() {
-        return Err("대상을 적어 주세요. 예) beanlens flow 'GET /orders'".into());
+        return Err(l
+            .pick(
+                "대상을 적어 주세요. 예) beanlens flow 'GET /orders'",
+                "give a target, e.g. beanlens flow 'GET /orders'",
+            )
+            .into());
     }
     let found = find(ix, q);
     if found.is_empty() {
-        return Err(format!("'{q}'에 해당하는 API나 메서드를 찾지 못했습니다"));
+        return Err(format!("{}: {q}", l.pick("해당하는 API나 메서드를 찾지 못했습니다", "no matching API or method")));
     }
     for (label, m) in found.iter().take(20) {
         out.push_str(&format!("{label}\n"));
-        print_node(ix, &flow(ix, *m, &|_| false), 1, out);
+        print_node(l, ix, &flow(ix, *m, &|_| false), 1, &|_| None, out);
         out.push('\n');
     }
     if found.len() > 20 {
-        out.push_str(&format!("… {}개 더 있습니다. 검색어를 좁혀 주세요.\n", found.len() - 20));
+        out.push_str(&format!("… +{}\n", found.len() - 20));
     }
     Ok(())
 }
 
-fn note(n: &Note) -> String {
-    match n {
-        Note::DynamicSql(t) => format!("동적 SQL({})", t.join(", ")),
-        Note::Substitution(s) => format!("${{}} 치환: {}", s.join(", ")),
-        Note::MissingInclude(s) => format!("찾지 못한 include: {}", s.join(", ")),
-        Note::BuiltString => "문자열을 이어 붙인 SQL".into(),
-    }
-}
-
-fn query_text(ix: &Index, q: usize) -> String {
+fn query_text(l: Lang, ix: &Index, q: usize) -> String {
     let q = &ix.queries[q];
-    let mut s = format!("[{} {}] {}", q.origin.label(), if q.write { "쓰기" } else { "읽기" }, q.tables.join(", "));
+    let mut s = format!("[{}]", text::query(l, q));
     if !q.notes.is_empty() {
-        s.push_str(&format!("  ? {}", q.notes.iter().map(note).collect::<Vec<_>>().join(" / ")));
+        s.push_str(&format!("  ? {}", q.notes.iter().map(|n| text::note(l, n)).collect::<Vec<_>>().join(" / ")));
     }
     s
 }
 
-fn print_node(ix: &Index, n: &FlowNode, depth: usize, out: &mut String) {
+fn print_node(
+    l: Lang,
+    ix: &Index,
+    n: &FlowNode,
+    depth: usize,
+    mark: &dyn Fn(Target) -> Option<Status>,
+    out: &mut String,
+) {
     let pad = "  ".repeat(depth);
-    let unsure = if n.sure { "" } else { "  ? 구현체·오버로드 확인 필요" };
+    let unsure = if n.sure {
+        ""
+    } else {
+        l.pick("  ? 구현체·오버로드 확인 필요", "  ? check implementation/overload")
+    };
     let merged = n.merged_query(ix);
+    let status = mark(n.target).or_else(|| merged.and_then(|q| mark(Target::Query(q))));
+    let star = status.map(|s| format!("  ★{}", text::status(l, s))).unwrap_or_default();
     match n.target {
         Target::Method(m) => {
             let mut s = ix.method_name(m);
             if let Some(q) = merged {
-                s.push_str(&format!("  {}", query_text(ix, q)));
+                s.push_str(&format!("  {}", query_text(l, ix, q)));
             }
             if let Some(t) = ix.tx(m) {
                 s.push_str(&format!("  {}", t.label()));
             }
             if n.repeated {
-                s.push_str("  (위와 같음)");
+                s.push_str(l.pick("  (위와 같음)", "  (see above)"));
             }
-            out.push_str(&format!("{pad}→ {s}{unsure}  {}:{}\n", ix.method_path(m), ix.method(m).line));
+            out.push_str(&format!("{pad}→ {s}{star}{unsure}  {}:{}\n", ix.method_path(m), ix.method(m).line));
         }
         Target::Query(q) => {
             let x = &ix.queries[q];
-            out.push_str(&format!("{pad}→ {}  {}{unsure}  {}:{}\n", x.name, query_text(ix, q), ix.files[x.file].path, x.line));
+            out.push_str(&format!(
+                "{pad}→ {}  {}{star}{unsure}  {}:{}\n",
+                x.name,
+                query_text(l, ix, q),
+                ix.files[x.file].path,
+                x.line
+            ));
         }
     }
     if merged.is_none() {
-        n.children.iter().for_each(|c| print_node(ix, c, depth + 1, out));
+        n.children.iter().for_each(|c| print_node(l, ix, c, depth + 1, mark, out));
     }
 }
 
-fn table(ix: &Index, name: &str, out: &mut String) {
+fn show_review(l: Lang, ix: &Index, r: &Review, out: &mut String) {
+    let short = &r.base[..r.base.len().min(8)];
+    let direct = r.impacts.iter().filter(|i| i.status != Status::Affected).count();
+    out.push_str(&match l {
+        Lang::Ko => format!(
+            "기준 {short} · 바뀐 진입점 {direct} · 영향받는 진입점 {} · 확인할 곳 {}\n",
+            r.impacts.len() - direct,
+            r.hints.len()
+        ),
+        Lang::En => format!(
+            "base {short} · entry points changed {direct} · affected {} · to check {}\n",
+            r.impacts.len() - direct,
+            r.hints.len()
+        ),
+    });
+    if r.impacts.is_empty() && r.changes.is_empty() && r.others.is_empty() {
+        out.push_str(l.pick("\n바뀐 것이 없습니다.\n", "\nNo changes.\n"));
+        return;
+    }
+    if !r.hints.is_empty() {
+        out.push_str(l.pick("\n■ 확인할 곳\n", "\n■ To check\n"));
+        for h in &r.hints {
+            out.push_str(&format!("  ! {}  {}:{}\n", text::hint(l, &h.hint), h.file, h.line));
+        }
+    }
+    let marks: std::collections::HashMap<Target, Status> =
+        r.changes.iter().filter_map(|c| c.target.map(|t| (t, c.status))).collect();
+    let line = |i: usize| {
+        let c = &r.changes[i];
+        let d: Vec<_> = c.details.iter().map(|d| text::detail(l, d)).collect();
+        let d = if d.is_empty() { String::new() } else { format!("  ({})", d.join(" / ")) };
+        format!(
+            "[{} {}] {}{d}  {}:{}\n",
+            text::change_kind(l, c.kind),
+            text::status(l, c.status),
+            c.title,
+            c.file,
+            c.line
+        )
+    };
+    if !r.impacts.is_empty() {
+        out.push_str(l.pick("\n■ 진입점\n", "\n■ Entry points\n"));
+        for i in &r.impacts {
+            let module = i.module.as_ref().map(|m| format!("[{m}] ")).unwrap_or_default();
+            let before = i.before.as_ref().map(|b| format!("  ← {b}")).unwrap_or_default();
+            out.push_str(&format!("\n{} {module}{}{before}\n", text::status(l, i.status), i.label));
+            if let Some(m) = i.method {
+                let f = flow(ix, m, &|t| marks.contains_key(&t));
+                print_node(l, ix, &f, 1, &|t| marks.get(&t).copied(), out);
+            }
+            // 흐름 안에 표시되지 않는 이유(타입, 설정, 지워진 메서드)
+            for &c in i.reasons.iter().filter(|c| r.changes[**c].target.is_none()) {
+                out.push_str(&format!("  · {}", line(c)));
+            }
+        }
+    }
+    let mut section = |title: &str, items: Vec<usize>| {
+        if !items.is_empty() {
+            out.push_str(&format!("\n■ {title}\n"));
+            items.iter().for_each(|i| out.push_str(&format!("  {}", line(*i))));
+        }
+    };
+    section(
+        l.pick("진입점을 찾지 못한 변경 (직접 확인하세요)", "Changes with no known entry point (check yourself)"),
+        r.unreached.clone(),
+    );
+    let of = |k: &[ChangeKind]| (0..r.changes.len()).filter(|i| k.contains(&r.changes[*i].kind)).collect::<Vec<_>>();
+    section(l.pick("엔티티", "Entities"), of(&[ChangeKind::Entity]));
+    section(l.pick("설정과 의존성", "Config and dependencies"), of(&[ChangeKind::Config, ChangeKind::Dependency]));
+    if !r.others.is_empty() {
+        out.push_str(l.pick("\n■ 그 밖의 파일\n", "\n■ Other files\n"));
+        for o in &r.others {
+            let s = match o.status {
+                beanlens_core::git::FileStatus::Added => Status::Added,
+                beanlens_core::git::FileStatus::Modified => Status::Changed,
+                beanlens_core::git::FileStatus::Deleted => Status::Removed,
+            };
+            out.push_str(&format!("  [{} · {}] {}\n", text::other_reason(l, o.reason), text::status(l, s), o.path));
+        }
+    }
+}
+
+fn table(l: Lang, ix: &Index, name: &str, out: &mut String) {
     let mut all: Vec<&str> = ix.queries.iter().flat_map(|q| q.tables.iter().map(String::as_str)).collect();
     all.sort_by_key(|t| t.to_lowercase());
     all.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
@@ -223,13 +381,18 @@ fn table(ix: &Index, name: &str, out: &mut String) {
             (0..ix.queries.len()).filter(|q| ix.queries[*q].tables.iter().any(|x| x.eq_ignore_ascii_case(t))).collect();
         if name.is_empty() {
             let w = qs.iter().filter(|q| ix.queries[**q].write).count();
-            out.push_str(&format!("{t}: 읽기 {}, 쓰기 {w}\n", qs.len() - w));
+            out.push_str(&format!(
+                "{t}: {} {}, {} {w}\n",
+                l.pick("읽기", "read"),
+                qs.len() - w,
+                l.pick("쓰기", "write")
+            ));
             continue;
         }
         out.push_str(&format!("{t}\n"));
         for q in qs {
             let x = &ix.queries[q];
-            out.push_str(&format!("  {}  {}  {}:{}\n", x.name, query_text(ix, q), ix.files[x.file].path, x.line));
+            out.push_str(&format!("  {}  {}  {}:{}\n", x.name, query_text(l, ix, q), ix.files[x.file].path, x.line));
             let hit = beanlens_core::flow::reaching(ix, &[Target::Query(q)]);
             for e in ix.entries.iter().filter(|e| hit.contains(&e.method)) {
                 out.push_str(&format!("      ← {}\n", e.label));

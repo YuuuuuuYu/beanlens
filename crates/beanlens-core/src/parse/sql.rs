@@ -88,9 +88,45 @@ fn lex(sql: &str) -> Vec<Tok> {
 }
 
 const NOT_ALIAS: &[&str] = &[
-    "where", "join", "inner", "left", "right", "full", "outer", "cross", "natural", "on", "using", "group", "order", "having",
-    "limit", "union", "set", "values", "select", "for", "connect", "start", "with", "offset", "fetch", "when", "and", "or",
-    "minus", "except", "intersect", "straight_join", "partition", "use", "force", "ignore", "returning", "default", "window",
+    "where",
+    "join",
+    "inner",
+    "left",
+    "right",
+    "full",
+    "outer",
+    "cross",
+    "natural",
+    "on",
+    "using",
+    "group",
+    "order",
+    "having",
+    "limit",
+    "union",
+    "set",
+    "values",
+    "select",
+    "for",
+    "connect",
+    "start",
+    "with",
+    "offset",
+    "fetch",
+    "when",
+    "and",
+    "or",
+    "minus",
+    "except",
+    "intersect",
+    "straight_join",
+    "partition",
+    "use",
+    "force",
+    "ignore",
+    "returning",
+    "default",
+    "window",
 ];
 
 /// SQL이 건드리는 테이블. `${}`로 이름을 만드는 경우 그대로 `${...}`가 들어 있다.
@@ -251,9 +287,15 @@ mod tests {
 
     #[test]
     fn finds_tables() {
-        assert_eq!(t("select * from orders o join order_item i on o.id=i.oid where a in (select id from member)"), "orders,order_item,member");
+        assert_eq!(
+            t("select * from orders o join order_item i on o.id=i.oid where a in (select id from member)"),
+            "orders,order_item,member"
+        );
         // 오라클식 쉼표 조인
-        assert_eq!(t("SELECT a.x FROM TB_ORD a, TB_CUST b , (SELECT 1 FROM TB_SUB) c, TB_LAST WHERE a.id=b.id(+)"), "TB_ORD,TB_CUST,TB_LAST,TB_SUB");
+        assert_eq!(
+            t("SELECT a.x FROM TB_ORD a, TB_CUST b , (SELECT 1 FROM TB_SUB) c, TB_LAST WHERE a.id=b.id(+)"),
+            "TB_ORD,TB_CUST,TB_LAST,TB_SUB"
+        );
         assert_eq!(t("insert into log(a) values (#{a}) on duplicate key update a = 1"), "log");
         assert_eq!(t("update `orders` set a=1"), "orders");
         assert_eq!(t("delete from s.orders where 1=1"), "s.orders");

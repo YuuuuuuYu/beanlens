@@ -9,7 +9,7 @@ pub fn parse(src: &str) -> SourceFacts {
         return SourceFacts { partial: true, ..Default::default() };
     };
     let root = tree.root_node();
-    let mut f = SourceFacts { partial: root.has_error(), ..Default::default() };
+    let mut f = SourceFacts { partial: root.has_error(), fp: node_fp(root, src), ..Default::default() };
     for n in children(root) {
         match n.kind() {
             "package_declaration" => {
@@ -59,7 +59,7 @@ fn type_decl(n: Node, src: &str, outer: Option<&str>, out: &mut Vec<TypeDecl>) {
         methods: vec![],
         line: line(n),
         end_line: end_line(n),
-        header_fp: node_fp_skip(n, src, &|c| c.kind().ends_with("_body")),
+        header_fp: node_fp_skip(n, src, &|c| c.kind().ends_with("_body") || c.kind() == "formal_parameters"),
     };
     for c in children(n) {
         match c.kind() {
@@ -89,6 +89,7 @@ fn type_decl(n: Node, src: &str, outer: Option<&str>, out: &mut Vec<TypeDecl>) {
             _ => {}
         }
     }
+    keep_fields(&mut t);
     out.push(t);
 }
 
@@ -118,7 +119,9 @@ fn body(b: Node, src: &str, name: &str, t: &mut TypeDecl, out: &mut Vec<TypeDecl
                     });
                 }
             }
-            "method_declaration" | "constructor_declaration" | "compact_constructor_declaration"
+            "method_declaration"
+            | "constructor_declaration"
+            | "compact_constructor_declaration"
             | "annotation_type_element_declaration" => t.methods.push(method(m, src)),
             "enum_body_declarations" => body(m, src, name, t, out),
             "enum_constant" => {
@@ -157,6 +160,7 @@ fn method(m: Node, src: &str) -> MethodDecl {
         has_body: body.is_some(),
         locals: vec![],
         calls: vec![],
+        uses: names(m, src),
         line: line(m),
         end_line: end_line(m),
         fp: node_fp(m, src),
@@ -207,9 +211,7 @@ fn type_ref(n: Node, src: &str) -> TypeRef {
                 .unwrap_or_default();
             TypeRef { name, args }
         }
-        "array_type" => {
-            n.child_by_field_name("element").map(|e| type_ref(e, src)).unwrap_or_default()
-        }
+        "array_type" => n.child_by_field_name("element").map(|e| type_ref(e, src)).unwrap_or_default(),
         "annotated_type" => children(n).last().map(|e| type_ref(*e, src)).unwrap_or_default(),
         "wildcard" => children(n).last().map(|e| type_ref(*e, src)).unwrap_or_else(|| TypeRef::new("?")),
         _ => TypeRef::new(text(n, src)),

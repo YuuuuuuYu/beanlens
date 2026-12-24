@@ -13,6 +13,8 @@ pub struct MapperFacts {
     pub statements: Vec<Statement>,
     pub fragments: Vec<Statement>,
     pub partial: bool,
+    /// 공백과 주석을 뺀 파일 전체의 지문(resultMap 포함)
+    pub fp: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -50,7 +52,7 @@ pub fn parse(src: &str) -> Option<MapperFacts> {
     let mut m = MapperFacts::default();
     let mut root = false;
     let mut cur: Option<(Statement, Vec<String>)> = None;
-    // selectKey 안의 SQL은 채번용이라 본문과 섞지 않는다.
+    let mut all: Vec<String> = vec![];
     loop {
         let before = r.buffer_position() as usize;
         let ev = match r.read_event() {
@@ -65,6 +67,7 @@ pub fn parse(src: &str) -> Option<MapperFacts> {
             Event::Eof => break,
             Event::Start(e) | Event::Empty(e) => {
                 let name = e.name().as_ref().to_string();
+                all.push(format!("<{name} {}", attrs(&e)));
                 if !root {
                     if name != "mapper" && name != "sqlMap" {
                         return None;
@@ -109,6 +112,7 @@ pub fn parse(src: &str) -> Option<MapperFacts> {
             }
             Event::End(e) => {
                 let name = e.name().as_ref().to_string();
+                all.push(format!("</{name}"));
                 if let Some((s, toks)) = &mut cur {
                     if name == s.kind {
                         let (mut s, toks) = cur.take().unwrap();
@@ -120,10 +124,17 @@ pub fn parse(src: &str) -> Option<MapperFacts> {
                     }
                 }
             }
-            Event::Text(t) => add_text(&mut cur, &t.xml10_content()),
-            Event::CData(t) => add_text(&mut cur, &t.xml10_content()),
+            Event::Text(t) => {
+                all.extend(t.xml10_content().split_whitespace().map(str::to_string));
+                add_text(&mut cur, &t.xml10_content())
+            }
+            Event::CData(t) => {
+                all.extend(t.xml10_content().split_whitespace().map(str::to_string));
+                add_text(&mut cur, &t.xml10_content())
+            }
             Event::GeneralRef(t) => {
                 let s = match t.as_ref() {
+                    // 숫자 참조 등은 SQL에서 의미가 거의 없다.
                     "lt" => "<",
                     "gt" => ">",
                     "amp" => "&",
@@ -131,12 +142,14 @@ pub fn parse(src: &str) -> Option<MapperFacts> {
                     "apos" => "'",
                     _ => " ",
                 };
+                all.push(t.as_ref().to_string());
                 add_text(&mut cur, s);
             }
             _ => {}
         }
     }
     m.partial |= cur.is_some();
+    m.fp = fingerprint(all.iter().map(String::as_str));
     root.then_some(m)
 }
 

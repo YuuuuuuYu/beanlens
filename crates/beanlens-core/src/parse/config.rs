@@ -59,7 +59,12 @@ fn properties(src: &str, profile: Option<String>) -> Vec<ConfigEntry> {
             .unwrap_or(b.len());
         let rest = full[end..].trim_start();
         let value = rest.strip_prefix(['=', ':']).unwrap_or(rest).trim();
-        doc.push(ConfigEntry { key: unescape(&full[..end]), value: unescape(value), line: i as u32 + 1, profile: None });
+        doc.push(ConfigEntry {
+            key: unescape(&full[..end]),
+            value: unescape(value),
+            line: i as u32 + 1,
+            profile: None,
+        });
     }
     finish(doc, &profile, &mut out);
     out
@@ -206,7 +211,19 @@ fn split_key(s: &str) -> Option<(&str, &str)> {
     Some((s[..i].trim(), s[i + 1..].trim()))
 }
 
-const SECRET: &[&str] = &["password", "passwd", "pwd", "secret", "token", "credential", "private", "apikey", "accesskey", "passphrase", "salt"];
+const SECRET: &[&str] = &[
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "token",
+    "credential",
+    "private",
+    "apikey",
+    "accesskey",
+    "passphrase",
+    "salt",
+];
 
 /// 화면이나 출력에 값을 그대로 보여주면 안 되는 키인가
 pub fn is_secret(key: &str) -> bool {
@@ -288,7 +305,10 @@ mod tests {
         assert_eq!(display_value("spring.datasource.password", "${DB_PW:abc}"), "••••");
         assert_eq!(display_value("app.api-key", "abc"), "••••");
         assert_eq!(display_value("redis.url", "redis://u:p@host:1/0"), "redis://••••@host:1/0");
-        assert_eq!(display_value("db.url", "jdbc:mysql://h/db?user=a&password=b&x=1"), "jdbc:mysql://h/db?user=a&password=••••&x=1");
+        assert_eq!(
+            display_value("db.url", "jdbc:mysql://h/db?user=a&password=b&x=1"),
+            "jdbc:mysql://h/db?user=a&password=••••&x=1"
+        );
         assert_eq!(display_value("server.port", "80"), "80");
     }
 }

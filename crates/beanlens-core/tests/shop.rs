@@ -44,6 +44,8 @@ fn entries_resolve_constants_interfaces_and_config() {
             "GET /api/v1/orders/by-id/{id}",
             "DELETE /api/v1/orders/{id}",
             "GET /api/v1/orders/{id}",
+            "MemberFilter.doFilterInternal",
+            "@Around execution(* com.shop..*Service.*(..))",
             "@KafkaListener order-paid",
             "@Scheduled cron=0 0 3 * * *",
         ]
@@ -113,7 +115,12 @@ fn table_change_reaches_every_entry() {
     let l: Vec<_> = ix.entries.iter().filter(|e| hit.contains(&e.method)).map(|e| e.label.as_str()).collect();
     assert_eq!(
         l,
-        ["POST /api/v1/orders", "DELETE /api/v1/orders/{id}", "@KafkaListener order-paid", "@Scheduled cron=0 0 3 * * *"]
+        [
+            "POST /api/v1/orders",
+            "DELETE /api/v1/orders/{id}",
+            "@KafkaListener order-paid",
+            "@Scheduled cron=0 0 3 * * *"
+        ]
     );
 }
 

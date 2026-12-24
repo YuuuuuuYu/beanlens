@@ -55,7 +55,12 @@ pub struct Project {
 pub fn kind_of(path: &str) -> Option<FileKind> {
     let name = path.rsplit('/').next()?;
     Some(match name {
-        "pom.xml" | "build.gradle" | "build.gradle.kts" | "settings.gradle" | "settings.gradle.kts" | "libs.versions.toml"
+        "pom.xml"
+        | "build.gradle"
+        | "build.gradle.kts"
+        | "settings.gradle"
+        | "settings.gradle.kts"
+        | "libs.versions.toml"
         | "gradle.properties" => FileKind::Build,
         n if n.ends_with(".java") => FileKind::Java,
         n if n.ends_with(".kt") => FileKind::Kotlin,
@@ -70,9 +75,10 @@ pub fn kind_of(path: &str) -> Option<FileKind> {
 }
 
 pub fn is_test(path: &str) -> bool {
-    path.split('/').collect::<Vec<_>>().windows(2).any(|w| {
-        w[0] == "src" && (w[1] == "test" || w[1] == "testFixtures" || w[1].ends_with("Test") || w[1] == "it")
-    })
+    path.split('/')
+        .collect::<Vec<_>>()
+        .windows(2)
+        .any(|w| w[0] == "src" && (w[1] == "test" || w[1] == "testFixtures" || w[1].ends_with("Test") || w[1] == "it"))
 }
 
 /// 멀티 모듈에서 파일이 속한 모듈. 루트 모듈이면 빈 문자열.
@@ -177,7 +183,13 @@ impl Project {
     }
 }
 
-fn walk(root: &Path, dir: &Path, in_src: bool, out: &mut Vec<String>, skipped: &mut Vec<String>) -> std::io::Result<()> {
+fn walk(
+    root: &Path,
+    dir: &Path,
+    in_src: bool,
+    out: &mut Vec<String>,
+    skipped: &mut Vec<String>,
+) -> std::io::Result<()> {
     for e in std::fs::read_dir(dir)? {
         let Ok(e) = e else { continue };
         let Ok(t) = e.file_type() else { continue };
@@ -297,11 +309,17 @@ mod tests {
 
     #[test]
     fn reads_build_files() {
-        let g = build("build.gradle.kts", "plugins {\n id(\"org.springframework.boot\") version \"3.4.1\"\n}\ndependencies {\n implementation(\"a.b:c:1.0\")\n implementation(project(\":core\"))\n implementation(libs.spring.web)\n // implementation(\"x:y:1\")\n}");
+        let g = build(
+            "build.gradle.kts",
+            "plugins {\n id(\"org.springframework.boot\") version \"3.4.1\"\n}\ndependencies {\n implementation(\"a.b:c:1.0\")\n implementation(project(\":core\"))\n implementation(libs.spring.web)\n // implementation(\"x:y:1\")\n}",
+        );
         assert_eq!(g.boot_version.as_deref(), Some("3.4.1"));
         assert_eq!(g.deps["a.b:c"], "1.0");
         assert!(g.deps.contains_key(":core") && g.deps.contains_key("libs.spring.web") && !g.deps.contains_key("x:y"));
-        let p = build("pom.xml", "<project><parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId><version>3.1.0</version></parent><dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId></dependency></dependencies></project>");
+        let p = build(
+            "pom.xml",
+            "<project><parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId><version>3.1.0</version></parent><dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId></dependency></dependencies></project>",
+        );
         assert_eq!(p.boot_version.as_deref(), Some("3.1.0"));
         assert!(p.deps.contains_key("g:a"));
     }

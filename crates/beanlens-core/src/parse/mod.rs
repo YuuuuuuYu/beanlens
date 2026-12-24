@@ -67,6 +67,24 @@ pub(crate) fn node_fp_skip(n: Node, src: &str, skip: &dyn Fn(Node) -> bool) -> u
     fingerprint(v)
 }
 
+/// 메서드에 나오는 이름들. 타입을 다 읽은 뒤 [`keep_fields`]로 필드만 남긴다.
+pub(crate) fn names(n: Node, src: &str) -> Vec<String> {
+    let mut v = vec![];
+    tokens(n, src, &|_| false, &mut v);
+    v.retain(|t| t.starts_with(|c: char| c.is_alphabetic() || c == '_'));
+    v.sort();
+    v.dedup();
+    v.into_iter().map(str::to_string).collect()
+}
+
+pub(crate) fn keep_fields(t: &mut crate::facts::TypeDecl) {
+    let fields: std::collections::HashSet<&str> = t.fields.iter().map(|f| f.name.as_str()).collect();
+    for m in &mut t.methods {
+        m.uses.retain(|n| fields.contains(n.as_str()));
+        m.uses.shrink_to_fit();
+    }
+}
+
 /// Java/Kotlin 문자열의 이스케이프를 푼다.
 pub(crate) fn unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
