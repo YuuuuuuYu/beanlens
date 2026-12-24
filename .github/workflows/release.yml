@@ -1,0 +1,143 @@
+name: Release
+
+# 태그(v*)를 올리면 게시한다. 브랜치에서 배포 설정을 바꾸면 파일만 만들어 확인한다.
+on:
+  push:
+    tags: ["v*"]
+    branches: ["feat/**"]
+    paths: [".github/workflows/release.yml", "packaging/**"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos-arm64, os: macos-latest, target: aarch64-apple-darwin }
+          - { name: macos-x64, os: macos-latest, target: x86_64-apple-darwin }
+          - { name: windows-x64, os: windows-latest, target: x86_64-pc-windows-msvc }
+          # 오래된 배포판에서도 실행되게 낮은 버전에서 빌드한다.
+          - { name: linux-x64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add ${{ matrix.target }}
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libfontconfig-dev \
+            xvfb mesa-vulkan-drivers
+      # Visual C++ 재배포 패키지 없이 실행되게 한다.
+      - if: runner.os == 'Windows'
+        run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
+      - run: cargo build --locked --release --target ${{ matrix.target }} -p beanlens-app -p beanlens-cli
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --locked --no-deps --format-version 1 | grep -o '"version":"[^"]*"' | head -1 | cut -d'"' -f4)
+          name="beanlens-v$version-${{ matrix.name }}"
+          bin="target/${{ matrix.target }}/release"
+          python=$(command -v python3 || command -v python)
+          mkdir -p dist stage
+          "$python" packaging/licenses.py ${{ matrix.target }} THIRD-PARTY-LICENSES.txt
+          case "${{ runner.os }}" in
+            macOS)
+              app="stage/beanlens.app/Contents"
+              mkdir -p "$app/MacOS" "$app/Resources"
+              cp "$bin/beanlens-app" "$bin/beanlens" "$app/MacOS/"
+              sed "s/@VERSION@/$version/g" packaging/macos/Info.plist > "$app/Info.plist"
+              cp LICENSE THIRD-PARTY-LICENSES.txt "$app/Resources/"
+              # 서명 없는 묶음은 "손상됨"으로 막힌다. 임시(ad-hoc) 서명을 한다.
+              codesign --force --sign - "$app/MacOS/beanlens"
+              codesign --force --sign - stage/beanlens.app
+              codesign --verify --deep --strict stage/beanlens.app
+              plutil -lint "$app/Info.plist"
+              ln -s /Applications stage/Applications
+              hdiutil create -volname beanlens -srcfolder stage -ov -format UDZO "dist/$name.dmg"
+              ;;
+            Windows)
+              mkdir "stage/$name"
+              cp "$bin/beanlens-app.exe" "$bin/beanlens.exe" LICENSE THIRD-PARTY-LICENSES.txt "stage/$name/"
+              (cd stage && 7z a -tzip "../dist/$name.zip" "$name")
+              ;;
+            Linux)
+              mkdir "stage/$name"
+              cp "$bin/beanlens-app" "$bin/beanlens" LICENSE THIRD-PARTY-LICENSES.txt "stage/$name/"
+              tar -C stage -czf "dist/$name.tar.gz" "$name"
+              ;;
+          esac
+          ls -l dist
+
+      # 만든 파일을 풀어서 명령줄이 동작하고 화면 프로그램이 뜬 채로 있는지 본다.
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          mkdir smoke
+          project="$PWD/crates/beanlens-core/tests/fixtures/shop"
+          case "${{ runner.os }}" in
+            macOS)
+              hdiutil attach dist/*.dmg -mountpoint "$PWD/smoke/dmg" -nobrowse
+              cp -R smoke/dmg/beanlens.app smoke/
+              hdiutil detach smoke/dmg
+              dir="$PWD/smoke/beanlens.app/Contents/MacOS"
+              ;;
+            Windows) (cd smoke && 7z x ../dist/*.zip >/dev/null); dir=$(echo "$PWD"/smoke/beanlens-*) ;;
+            Linux) tar -C smoke -xzf dist/*.tar.gz; dir=$(echo "$PWD"/smoke/beanlens-*) ;;
+          esac
+          "$dir/beanlens" --version
+          "$dir/beanlens" -C "$project" api
+          if [ "${{ runner.os }}" = Linux ]; then
+            xvfb-run -a "$dir/beanlens-app" "$project" > app.log 2>&1 &
+          else
+            "$dir/beanlens-app" "$project" > app.log 2>&1 &
+          fi
+          pid=$!
+          sleep 15
+          if kill -0 $pid 2>/dev/null; then
+            echo "app is still running after 15s"; kill $pid; cat app.log
+          else
+            code=0; wait $pid || code=$?
+            cat app.log; echo "app exited early with $code"; exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish prerelease
+        run: |
+          set -euo pipefail
+          grep -q "^version = \"${TAG#v}\"$" Cargo.toml || { echo "tag $TAG does not match Cargo.toml"; exit 1; }
+          (cd dist && sha256sum beanlens-* > SHA256SUMS)
+          sed "s/@TAG@/$TAG/g" packaging/release-notes.md > notes.md
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+            --title "beanlens $TAG (시험판)" --notes-file notes.md
