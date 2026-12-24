@@ -22,7 +22,7 @@ pub fn parse(src: &str, file_stem: &str) -> SourceFacts {
     read(&tree, src, file_stem)
 }
 
-fn tree(src: &str) -> Option<Tree> {
+pub(crate) fn tree(src: &str) -> Option<Tree> {
     let mut p = Parser::new();
     p.set_language(&tree_sitter_kotlin_sg::LANGUAGE.into()).expect("kotlin grammar");
     p.parse(src, None)

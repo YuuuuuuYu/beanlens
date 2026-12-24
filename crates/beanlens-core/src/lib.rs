@@ -8,4 +8,5 @@ pub mod parse;
 pub mod project;
 pub mod review;
 pub mod run;
+pub mod style;
 pub mod text;

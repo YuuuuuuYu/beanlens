@@ -5,7 +5,7 @@
 mod eclipse;
 mod intellij;
 mod launch;
-mod xml;
+pub(crate) mod xml;
 
 pub use launch::{Launch, PlanError, Step, error, note, plan};
 

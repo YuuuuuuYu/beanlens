@@ -360,3 +360,25 @@ fn a_wrong_address_is_reported() {
     let _d = Debugger::attach("127.0.0.1", port, sources(), on).unwrap();
     assert!(matches!(rx.recv_timeout(WAIT).unwrap(), Event::Failed(e) if e.contains(&port.to_string())));
 }
+
+/// 화면이 "걸 수 있다"고 한 줄에는 컴파일러도 번호를 남겨야 한다.
+#[test]
+fn breakable_lines_agree_with_the_compiler() {
+    let Some(cp) = compile() else { return };
+    let mut real = std::collections::HashMap::<String, std::collections::BTreeSet<u32>>::new();
+    for e in std::fs::read_dir(cp.join("com/shop")).unwrap().flatten() {
+        let o = Process::new("javap").args(["-l", "-p", "-v"]).arg(e.path()).output().unwrap();
+        let s = String::from_utf8_lossy(&o.stdout).into_owned();
+        let Some(file) = s.lines().find_map(|l| l.strip_prefix("SourceFile: ")) else { continue };
+        let lines = s.lines().filter_map(|l| l.trim().strip_prefix("line ")?.split(':').next()?.parse().ok());
+        real.entry(file.trim_matches('"').to_string()).or_default().extend(lines.collect::<Vec<u32>>());
+    }
+    for file in ["Main.java", "OrderService.java"] {
+        let src = std::fs::read_to_string(fixture("java/com/shop").join(file)).unwrap();
+        for l in 1..=src.lines().count() as u32 {
+            if let Some(b) = beanlens_core::parse::lines::breakable(beanlens_core::facts::Lang::Java, &src, l) {
+                assert!(real[file].contains(&b), "{file}:{l} → {b} {:?}", src.lines().nth(b as usize - 1));
+            }
+        }
+    }
+}
