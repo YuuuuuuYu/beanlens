@@ -271,7 +271,12 @@ fn maven_project_in_an_eclipse_workspace() {
     assert!(a.ends_with("com.shop.ShopApplication --server.port=8082"), "{a}");
     assert!(l.about.iter().any(|x| x.contains("string_prompt")));
 
+    let (old, new) = (p.root.join("work/classpath-1-0.txt"), p.root.join("work/classpath-1-1.txt"));
+    let day = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
+    std::fs::File::create(&old).unwrap().set_modified(day).unwrap();
+    std::fs::File::create(&new).unwrap();
     assert_eq!(launch(&p, &c, "BatchApplication", None).unwrap().steps.len(), 2, "lombok은 실행에 필요 없다");
+    assert!(!old.exists() && new.exists(), "지금 쓰는 파일은 두고 오래된 것만 치운다");
     let l = launch(&p, &c, "verify", None).unwrap();
     assert_eq!(l.steps[0].argv[1..], ["clean", "verify", "-Pa,b", "-Dk=v", "-DskipTests"]);
     assert_eq!(l.steps[0].cwd, p.root.join("api"));

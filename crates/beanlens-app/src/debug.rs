@@ -254,6 +254,12 @@ impl Workspace {
         let spec = JobSpec { title: c.name.clone(), cwd, steps, kind: JobKind::Command, ..Default::default() };
         let id = self.submit(spec, Some(&intro), window, cx);
         self.run_jobs.insert(c.name.clone(), id);
+        let unsaved = self.unsaved();
+        if !unsaved.is_empty() {
+            let why = self
+                .t("저장하지 않은 내용은 이번 실행에 들어가지 않습니다", "Unsaved changes are not part of this run");
+            self.notice = Some(format!("{why}: {}", unsaved.join(", ")));
+        }
         if let Some((d, rx)) = prepared {
             self.begin(d, rx, Some(id), c.name.clone(), window, cx);
         }

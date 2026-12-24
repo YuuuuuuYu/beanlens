@@ -219,6 +219,14 @@ fn classpath_file(work: &Path) -> Result<PathBuf, PlanError> {
     std::fs::create_dir_all(work).map_err(|e| PlanError::Io(e.to_string()))?;
     let f = work.join(format!("classpath-{}-{}.txt", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
     let _ = std::fs::remove_file(&f);
+    // 빌드가 실패하면 읽지 않은 파일이 남는다. 하루가 지난 것은 치운다.
+    for old in super::files_in(work, ".txt") {
+        let name = old.file_name().map(|n| n.to_string_lossy().starts_with("classpath-"));
+        let age = old.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if name == Some(true) && age.is_some_and(|a| a.as_secs() > 24 * 3600) {
+            let _ = std::fs::remove_file(old);
+        }
+    }
     Ok(f)
 }
 
