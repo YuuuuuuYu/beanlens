@@ -24,19 +24,35 @@ const GRACE: Duration = Duration::from_secs(3);
 /// 작업이 띄운 프로세스에 남기는 표식. 부모와 연결을 끊은 데몬(예: Gradle)도 이것으로 찾는다.
 const MARK: &str = "BEANLENS_JOB";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum JobKind {
     /// 동시 실행 수에 포함된다
     Agent,
     /// 사용자가 직접 연 터미널이나 애플리케이션. 기다리지 않고 바로 시작한다
+    #[default]
     Command,
 }
 
-#[derive(Debug, Clone)]
+/// 셸을 거치지 않고 직접 실행하는 프로그램 하나
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Step {
+    pub argv: Vec<String>,
+    pub cwd: PathBuf,
+    /// 값은 실행하는 프로세스에만 넘긴다
+    pub env: Vec<(String, String)>,
+    /// `CLASSPATH`에 넣을 폴더
+    pub classpath: Vec<PathBuf>,
+    /// 앞 단계가 적어 둔 클래스패스 파일. 읽은 뒤에 지운다
+    pub classpath_files: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct JobSpec {
     pub title: String,
     /// 셸에서 실행할 명령. 비어 있으면 셸을 연다
     pub command: String,
+    /// 있으면 `command` 대신 차례로 실행한다. 하나라도 실패하면 멈춘다
+    pub steps: Vec<Step>,
     pub cwd: PathBuf,
     pub kind: JobKind,
     /// 넘으면 작업을 끝낸다(바이트)
@@ -119,6 +135,8 @@ struct Job {
     spec: JobSpec,
     state: JobState,
     run: Option<Running>,
+    /// 실행 중인 단계
+    step: usize,
     memory: u64,
     processes: usize,
     started: Option<Instant>,
@@ -164,6 +182,7 @@ impl Supervisor {
             spec,
             state: JobState::Waiting(WaitReason::Slot),
             run: None,
+            step: 0,
             memory: 0,
             processes: 0,
             started: None,
@@ -324,7 +343,17 @@ impl Supervisor {
         let exited = r.child.try_wait().ok().flatten();
         match j.state.clone() {
             JobState::Running => {
-                if let Some(s) = exited {
+                if exited.as_ref().is_some_and(|s| s.success()) && j.step + 1 < j.spec.steps.len() {
+                    j.step += 1;
+                    match spawn(&j.spec, j.step, j.id, self.on_output.clone()) {
+                        Ok(mut next) => {
+                            // 앞 단계가 남긴 데몬도 끝까지 책임진다.
+                            next.seen = std::mem::take(&mut r.seen);
+                            j.run = Some(next);
+                        }
+                        Err(e) => self.end(id, End::CouldNotStart(e)),
+                    }
+                } else if let Some(s) = exited {
                     let end = if s.success() { End::Success } else { End::Failed(s.exit_code()) };
                     self.end(id, end);
                 } else if j.spec.memory_limit.is_some_and(|m| j.memory > m) {
@@ -384,7 +413,7 @@ impl Supervisor {
             }
             let Some(i) = start else { break };
             let j = &mut self.jobs[i];
-            match spawn(&j.spec, j.id, self.on_output.clone()) {
+            match spawn(&j.spec, 0, j.id, self.on_output.clone()) {
                 Ok(r) => {
                     j.run = Some(r);
                     j.started = Some(Instant::now());
@@ -453,12 +482,35 @@ fn signal(sys: &System, r: &mut Running, s: Signal) {
     }
 }
 
-fn spawn(spec: &JobSpec, id: JobId, on_output: OnOutput) -> Result<Running, String> {
-    if !spec.cwd.is_dir() {
-        return Err(format!("{}: 폴더가 없습니다", spec.cwd.display()));
+fn step_command(s: &Step) -> Result<CommandBuilder, String> {
+    let program = s.argv.first().ok_or("실행할 프로그램이 없습니다")?;
+    let mut c = CommandBuilder::new(program);
+    c.args(&s.argv[1..]);
+    for (k, v) in &s.env {
+        c.env(k, v);
+    }
+    let mut parts: Vec<String> = s.classpath.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    for f in &s.classpath_files {
+        let read = std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?;
+        let _ = std::fs::remove_file(f);
+        parts.extend(Some(read.trim().to_string()).filter(|t| !t.is_empty()));
+    }
+    if !parts.is_empty() {
+        c.env("CLASSPATH", parts.join(if cfg!(windows) { ";" } else { ":" }));
+    }
+    Ok(c)
+}
+
+fn spawn(spec: &JobSpec, step: usize, id: JobId, on_output: OnOutput) -> Result<Running, String> {
+    let direct = spec.steps.get(step);
+    let cwd = direct.map(|s| &s.cwd).unwrap_or(&spec.cwd);
+    if !cwd.is_dir() {
+        return Err(format!("{}: 폴더가 없습니다", cwd.display()));
     }
     let pty = native_pty_system().openpty(size(spec.rows, spec.cols)).map_err(|e| e.to_string())?;
-    let mut c = if cfg!(windows) {
+    let mut c = if let Some(s) = direct {
+        step_command(s)?
+    } else if cfg!(windows) {
         let mut c = CommandBuilder::new("cmd.exe");
         if !spec.command.is_empty() {
             c.args(["/C", &spec.command]);
@@ -474,9 +526,13 @@ fn spawn(spec: &JobSpec, id: JobId, on_output: OnOutput) -> Result<Running, Stri
         }
         c
     };
-    c.cwd(&spec.cwd);
+    c.cwd(cwd);
     c.env("TERM", "xterm-256color");
     c.env("COLORTERM", "truecolor");
+    // 로캘이 없으면 셸의 한글이 깨지고 JVM이 한글 인자를 읽지 못한다. 아이콘으로 실행하면 흔히 그렇다.
+    if cfg!(unix) && ["LC_ALL", "LC_CTYPE", "LANG"].iter().all(|k| c.get_env(k).is_none_or(|v| v.is_empty())) {
+        c.env("LC_CTYPE", if cfg!(target_os = "macos") { "UTF-8" } else { "C.UTF-8" });
+    }
     c.env(MARK, Job::mark(id));
     let child = pty.slave.spawn_command(c).map_err(|e| e.to_string())?;
     drop(pty.slave);

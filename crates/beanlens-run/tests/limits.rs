@@ -21,6 +21,7 @@ fn job(kind: JobKind, cmd: &str) -> JobSpec {
         time_limit: None,
         rows: 24,
         cols: 80,
+        ..Default::default()
     }
 }
 
@@ -161,4 +162,34 @@ fn missing_folder_is_reported() {
     j.cwd = "/no/such".into();
     let id = s.submit(j);
     assert!(matches!(state(&s, id), JobState::Done(End::CouldNotStart(_))));
+}
+
+#[test]
+fn steps_run_in_order_and_stop_at_a_failure() {
+    let d = std::env::temp_dir().join(format!("beanlens-steps-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let cp = d.join("cp.txt");
+    let sh = |c: &str| beanlens_run::Step {
+        argv: vec!["/bin/sh".into(), "-c".into(), c.into()],
+        cwd: d.clone(),
+        env: vec![("SECRET".into(), "it's $HOME".into())],
+        ..Default::default()
+    };
+    let first = sh(&format!("echo one; printf 'a.jar:b c.jar\n' > '{}'", cp.display()));
+    let last = beanlens_run::Step {
+        classpath: vec!["/x/classes".into()],
+        classpath_files: vec![cp.clone()],
+        ..sh("echo \"[$SECRET][$CLASSPATH]\"")
+    };
+    let (mut s, out) = sup(Limits::default());
+    let ok = s.submit(JobSpec { steps: vec![first, last], ..job(JobKind::Command, "") });
+    assert_eq!(done(&mut s, ok), End::Success);
+    let text = out.lock().unwrap().clone();
+    assert!(text.contains("one") && text.contains("[it's $HOME][/x/classes:a.jar:b c.jar]"), "{text}");
+    assert!(!cp.exists());
+
+    let bad = s.submit(JobSpec { steps: vec![sh("exit 3"), sh("echo never")], ..job(JobKind::Command, "") });
+    assert_eq!(done(&mut s, bad), End::Failed(3));
+    assert!(!out.lock().unwrap().contains("never"));
+    std::fs::remove_dir_all(&d).unwrap();
 }

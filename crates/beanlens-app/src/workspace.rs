@@ -769,6 +769,7 @@ impl Workspace {
             time_limit: self.settings.agent_minutes.filter(|_| agent).map(|m| Duration::from_secs(m * 60)),
             rows: START.0,
             cols: START.1,
+            ..Default::default()
         });
         let term = cx.new(Terminal::new);
         cx.subscribe(&term, move |this, _, e: &TerminalEvent, _| match e {
