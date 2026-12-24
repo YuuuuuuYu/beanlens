@@ -29,6 +29,9 @@ fn git(root: &Path) -> Command {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null());
+    // 창 프로그램에서 부를 때 콘솔 창이 깜빡이지 않게 한다.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
     c
 }
 

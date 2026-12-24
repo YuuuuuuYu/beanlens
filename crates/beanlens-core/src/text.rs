@@ -16,6 +16,8 @@ impl Lang {
         let v = ["BEANLENS_LANG", "LC_ALL", "LC_MESSAGES", "LANG"]
             .iter()
             .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+            // 아이콘으로 실행하거나 Windows에서는 환경 변수가 없다.
+            .or_else(sys_locale::get_locale)
             .unwrap_or_default();
         if v.starts_with("ko") { Lang::Ko } else { Lang::En }
     }

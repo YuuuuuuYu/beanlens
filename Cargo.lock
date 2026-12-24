@@ -770,6 +770,7 @@ dependencies = [
  "quick-xml 0.43.0",
  "serde",
  "serde_json",
+ "sys-locale",
  "tempfile",
  "tree-sitter",
  "tree-sitter-java",

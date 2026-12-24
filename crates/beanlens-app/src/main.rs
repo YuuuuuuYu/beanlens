@@ -2,6 +2,8 @@
 
 mod code;
 mod keys;
+#[cfg(unix)]
+mod launch;
 mod model;
 mod nav;
 mod settings;
@@ -23,6 +25,9 @@ Language: BEANLENS_LANG=ko or en
 ";
 
 fn main() {
+    // 스레드를 만들기 전에 환경을 고친다.
+    #[cfg(unix)]
+    launch::adopt_shell_env();
     let arg = std::env::args().nth(1);
     match arg.as_deref() {
         Some("-h" | "--help") => return print!("{HELP}"),
