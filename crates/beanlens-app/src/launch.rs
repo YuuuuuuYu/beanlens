@@ -69,11 +69,16 @@ fn parse(out: &str) -> Option<Vec<(String, String)>> {
             && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     };
     let mut v: Vec<(String, String)> = vec![];
+    let mut whole = false;
     for l in env.lines().skip(1) {
         match l.split_once('=').filter(|(k, _)| name(k)) {
-            Some((k, x)) => v.push((k.into(), x.into())),
-            // 여러 줄로 된 값은 어디서 끝나는지 알 수 없어 쓰지 않는다.
-            None => drop(v.pop()),
+            Some((k, x)) => {
+                v.push((k.into(), x.into()));
+                whole = true;
+            }
+            // 여러 줄로 된 값은 어디서 끝나는지 알 수 없어 쓰지 않는다. 그 앞의 변수는 그대로 둔다.
+            None if std::mem::take(&mut whole) => drop(v.pop()),
+            None => {}
         }
     }
     // 그 셸에서만 뜻이 있는 값
