@@ -1,0 +1,538 @@
+//! 실행 구성과 디버깅: 상태와 동작.
+
+use super::*;
+use beanlens_core::facts::Lang as Source;
+use beanlens_core::parse::lines::breakable;
+use beanlens_core::project::FileData;
+use beanlens_core::run::{self, RunConfig, RunKind};
+use beanlens_debug::{Breakpoint, Command, Debugger, Depth, Event, Frame, Sink, Sources, Stop, Variable};
+use beanlens_run::Step;
+use std::path::Path;
+use std::time::SystemTime;
+
+/// 소스에 걸어 둔 중단점
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bp {
+    pub id: u64,
+    pub path: String,
+    pub line: u32,
+    /// 줄의 내용. 위아래에 줄이 생겨도 이것으로 따라간다
+    pub text: String,
+    /// 실행 중인 JVM이 아는 줄. 소스를 고쳐도 이미 떠 있는 코드의 줄은 그대로다
+    pub jvm_line: u32,
+    /// JVM에 실제로 걸린 곳의 수. 디버깅 중이 아니면 `None`
+    pub places: Option<usize>,
+}
+
+pub struct Session {
+    pub d: Debugger,
+    /// 우리가 띄운 작업. 떠 있는 JVM에 붙었으면 없다
+    pub job: Option<JobId>,
+    pub title: String,
+    pub connected: Option<SystemTime>,
+    pub stop: Option<Stop>,
+    pub frame: usize,
+    pub vars: Option<Vec<Variable>>,
+    pub children: HashMap<u64, Vec<Variable>>,
+    /// 펼친 변수의 위치
+    pub open: HashSet<String>,
+    pub all_frames: bool,
+    pub _events: Task<()>,
+}
+
+impl Workspace {
+    // ── 중단점 ──────────────────────────────────────────────
+
+    pub(super) fn toggle_breakpoint(&mut self, line: u32, cx: &mut Context<Self>) {
+        let Some(c) = self.active.map(|a| &self.codes[a]).filter(|c| !c.removed) else { return };
+        let Some(lang) = source_lang(&c.path) else { return };
+        let (path, text) = (c.path.clone(), c.editor.read(cx).value().to_string());
+        let at = |bps: &[Bp], l: u32| bps.iter().position(|b| b.path == path && b.line == l);
+        if let Some(i) = at(&self.bps, line) {
+            self.bps.remove(i);
+        } else {
+            match breakable(lang, &text, line) {
+                None => {
+                    self.notice = Some(
+                        self.t("이 줄에는 멈출 코드가 없습니다", "There is no code to stop at on this line").into(),
+                    );
+                }
+                Some(l) if at(&self.bps, l).is_none() => {
+                    self.next_bp += 1;
+                    let content = text.lines().nth(l as usize - 1).unwrap_or("").trim().to_string();
+                    let places = self.debug.as_ref().filter(|d| d.connected.is_some()).map(|_| 0);
+                    self.bps.push(Bp { id: self.next_bp, path, line: l, text: content, jvm_line: l, places });
+                }
+                Some(_) => {}
+            }
+        }
+        self.send_breakpoints();
+        self.mark_debug();
+        cx.notify();
+    }
+
+    pub(super) fn toggle_at_cursor(&mut self, _: &ToggleBreakpoint, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(c) = self.active.map(|a| &self.codes[a]) {
+            let line = c.editor.read(cx).cursor_position().line + 1;
+            self.toggle_breakpoint(line, cx);
+        }
+    }
+
+    pub(super) fn clear_breakpoints(&mut self, cx: &mut Context<Self>) {
+        self.bps.clear();
+        self.send_breakpoints();
+        self.mark_debug();
+        cx.notify();
+    }
+
+    pub(super) fn show_breakpoint(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(b) = self.bps.iter().find(|b| b.id == id) {
+            let g = Goto { path: b.path.clone(), line: b.line, end_line: b.line, removed: false };
+            self.title = None;
+            self.open_file(&g, window, cx);
+        }
+    }
+
+    fn send_breakpoints(&self) {
+        let Some(d) = &self.debug else { return };
+        d.d.send(Command::Breakpoints(self.wire_breakpoints()));
+    }
+
+    fn wire_breakpoints(&self) -> Vec<Breakpoint> {
+        let Some(m) = &self.model else { return vec![] };
+        let package = |path: &str| {
+            m.project.files.iter().find(|f| f.path == path).and_then(|f| match &f.data {
+                FileData::Source(_, s) => Some(s.package.clone()),
+                _ => None,
+            })
+        };
+        self.bps
+            .iter()
+            .filter_map(|b| {
+                let file = b.path.rsplit('/').next()?.to_string();
+                Some(Breakpoint { id: b.id, package: package(&b.path)?, file, line: b.jvm_line })
+            })
+            .collect()
+    }
+
+    /// 소스가 바뀌면 줄의 내용으로 중단점을 따라 옮긴다.
+    pub(super) fn follow_breakpoints(&mut self, path: &str, text: &str) {
+        let mut moved = false;
+        for b in self.bps.iter_mut().filter(|b| b.path == path) {
+            match relocate(text, b.line, &b.text) {
+                Some(l) => {
+                    moved |= l != b.line;
+                    b.line = l;
+                }
+                None => {
+                    // 그 줄 자체를 고쳤으면 자리를 지킨다.
+                    let l = text.lines().nth(b.line as usize - 1).map(str::trim).unwrap_or("");
+                    b.text = l.to_string();
+                }
+            }
+        }
+        if moved {
+            // 두 중단점이 한 줄로 모이면 하나만 남긴다.
+            let mut seen = HashSet::new();
+            self.bps.retain(|b| seen.insert((b.path.clone(), b.line)));
+        }
+        self.mark_debug();
+    }
+
+    /// 디스크가 바뀐 뒤에 부른다. 고치는 중인 파일은 편집기의 내용을 따른다.
+    pub(super) fn follow_all_breakpoints(&mut self, cx: &App) {
+        let Some(root) = self.root.clone() else { return };
+        let paths: BTreeSet<String> = self.bps.iter().map(|b| b.path.clone()).collect();
+        for p in paths {
+            let open = self.codes.iter().find(|c| c.path == p && !c.removed && c.dirty);
+            let text = match open {
+                Some(c) => Some(c.editor.read(cx).value().to_string()),
+                None => match code::load(&root.join(&p)) {
+                    Loaded::Text(t) | Loaded::Lossy(t) => Some(t),
+                    Loaded::Unreadable => None,
+                },
+            };
+            match text {
+                Some(t) => self.follow_breakpoints(&p, &t),
+                None => self.bps.retain(|b| b.path != p),
+            }
+        }
+    }
+
+    /// 편집기에 중단점과 멈춘 줄을 표시한다.
+    pub(super) fn mark_debug(&self) {
+        let here = self.debug.as_ref().and_then(|d| {
+            let f = d.stop.as_ref()?.frames.get(d.frame)?;
+            Some((self.path_of(f)?, f.line?, d.frame == 0))
+        });
+        for c in self.codes.iter().filter(|c| !c.removed) {
+            *c.marks.breaks.borrow_mut() =
+                self.bps.iter().filter(|b| b.path == c.path).map(|b| (b.line, b.places != Some(0))).collect();
+            *c.marks.here.borrow_mut() = here.as_ref().filter(|h| h.0 == c.path).map(|h| (h.1, h.2));
+        }
+    }
+
+    // ── 실행 구성 ───────────────────────────────────────────
+
+    /// 위쪽 줄에서 고른 구성
+    pub(super) fn config(&self) -> Option<&RunConfig> {
+        let c = &self.model.as_ref()?.configs;
+        let saved = self.root.as_ref().and_then(|r| self.settings.run.get(r));
+        saved
+            .and_then(|n| c.configs.iter().find(|c| c.name == *n))
+            .or_else(|| c.configs.get(c.selected?))
+            .or_else(|| c.configs.first())
+    }
+
+    pub(super) fn choose_config(&mut self, name: String, cx: &mut Context<Self>) {
+        if let Some(r) = self.root.clone() {
+            self.settings.run.insert(r, name);
+            self.settings.save();
+        }
+        cx.notify();
+    }
+
+    /// 고른 구성으로 띄운, 아직 살아 있는 작업
+    pub(super) fn config_job(&self) -> Option<JobId> {
+        let name = &self.config()?.name;
+        let id = *self.run_jobs.get(name)?;
+        self.jobs.iter().any(|j| j.id == id && !matches!(j.state, JobState::Done(_))).then_some(id)
+    }
+
+    pub(super) fn run_selected(&mut self, debug: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(c) = self.config().cloned() else { return };
+        self.notice = None;
+        if let RunKind::Attach { host, port } = &c.kind {
+            return self.attach(c.name.clone(), host.clone(), *port, window, cx);
+        }
+        if self.config_job().is_some() {
+            return;
+        }
+        let Some(m) = self.model.clone() else { return };
+        let mut port = None;
+        let mut prepared = None;
+        if debug {
+            let (on, rx) = channel();
+            match Debugger::listen(self.sources(), on) {
+                Ok((d, p)) => (port, prepared) = (Some(p), Some((d, rx))),
+                Err(e) => return self.fail(e.to_string(), cx),
+            }
+        }
+        let work = Settings::file().and_then(|f| Some(f.parent()?.join("run"))).unwrap_or_else(std::env::temp_dir);
+        let l = match run::plan(&c, &m.project, port, &work, self.lang) {
+            Ok(l) => l,
+            Err(e) => return self.fail(run::error(self.lang, &e), cx),
+        };
+        let steps: Vec<Step> = l
+            .steps
+            .iter()
+            .map(|s| Step {
+                argv: s.argv.clone(),
+                cwd: s.cwd.clone(),
+                env: s.env.clone(),
+                classpath: s.classpath.clone(),
+                classpath_files: s.classpath_files.clone(),
+            })
+            .collect();
+        let mut intro = String::new();
+        for s in &l.steps {
+            intro.push_str(&format!("$ {}\n", shown(&s.argv)));
+        }
+        l.about.iter().for_each(|a| intro.push_str(&format!("  {a}\n")));
+        let cwd = l.steps.first().map(|s| s.cwd.clone()).unwrap_or_else(|| m.project.root.clone());
+        let spec = JobSpec { title: c.name.clone(), cwd, steps, kind: JobKind::Command, ..Default::default() };
+        let id = self.submit(spec, Some(&intro), window, cx);
+        self.run_jobs.insert(c.name.clone(), id);
+        if let Some((d, rx)) = prepared {
+            self.begin(d, rx, Some(id), c.name.clone(), window, cx);
+        }
+    }
+
+    pub(super) fn attach(
+        &mut self,
+        title: String,
+        host: String,
+        port: u16,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (on, rx) = channel();
+        match Debugger::attach(&host, port, self.sources(), on) {
+            Ok(d) => self.begin(d, rx, None, title, window, cx),
+            Err(e) => self.fail(e.to_string(), cx),
+        }
+    }
+
+    fn fail(&mut self, e: String, cx: &mut Context<Self>) {
+        self.notice = Some(e);
+        cx.notify();
+    }
+
+    fn sources(&self) -> Sources {
+        let mut packages: Vec<String> = vec![];
+        for f in self.model.iter().flat_map(|m| &m.project.files) {
+            if let FileData::Source(_, s) = &f.data {
+                packages.push(s.package.clone());
+            }
+        }
+        packages.sort();
+        packages.dedup();
+        Sources { packages }
+    }
+
+    // ── 디버깅 ──────────────────────────────────────────────
+
+    fn begin(
+        &mut self,
+        d: Debugger,
+        rx: async_channel::Receiver<Event>,
+        job: Option<JobId>,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for b in &mut self.bps {
+            (b.jvm_line, b.places) = (b.line, None);
+        }
+        d.send(Command::Breakpoints(self.wire_breakpoints()));
+        let events = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(e) = rx.recv().await {
+                if this.update_in(cx, |this, window, cx| this.on_debug(e, window, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        self.debug = Some(Session {
+            d,
+            job,
+            title,
+            connected: None,
+            stop: None,
+            frame: 0,
+            vars: None,
+            children: HashMap::new(),
+            open: HashSet::new(),
+            all_frames: false,
+            _events: events,
+        });
+        if self.settings.layout == Layout::Command && job.is_none() {
+            self.set_layout(Layout::Split, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn on_debug(&mut self, e: Event, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = &mut self.debug else { return };
+        match e {
+            Event::Connected(_) => {
+                d.connected = Some(SystemTime::now());
+                self.bps.iter_mut().for_each(|b| b.places = Some(0));
+            }
+            Event::Bound { id, places } => {
+                if let Some(b) = self.bps.iter_mut().find(|b| b.id == id) {
+                    b.places = Some(places);
+                }
+            }
+            Event::Stopped(s) => {
+                d.children.clear();
+                d.open.clear();
+                d.all_frames = false;
+                d.stop = Some(s);
+                // 라이브러리 안에서 멈췄으면 그것을 부른 프로젝트 코드를 먼저 보여준다.
+                let own = d.stop.as_ref().and_then(|s| s.frames.iter().position(|f| f.file.is_some()));
+                if self.settings.layout == Layout::Command {
+                    self.set_layout(Layout::Split, window, cx);
+                }
+                self.select_frame(own.unwrap_or(0), window, cx);
+                window.activate_window();
+            }
+            Event::Resumed => {
+                (d.stop, d.vars) = (None, None);
+            }
+            Event::Locals { stop, frame, vars } => {
+                if d.stop.as_ref().is_some_and(|s| s.no == stop) && d.frame == frame {
+                    d.vars = Some(vars);
+                }
+            }
+            Event::Children { stop, object, vars } => {
+                if d.stop.as_ref().is_some_and(|s| s.no == stop) {
+                    d.children.insert(object, vars);
+                }
+            }
+            Event::Disconnected => {
+                (d.stop, d.vars, d.connected) = (None, None, None);
+                self.bps.iter_mut().for_each(|b| b.places = None);
+                if d.job.is_none() {
+                    self.debug = None;
+                }
+            }
+            Event::Failed(e) => {
+                self.debug = None;
+                self.notice =
+                    Some(format!("{}: {e}", self.t("디버거를 연결하지 못했습니다", "Could not attach the debugger")));
+            }
+        }
+        self.mark_debug();
+        cx.notify();
+    }
+
+    pub(super) fn select_frame(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = &mut self.debug else { return };
+        let Some(f) = d.stop.as_ref().and_then(|s| s.frames.get(i)).cloned() else { return };
+        d.frame = i;
+        d.vars = None;
+        d.open.clear();
+        d.d.send(Command::Locals { frame: i });
+        if let (Some(path), Some(line)) = (self.path_of(&f), f.line) {
+            self.title = None;
+            // 이미 보고 있는 파일이면 화면을 덜 흔든다.
+            let same = self.active.is_some_and(|a| self.codes[a].path == path && !self.codes[a].removed);
+            if !same || !self.is_visible(line, cx) {
+                self.open_file(&Goto { path, line, end_line: line, removed: false }, window, cx);
+            }
+            if let Some(c) = self.active.map(|a| &mut self.codes[a]) {
+                c.show_diff = false;
+            }
+        }
+        self.mark_debug();
+        cx.notify();
+    }
+
+    fn is_visible(&self, line: u32, cx: &App) -> bool {
+        let Some(c) = self.active.map(|a| &self.codes[a]) else { return false };
+        let height = (cx.theme().mono_font_size * 1.5).round();
+        let top = (-c.editor.read(cx).scroll_offset().y / height).max(0.) as u32;
+        // 아래에 스택과 변수가 나오므로 여유를 둔다.
+        (top + 1..top + 14).contains(&line)
+    }
+
+    pub(super) fn debug_step(&mut self, c: Command, cx: &mut Context<Self>) {
+        if let Some(d) = self.debug.as_ref().filter(|d| d.stop.is_some()) {
+            d.d.send(c);
+            cx.notify();
+        }
+    }
+
+    /// 우리가 띄운 프로그램이면 끝내고, 붙은 것이면 떼기만 한다.
+    pub(super) fn stop_debug(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let job = self.debug.as_ref().and_then(|d| d.job);
+        self.end_debug(cx);
+        if let Some(j) = job {
+            self.close_job(j, window, cx);
+        }
+    }
+
+    pub(super) fn end_debug(&mut self, cx: &mut Context<Self>) {
+        self.debug = None;
+        self.bps.iter_mut().for_each(|b| b.places = None);
+        self.mark_debug();
+        cx.notify();
+    }
+
+    pub(super) fn toggle_variable(&mut self, at: String, object: u64, cx: &mut Context<Self>) {
+        let Some(d) = &mut self.debug else { return };
+        if !d.open.remove(&at) {
+            d.open.insert(at);
+            if !d.children.contains_key(&object) {
+                d.d.send(Command::Children { object });
+            }
+        }
+        cx.notify();
+    }
+
+    /// 프레임의 소스 파일. 같은 이름이 여럿이면 테스트가 아닌 것을 고른다.
+    pub(super) fn path_of(&self, f: &Frame) -> Option<String> {
+        let (m, file) = (self.model.as_ref()?, f.file.as_ref()?);
+        let hit = |x: &&Arc<beanlens_core::project::FileFacts>| {
+            x.path.rsplit('/').next() == Some(file)
+                && matches!(&x.data, FileData::Source(_, s) if s.package == f.package)
+        };
+        let mut all: Vec<_> = m.project.files.iter().filter(hit).collect();
+        all.sort_by_key(|x| x.is_test);
+        all.first().map(|x| x.path.clone())
+    }
+
+    /// 실행한 뒤에 소스가 바뀌어 줄이 어긋날 수 있는가
+    pub(super) fn is_stale(&self, d: &Session) -> bool {
+        let path = d.stop.as_ref().and_then(|s| self.path_of(s.frames.get(d.frame)?));
+        let changed =
+            path.zip(self.root.as_ref()).and_then(|(p, r)| std::fs::metadata(r.join(p)).ok()?.modified().ok());
+        matches!((changed, d.connected), (Some(c), Some(t)) if c > t)
+    }
+}
+
+/// 디버거 스레드의 소식을 화면 쪽으로 옮긴다.
+fn channel() -> (Sink, async_channel::Receiver<Event>) {
+    let (tx, rx) = async_channel::unbounded();
+    let on: Sink = Arc::new(move |e| {
+        // 테스트용 실행기는 다른 스레드가 깨우는 것을 허용하지 않는다.
+        if !cfg!(test) {
+            let _ = tx.send_blocking(e);
+        }
+    });
+    (on, rx)
+}
+
+pub(super) fn source_lang(path: &str) -> Option<Source> {
+    match path.rsplit('.').next() {
+        Some("java") => Some(Source::Java),
+        Some("kt") => Some(Source::Kotlin),
+        _ => None,
+    }
+}
+
+/// 내용이 같은 가장 가까운 줄
+fn relocate(text: &str, line: u32, content: &str) -> Option<u32> {
+    if content.is_empty() {
+        return None;
+    }
+    text.lines()
+        .enumerate()
+        .filter(|(_, l)| l.trim() == content)
+        .map(|(i, _)| i as u32 + 1)
+        .min_by_key(|l| l.abs_diff(line))
+}
+
+/// 터미널에 보여줄 명령. 그대로 붙여 넣어도 되게 따옴표를 붙인다.
+fn shown(argv: &[String]) -> String {
+    argv.iter()
+        .map(|a| {
+            let a = run::mask(a);
+            let plain = |c: char| c.is_alphanumeric() || "-_./:=,@%+\\".contains(c);
+            if !a.is_empty() && a.chars().all(plain) { a } else { format!("'{}'", a.replace('\'', "'\\''")) }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 처음 여는 프로젝트의 단축키. 쓰던 도구의 설정 파일을 보고 정한다.
+pub(super) fn guess_keys(root: &Path) -> Keys {
+    let eclipse = [".project", ".classpath", ".settings"].iter().any(|f| root.join(f).exists());
+    if eclipse && !root.join(".idea").exists() { Keys::Eclipse } else { Keys::IntelliJ }
+}
+
+pub(super) const CONTINUE: Command = Command::Continue;
+pub(super) const OVER: Command = Command::Step(Depth::Over);
+pub(super) const INTO: Command = Command::Step(Depth::Into);
+pub(super) const OUT: Command = Command::Step(Depth::Out);
+
+#[cfg(test)]
+mod tests {
+    use super::{relocate, shown};
+
+    #[test]
+    fn breakpoints_follow_their_line() {
+        let s = "a\n  x();\nb\n  x();\n";
+        assert_eq!(relocate(s, 2, "x();"), Some(2));
+        assert_eq!(relocate(&format!("import q;\n{s}"), 2, "x();"), Some(3));
+        assert_eq!(relocate(s, 4, "x();"), Some(4));
+        assert_eq!(relocate(s, 1, "gone"), None);
+        assert_eq!(relocate("\n\n", 1, ""), None);
+    }
+
+    #[test]
+    fn commands_are_shown_quoted_and_masked() {
+        let argv = ["mvn", "-Dtest=a b", "-Ddb.password=x", "it's"].map(String::from);
+        assert_eq!(shown(&argv), "mvn '-Dtest=a b' '-Ddb.password=***' 'it'\\''s'");
+    }
+}

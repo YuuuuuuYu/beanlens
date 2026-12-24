@@ -1,6 +1,7 @@
 //! 주 화면 그리기.
 
 use super::*;
+use gpui_kit::component::input::{GutterColumn, InputHitArea};
 
 const NAV: Pixels = px(420.);
 const ROW: Pixels = px(26.);
@@ -26,7 +27,12 @@ impl Render for Workspace {
             g.into_any_element()
         };
         v_flex()
-            .key_context("Workspace")
+            .key_context(match (self.keys, self.debug.as_ref().is_some_and(|d| d.stop.is_some())) {
+                (Keys::IntelliJ, false) => "Workspace IdeaKeys",
+                (Keys::IntelliJ, true) => "Workspace IdeaKeys Stopped",
+                (Keys::Eclipse, false) => "Workspace EclipseKeys",
+                (Keys::Eclipse, true) => "Workspace EclipseKeys Stopped",
+            })
             .track_focus(&self.focus)
             .size_full()
             .bg(cx.theme().background)
@@ -45,6 +51,13 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_diff))
             .on_action(cx.listener(Self::pick_folder))
             .on_action(cx.listener(Self::quit))
+            .on_action(cx.listener(|t, _: &RunConfigured, w, cx| t.run_selected(false, w, cx)))
+            .on_action(cx.listener(|t, _: &DebugConfigured, w, cx| t.run_selected(true, w, cx)))
+            .on_action(cx.listener(Self::toggle_at_cursor))
+            .on_action(cx.listener(|t, _: &Continue, _, cx| t.debug_step(debug::CONTINUE, cx)))
+            .on_action(cx.listener(|t, _: &StepOver, _, cx| t.debug_step(debug::OVER, cx)))
+            .on_action(cx.listener(|t, _: &StepInto, _, cx| t.debug_step(debug::INTO, cx)))
+            .on_action(cx.listener(|t, _: &StepOut, _, cx| t.debug_step(debug::OUT, cx)))
             .child(self.top(cx))
             .child(div().flex_1().min_h_0().child(body))
             .child(self.bottom(cx))
@@ -119,6 +132,7 @@ impl Workspace {
                 .when_some(branch, |d, b| d.child(div().text_color(muted).text_size(px(12.)).child(b)))
                 .when(self.root.is_some(), |d| d.child(self.base_picker(cx)))
                 .child(div().flex_1())
+                .children(self.run_bar(cx))
                 .when(self.root.is_some(), |d| {
                     d.child(
                         TabBar::new("layout")
@@ -190,6 +204,10 @@ impl Workspace {
                     .label("Language")
                     .item(item("한국어", l == Lang::Ko, |s| s.lang = Some("ko".into())))
                     .item(item("English", l == Lang::En, |s| s.lang = Some("en".into())))
+                    .separator()
+                    .label(l.pick("디버깅 단축키", "Debugging shortcuts"))
+                    .item(item("IntelliJ", this.keys == Keys::IntelliJ, |s| s.keys = Some(Keys::IntelliJ)))
+                    .item(item("Eclipse", this.keys == Keys::Eclipse, |s| s.keys = Some(Keys::Eclipse)))
                     .separator()
                     .label(l.pick("에이전트 메모리 예산(전체)", "Agent memory budget (total)"))
                     .item(item(l.pick("제한 없음", "No limit"), s.memory_budget_mb.is_none(), |s| {
@@ -301,14 +319,8 @@ impl Workspace {
             let m = self.notice.clone().unwrap_or_else(|| {
                 self.t("왼쪽에서 API나 메서드를 고르면 소스를 보여줍니다", "Pick an API or method on the left").into()
             });
-            return v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .p_6()
-                .text_color(muted)
-                .child(m)
-                .into_any_element();
+            let empty = v_flex().size_full().items_center().justify_center().p_6().text_color(muted).child(m);
+            return self.with_debug(empty.into_any_element(), cx);
         };
         let title = self.title.as_ref();
         let removed = c.removed;
@@ -391,12 +403,27 @@ impl Workspace {
                     Diff::new(d).header_visible(false).size_full().into_any_element()
                 }
             }
-            _ => Editor::new(&c.editor)
-                .h(relative(1.))
-                .appearance(false)
-                .bordered(false)
-                .readonly(c.readonly)
-                .into_any_element(),
+            _ => {
+                let editor = c.editor.clone();
+                div()
+                    .size_full()
+                    .capture_any_mouse_down(cx.listener(move |t, e: &MouseDownEvent, _, cx| {
+                        let hit = editor.read(cx).hit_test(e.position);
+                        let line = hit.filter(|_| e.button == MouseButton::Left).and_then(|h| match h.area {
+                            // 접기 단추는 원래 하던 일을 하게 둔다.
+                            InputHitArea::Gutter { column, .. } if column != Some(GutterColumn::FoldIcons) => h.row,
+                            _ => None,
+                        });
+                        if let Some(row) = line {
+                            cx.stop_propagation();
+                            t.toggle_breakpoint(row as u32 + 1, cx);
+                        }
+                    }))
+                    .child(
+                        Editor::new(&c.editor).h(relative(1.)).appearance(false).bordered(false).readonly(c.readonly),
+                    )
+                    .into_any_element()
+            }
         };
         let others: Vec<(usize, String)> = self
             .codes
@@ -405,7 +432,7 @@ impl Workspace {
             .filter(|(i, x)| x.dirty && Some(*i) != self.active)
             .map(|(i, x)| (i, x.path.clone()))
             .collect();
-        v_flex()
+        let source = v_flex()
             .size_full()
             .child(head)
             .when_some(self.notice.clone(), |d, n| d.child(banner(n, cx.theme().danger)))
@@ -474,6 +501,27 @@ impl Workspace {
                 )
             })
             .child(div().flex_1().min_h_0().child(body))
+            .into_any_element();
+        self.with_debug(source, cx)
+    }
+
+    /// 소스 아래에 디버깅 줄을, 멈췄으면 스택과 변수까지 붙인다.
+    fn with_debug(&self, source: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        let (bar, panel) = (self.debug_bar(cx), self.debug_panel(cx));
+        let Some(bar) = bar else { return source };
+        let body = match panel {
+            None => {
+                return v_flex()
+                    .size_full()
+                    .child(div().flex_1().min_h_0().child(source))
+                    .child(bar)
+                    .into_any_element();
+            }
+            Some(p) => v_flex().size_full().child(bar).child(div().flex_1().min_h_0().child(p)),
+        };
+        v_resizable("source-debug")
+            .child(resizable_panel().size_range(px(120.)..Pixels::MAX).child(source))
+            .child(resizable_panel().size(px(260.)).size_range(px(120.)..px(900.)).child(body))
             .into_any_element()
     }
 

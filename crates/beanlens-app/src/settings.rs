@@ -2,6 +2,7 @@
 
 use beanlens_core::text::Lang;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -22,6 +23,15 @@ pub enum Look {
     Dark,
 }
 
+/// 디버깅 단축키
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Keys {
+    #[default]
+    IntelliJ,
+    Eclipse,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -39,6 +49,10 @@ pub struct Settings {
     /// 마지막으로 실행한 에이전트 명령
     pub agent_command: String,
     pub recent: Vec<PathBuf>,
+    /// 고르지 않았으면 프로젝트에 있는 IDE 설정을 보고 정한다
+    pub keys: Option<Keys>,
+    /// 프로젝트마다 고른 실행 구성
+    pub run: HashMap<PathBuf, String>,
 }
 
 impl Default for Settings {
@@ -53,6 +67,8 @@ impl Default for Settings {
             agent_minutes: None,
             agent_command: String::new(),
             recent: vec![],
+            keys: None,
+            run: HashMap::new(),
         }
     }
 }
@@ -109,6 +125,8 @@ impl Settings {
         self.recent.retain(|r| *r != p);
         self.recent.insert(0, p);
         self.recent.truncate(8);
+        // 목록에서 빠진 프로젝트의 선택도 잊는다.
+        self.run.retain(|p, _| self.recent.contains(p));
     }
 }
 

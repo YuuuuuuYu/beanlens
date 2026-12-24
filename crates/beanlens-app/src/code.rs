@@ -5,7 +5,7 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::diff::DiffState;
 use gpui_kit::component::input::{EditorState, LineDecoration, LineDecorationProvider};
 use gpui_kit::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
@@ -27,11 +27,17 @@ pub struct Code {
     pub _watch: Subscription,
 }
 
-/// 바뀐 줄과 지금 보고 있는 단위의 배경
+/// 바뀐 줄과 지금 보고 있는 단위의 배경, 중단점과 멈춘 줄
 #[derive(Default)]
 pub struct Marks {
     pub lines: RefCell<HashMap<u32, LineMark>>,
     pub unit: RefCell<Option<Range<u32>>>,
+    /// 중단점을 걸 수 있는 파일인가
+    pub source: Cell<bool>,
+    /// 줄 → 걸렸거나 아직 실행 전이면 참. 실행 중인데 걸 곳을 찾지 못했으면 거짓
+    pub breaks: RefCell<HashMap<u32, bool>>,
+    /// 멈춘 줄. 부른 쪽 프레임을 보고 있으면 거짓
+    pub here: RefCell<Option<(u32, bool)>>,
 }
 
 impl LineDecorationProvider for Marks {
@@ -39,6 +45,8 @@ impl LineDecorationProvider for Marks {
         let t = cx.theme();
         let lines = self.lines.borrow();
         let unit = self.unit.borrow();
+        let breaks = self.breaks.borrow();
+        let here = *self.here.borrow();
         rows.filter_map(|r| {
             let n = r as u32 + 1;
             let mark = lines.get(&n).map(|m| match m {
@@ -47,9 +55,31 @@ impl LineDecorationProvider for Marks {
                 LineMark::RemovedAbove => t.danger.opacity(0.10),
             });
             let unit = unit.as_ref().is_some_and(|u| u.contains(&n)).then(|| t.muted.opacity(0.55));
-            mark.or(unit).map(|c| LineDecoration::new(r).with_background(c))
+            let stopped = here.filter(|h| h.0 == n).map(|h| h.1);
+            let background = stopped.map(|top| t.info.opacity(if top { 0.32 } else { 0.16 })).or(mark).or(unit);
+            let icon = match (stopped, breaks.get(&n)) {
+                (Some(true), b) => Some(("here", if b.is_some() { t.danger } else { t.info })),
+                (_, Some(true)) => Some(("breakpoint", t.danger)),
+                (_, Some(false)) => Some(("breakpoint-unbound", t.danger)),
+                _ => None,
+            };
+            if background.is_none() && icon.is_none() {
+                return None;
+            }
+            let mut d = LineDecoration::new(r);
+            if let Some(c) = background {
+                d = d.with_background(c);
+            }
+            if let Some((name, c)) = icon {
+                d = d.with_gutter_icon(format!("beanlens/{name}.svg"), c);
+            }
+            Some(d)
         })
         .collect()
+    }
+
+    fn has_gutter_icons(&self) -> bool {
+        self.source.get()
     }
 }
 

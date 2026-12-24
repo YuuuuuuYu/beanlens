@@ -3,18 +3,19 @@
 use crate::code::{self, Code, Loaded, Marks, Saved};
 use crate::model::{self, Changed, Model};
 use crate::nav::{self, Goto, Kind, Node};
-use crate::settings::{Layout, Look, Settings};
+use crate::settings::{Keys, Layout, Look, Settings};
 use crate::terminal::{START, Terminal, TerminalEvent};
 use beanlens_core::git;
 use beanlens_core::review::Status;
+use beanlens_core::style;
 use beanlens_core::text::{self, Lang};
 use beanlens_run::{End, JobId, JobInfo, JobKind, JobSpec, JobState, Limits, Supervisor, WaitReason};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::{Diff, DiffFile, DiffLinePosition, DiffSide, DiffState};
-use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
+use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState, TabSize};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tree::{TreeEvent, TreeItem, TreeState, tree};
 use gpui_kit::component::{
@@ -32,7 +33,25 @@ use std::time::Duration;
 
 actions!(
     beanlens,
-    [ShowSource, ShowCommand, ShowSplit, Save, Refresh, FocusFilter, NewTerminal, ToggleDiff, OpenFolder, Quit]
+    [
+        ShowSource,
+        ShowCommand,
+        ShowSplit,
+        Save,
+        Refresh,
+        FocusFilter,
+        NewTerminal,
+        ToggleDiff,
+        OpenFolder,
+        Quit,
+        RunConfigured,
+        DebugConfigured,
+        ToggleBreakpoint,
+        Continue,
+        StepOver,
+        StepInto,
+        StepOut
+    ]
 );
 
 /// macOS에서는 cmd, 그 밖에서는 ctrl
@@ -57,6 +76,25 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(key!("d"), ToggleDiff, out),
         KeyBinding::new(key!("o"), OpenFolder, out),
         KeyBinding::new(key!("q"), Quit, any),
+    ]);
+    // 멈춰 있을 때만 빼앗는다. 그 밖에는 터미널의 프로그램이 기능 키를 쓴다.
+    let (idea, eclipse) = (Some("IdeaKeys && !Terminal"), Some("EclipseKeys && !Terminal"));
+    let (idea_stop, eclipse_stop) = (Some("IdeaKeys && Stopped"), Some("EclipseKeys && Stopped"));
+    cx.bind_keys([
+        KeyBinding::new("shift-f10", RunConfigured, idea),
+        KeyBinding::new("shift-f9", DebugConfigured, idea),
+        KeyBinding::new(key!("f8"), ToggleBreakpoint, idea),
+        KeyBinding::new("f9", Continue, idea_stop),
+        KeyBinding::new("f8", StepOver, idea_stop),
+        KeyBinding::new("f7", StepInto, idea_stop),
+        KeyBinding::new("shift-f8", StepOut, idea_stop),
+        KeyBinding::new(key!("f11"), RunConfigured, eclipse),
+        KeyBinding::new("f11", DebugConfigured, eclipse),
+        KeyBinding::new(key!("shift-b"), ToggleBreakpoint, eclipse),
+        KeyBinding::new("f8", Continue, eclipse_stop),
+        KeyBinding::new("f6", StepOver, eclipse_stop),
+        KeyBinding::new("f5", StepInto, eclipse_stop),
+        KeyBinding::new("f7", StepOut, eclipse_stop),
     ]);
 }
 
@@ -113,6 +151,12 @@ pub struct Workspace {
     command: Entity<InputState>,
     kind: JobKind,
     ticking: bool,
+    bps: Vec<debug::Bp>,
+    next_bp: u64,
+    debug: Option<debug::Session>,
+    /// 실행 구성마다 마지막으로 띄운 작업
+    run_jobs: HashMap<String, JobId>,
+    keys: Keys,
     watcher: Option<notify::RecommendedWatcher>,
     watch_task: Option<Task<()>>,
     focus: FocusHandle,
@@ -236,6 +280,8 @@ impl Workspace {
             }),
             // 프로그램이 끝날 때 띄운 프로세스를 남기지 않는다.
             cx.on_app_quit(|this, _| {
+                // 멈춰 있는 프로그램은 종료 신호를 처리하지 못한다. 먼저 풀어 준다.
+                this.debug = None;
                 this.sup.shutdown();
                 async {}
             }),
@@ -272,6 +318,11 @@ impl Workspace {
             command,
             kind: JobKind::Agent,
             ticking: false,
+            bps: vec![],
+            next_bp: 0,
+            debug: None,
+            run_jobs: HashMap::new(),
+            keys: settings.keys.unwrap_or_default(),
             watcher: None,
             watch_task: None,
             focus: cx.focus_handle(),
@@ -313,7 +364,11 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let root = root.canonicalize().unwrap_or(root);
+        let root = beanlens_core::project::canonical(&root).unwrap_or(root);
+        self.debug = None;
+        self.bps.clear();
+        self.run_jobs.clear();
+        self.keys = self.settings.keys.unwrap_or_else(|| debug::guess_keys(&root));
         self.settings.opened(root.clone());
         self.settings.save();
         window.set_window_title(&format!("{} - beanlens", name_of(&root)));
@@ -552,6 +607,7 @@ impl Workspace {
         };
         self.active = Some(ix);
         self.refresh_marks(ix);
+        self.mark_debug();
         let c = &mut self.codes[ix];
         *c.marks.unit.borrow_mut() = (g.end_line > g.line).then_some(g.line..g.end_line + 1);
         let line = g.line.saturating_sub(1);
@@ -578,10 +634,14 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Code {
         let marks = Rc::new(Marks::default());
+        marks.source.set(!removed && debug::source_lang(path).is_some());
+        let root = self.root.clone().unwrap_or_default();
+        let indent = style::indent(&root, path, &text);
         let editor = cx.new(|cx| {
             let mut e = EditorState::new(window, cx)
                 .soft_wrap(false)
                 .language(code::language(path))
+                .tab_size(TabSize { tab_size: indent.size, hard_tabs: indent.tabs })
                 .default_value(text.replace("\r\n", "\n"));
             e.create_line_decorations_collection(marks.clone(), cx);
             e
@@ -592,6 +652,9 @@ impl Workspace {
                 return;
             }
             let now = e.read(cx).value();
+            if this.bps.iter().any(|b| b.path == p) {
+                this.follow_breakpoints(&p, &now);
+            }
             if let Some(c) = this.codes.iter_mut().find(|c| c.path == p && !c.removed) {
                 let dirty = now.as_ref() != c.disk.replace("\r\n", "\n");
                 if dirty != c.dirty {
@@ -678,6 +741,7 @@ impl Workspace {
                 replace_text(&c.editor, &text, window, cx);
             }
         }
+        self.follow_all_breakpoints(cx);
         self.update_diff(cx);
     }
 
@@ -759,19 +823,29 @@ impl Workspace {
             Some(_) => command.chars().take(40).collect(),
             None => self.t("터미널", "Terminal").to_string(),
         };
-        // 화면을 먼저 만들어야 첫 출력을 놓치지 않는다. 출력은 이 함수가 끝난 뒤에야 전달된다.
-        let id = self.sup.submit(JobSpec {
+        let spec = JobSpec {
             title,
             command,
             cwd,
             kind,
             memory_limit: self.settings.agent_memory_mb.filter(|_| agent).map(|m| m * 1024 * 1024),
             time_limit: self.settings.agent_minutes.filter(|_| agent).map(|m| Duration::from_secs(m * 60)),
-            rows: START.0,
-            cols: START.1,
             ..Default::default()
-        });
+        };
+        self.submit(spec, None, window, cx);
+    }
+
+    /// 작업을 맡기고 그 화면을 연다. `intro`는 터미널 맨 위에 흐리게 적는다.
+    fn submit(&mut self, spec: JobSpec, intro: Option<&str>, window: &mut Window, cx: &mut Context<Self>) -> JobId {
+        // 화면을 먼저 만들어야 첫 출력을 놓치지 않는다. 출력은 이 함수가 끝난 뒤에야 전달된다.
+        let id = self.sup.submit(JobSpec { rows: START.0, cols: START.1, ..spec });
         let term = cx.new(Terminal::new);
+        if let Some(t) = intro {
+            // 설정 파일에서 온 글이라 터미널을 조종하는 문자를 뺀다.
+            let clean: String = t.chars().filter(|c| *c == '\n' || !c.is_control()).collect();
+            let text = format!("\x1b[2m{}\x1b[0m\r\n", clean.replace('\n', "\r\n"));
+            term.update(cx, |t, cx| t.output(text.as_bytes(), cx));
+        }
         cx.subscribe(&term, move |this, _, e: &TerminalEvent, _| match e {
             TerminalEvent::Input(b) => this.sup.write(id, b),
             TerminalEvent::Resize { rows, cols } => this.sup.resize(id, *rows, *cols),
@@ -784,6 +858,7 @@ impl Workspace {
         self.show_job(id, window, cx);
         self.tick(cx);
         self.keep_ticking(cx);
+        id
     }
 
     fn show_job(&mut self, id: JobId, window: &mut Window, cx: &mut Context<Self>) {
@@ -800,6 +875,9 @@ impl Workspace {
 
     fn close_job(&mut self, id: JobId, window: &mut Window, cx: &mut Context<Self>) {
         let done = self.jobs.iter().any(|j| j.id == id && matches!(j.state, JobState::Done(_)));
+        if self.debug.as_ref().is_some_and(|d| d.job == Some(id)) {
+            self.end_debug(cx);
+        }
         if done {
             self.sup.remove(id);
             self.terms.remove(&id);
@@ -822,6 +900,10 @@ impl Workspace {
     fn tick(&mut self, cx: &mut Context<Self>) {
         self.sup.tick();
         self.jobs = self.sup.jobs();
+        let job = self.debug.as_ref().and_then(|d| d.job);
+        if job.is_some_and(|id| self.jobs.iter().any(|j| j.id == id && matches!(j.state, JobState::Done(_)))) {
+            self.end_debug(cx);
+        }
         cx.notify();
     }
 
@@ -884,6 +966,7 @@ impl Workspace {
         f(&mut self.settings);
         self.settings.save();
         self.lang = self.settings.language();
+        self.keys = self.settings.keys.unwrap_or(self.keys);
         self.sup.set_limits(limits_of(&self.settings));
         apply_look(self.settings.look, window, cx);
         self.placeholders(window, cx);
@@ -1028,6 +1111,10 @@ fn apply_look(look: Look, window: &mut Window, cx: &mut App) {
     });
 }
 
+#[path = "debug.rs"]
+mod debug;
+#[path = "debug_view.rs"]
+mod debug_view;
 #[path = "view.rs"]
 mod view;
 

@@ -4,6 +4,7 @@ use beanlens_core::git;
 use beanlens_core::index::Index;
 use beanlens_core::project::Project;
 use beanlens_core::review::{Review, review};
+use beanlens_core::run::{self, RunConfigs};
 use notify::{EventKind, RecursiveMode, Watcher};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ pub struct Model {
     pub project: Project,
     pub index: Index,
     pub review: Result<Review, String>,
+    pub configs: RunConfigs,
     pub branch: Option<String>,
     pub branches: Vec<String>,
     pub took: Duration,
@@ -34,6 +36,7 @@ pub fn load(root: &Path, base: &str, before: Option<(Project, Vec<String>)>) -> 
         branch: git::branch(&project.root),
         branches: git::branches(&project.root),
         review,
+        configs: run::find(&project, &index),
         index,
         project,
         took: t.elapsed(),

@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod assets;
 mod code;
 mod keys;
 #[cfg(unix)]
@@ -46,7 +47,7 @@ fn main() {
                 .any(|f| d.join(f).is_file())
         }),
     };
-    application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
+    application().with_assets(assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
         workspace::bind_keys(cx);
         cx.on_window_closed(|cx, _| {

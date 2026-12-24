@@ -1,0 +1,494 @@
+//! 실행 구성과 디버깅: 그리기.
+
+use super::debug::{CONTINUE, INTO, OUT, OVER, Session};
+use super::*;
+use beanlens_core::index::BeanKind;
+use beanlens_core::run::RunKind;
+use beanlens_debug::{Frame, Note, VarKind, Variable};
+use gpui_kit::component::Icon;
+
+const LINE: Pixels = px(22.);
+
+fn icon(name: &str) -> Icon {
+    Icon::default().path(format!("beanlens/{name}.svg"))
+}
+
+impl Workspace {
+    // ── 위쪽 줄 ─────────────────────────────────────────────
+
+    pub(super) fn run_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let configs = self.model.as_ref()?.configs.configs.clone();
+        let view = cx.entity();
+        let current = self.config().cloned();
+        let label = current.as_ref().map(|c| c.name.clone()).unwrap_or_else(|| self.t("실행 구성", "Run").into());
+        let running = self.config_job();
+        let attach = matches!(current.as_ref().map(|c| &c.kind), Some(RunKind::Attach { .. }));
+        let usable = current.as_ref().is_some_and(|c| !matches!(c.kind, RunKind::Unsupported(_)));
+        let name = current.as_ref().map(|c| c.name.clone());
+        let l = self.lang;
+        let picker = Button::new("config")
+            .outline()
+            .xsmall()
+            .max_w(px(220.))
+            .label(label)
+            .icon(IconName::ChevronDown)
+            .tooltip(l.pick("실행 구성", "Run configuration").to_string())
+            .dropdown_menu(move |menu, _, _| {
+                let mut menu = menu.max_h(px(480.)).scrollable(true);
+                for c in &configs {
+                    let (view, n) = (view.clone(), c.name.clone());
+                    let from = match (&c.kind, c.origin.label()) {
+                        (RunKind::Unsupported(_), _) => l.pick("지원하지 않음", "not supported"),
+                        (_, Some(o)) => o,
+                        (_, None) => l.pick("소스에서 찾음", "found in source"),
+                    };
+                    menu = menu.item(
+                        PopupMenuItem::new(format!("{}   {from}", c.name))
+                            .checked(name.as_deref() == Some(&c.name))
+                            .on_click(move |_, _, cx| view.update(cx, |t, cx| t.choose_config(n.clone(), cx))),
+                    );
+                }
+                if configs.is_empty() {
+                    menu = menu.label(l.pick("실행할 main 클래스를 찾지 못했습니다", "No main class found"));
+                }
+                menu = menu.separator().label(l.pick("떠 있는 JVM에 디버거 연결", "Attach to a running JVM"));
+                for port in [5005u16, 8000] {
+                    let view = view.clone();
+                    let at = format!("localhost:{port}");
+                    menu = menu.item(PopupMenuItem::new(at.clone()).on_click(move |_, w, cx| {
+                        view.update(cx, |t, cx| t.attach(at.clone(), "localhost".into(), port, w, cx))
+                    }));
+                }
+                menu
+            });
+        let mut bar = h_flex().gap_1().items_center().child(picker);
+        if let Some(id) = running {
+            bar = bar.child(
+                Button::new("stop-config")
+                    .outline()
+                    .xsmall()
+                    .icon(IconName::Square)
+                    .label(l.pick("멈추기", "Stop"))
+                    .on_click(cx.listener(move |t, _, w, cx| t.close_job(id, w, cx))),
+            );
+        } else {
+            if !attach {
+                bar = bar.child(
+                    Button::new("run-config")
+                        .outline()
+                        .xsmall()
+                        .icon(IconName::Play)
+                        .label(l.pick("실행", "Run"))
+                        .disabled(!usable)
+                        .tooltip_with_action(l.pick("실행", "Run").to_string(), &RunConfigured, Some("Workspace"))
+                        .on_click(cx.listener(|t, _, w, cx| t.run_selected(false, w, cx))),
+                );
+            }
+            let text = if attach { l.pick("연결", "Attach") } else { l.pick("디버그", "Debug") };
+            bar = bar.child(
+                Button::new("debug-config")
+                    .outline()
+                    .xsmall()
+                    .icon(icon("debug"))
+                    .label(text)
+                    .disabled(!usable)
+                    .tooltip_with_action(text.to_string(), &DebugConfigured, Some("Workspace"))
+                    .on_click(cx.listener(|t, _, w, cx| t.run_selected(true, w, cx))),
+            );
+        }
+        Some(bar.into_any_element())
+    }
+
+    // ── 소스 아래 ───────────────────────────────────────────
+
+    /// 디버깅 중이거나 중단점이 있을 때 나오는 한 줄
+    pub(super) fn debug_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.debug.is_none() && self.bps.is_empty() {
+            return None;
+        }
+        let l = self.lang;
+        let t = cx.theme();
+        let (muted, border, warning, danger) = (t.muted_foreground, t.border, t.warning, t.danger);
+        let stopped = self.debug.as_ref().and_then(|d| d.stop.as_ref());
+        let status = match (&self.debug, stopped) {
+            (None, _) => String::new(),
+            (Some(_), Some(s)) => {
+                let why = if s.breakpoints.is_empty() { "" } else { l.pick("중단점에서 ", "breakpoint, ") };
+                format!("{why}{}   {}", l.pick("멈춤", "stopped"), s.thread)
+            }
+            (Some(d), None) if d.connected.is_some() => {
+                format!("{}   {}", l.pick("실행 중. 중단점을 기다립니다", "Running, waiting for a breakpoint"), d.title)
+            }
+            (Some(d), None) => format!("{}   {}", l.pick("JVM을 기다립니다", "Waiting for the JVM"), d.title),
+        };
+        let is_stopped = stopped.is_some();
+        let step = |id: &'static str, name: &'static str, tip: &str, action: &dyn Action| {
+            Button::new(id).ghost().xsmall().icon(icon(name)).disabled(!is_stopped).tooltip_with_action(
+                tip.to_string(),
+                action,
+                Some("Stopped"),
+            )
+        };
+        let own = self.debug.as_ref().is_some_and(|d| d.job.is_some());
+        let n = self.bps.len();
+        let list: Vec<(u64, String)> = self
+            .bps
+            .iter()
+            .map(|b| (b.id, format!("{}:{}   {}", b.path.rsplit('/').next().unwrap_or(""), b.line, short(&b.text, 50))))
+            .collect();
+        let missing = self.bps.iter().filter(|b| b.places == Some(0)).count();
+        let view = cx.entity();
+        let bar = h_flex()
+            .px_2()
+            .h(px(32.))
+            .flex_none()
+            .gap_1()
+            .items_center()
+            .border_t_1()
+            .border_color(border)
+            .text_size(px(12.))
+            .when(self.debug.is_some(), |d| {
+                d.child(
+                    step("dbg-go", "resume", l.pick("계속", "Continue"), &Continue)
+                        .on_click(cx.listener(|t, _, _, cx| t.debug_step(CONTINUE, cx))),
+                )
+                .child(
+                    step("dbg-over", "step-over", l.pick("한 줄 실행", "Step over"), &StepOver)
+                        .on_click(cx.listener(|t, _, _, cx| t.debug_step(OVER, cx))),
+                )
+                .child(
+                    step("dbg-into", "step-into", l.pick("안으로 들어가기", "Step into"), &StepInto)
+                        .on_click(cx.listener(|t, _, _, cx| t.debug_step(INTO, cx))),
+                )
+                .child(
+                    step("dbg-out", "step-out", l.pick("밖으로 나가기", "Step out"), &StepOut)
+                        .on_click(cx.listener(|t, _, _, cx| t.debug_step(OUT, cx))),
+                )
+                .child(
+                    Button::new("dbg-stop")
+                        .ghost()
+                        .xsmall()
+                        .icon(if own { IconName::Square } else { IconName::Close })
+                        .tooltip(
+                            if own {
+                                l.pick("프로그램 멈추기", "Stop the program")
+                            } else {
+                                l.pick("연결 끊기", "Detach")
+                            }
+                            .to_string(),
+                        )
+                        .on_click(cx.listener(|t, _, w, cx| t.stop_debug(w, cx))),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px_1()
+                    .truncate()
+                    .text_color(if is_stopped { warning } else { muted })
+                    .child(status),
+            )
+            .when(missing > 0, |d| {
+                d.child(
+                    div().text_color(muted).child(format!("{} {missing}", l.pick("아직 걸리지 않음", "not bound yet"))),
+                )
+            })
+            .child(
+                Button::new("breakpoints")
+                    .ghost()
+                    .xsmall()
+                    .icon(icon("breakpoint").text_color(danger))
+                    .label(format!("{} {n}", l.pick("중단점", "Breakpoints")))
+                    .dropdown_menu(move |menu, _, _| {
+                        let mut menu = menu.max_h(px(360.)).scrollable(true);
+                        for (id, name) in &list {
+                            let (view, id) = (view.clone(), *id);
+                            menu = menu.item(
+                                PopupMenuItem::new(name.clone())
+                                    .on_click(move |_, w, cx| view.update(cx, |t, cx| t.show_breakpoint(id, w, cx))),
+                            );
+                        }
+                        if list.is_empty() {
+                            menu = menu.label(
+                                l.pick("줄 번호 왼쪽을 누르면 걸립니다", "Click left of a line number to add one"),
+                            );
+                        } else {
+                            let view = view.clone();
+                            menu = menu.separator().item(
+                                PopupMenuItem::new(l.pick("모두 지우기", "Remove all"))
+                                    .on_click(move |_, _, cx| view.update(cx, |t, cx| t.clear_breakpoints(cx))),
+                            );
+                        }
+                        menu
+                    }),
+            );
+        Some(bar.into_any_element())
+    }
+
+    /// 멈췄을 때의 스택과 변수
+    pub(super) fn debug_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let d = self.debug.as_ref()?;
+        let stop = d.stop.as_ref()?;
+        let l = self.lang;
+        let t = cx.theme();
+        let (muted, border, sidebar) = (t.muted_foreground, t.border, t.sidebar);
+        let stale = self.is_stale(d).then(|| {
+            div().px_3().py_1().text_size(px(12.)).text_color(t.warning).child(l.pick(
+                "실행한 뒤에 바뀐 파일입니다. 보이는 줄이 실제로 멈춘 줄과 다를 수 있습니다",
+                "This file changed after the program started. Lines may not match",
+            ))
+        });
+
+        let mut rows: Vec<AnyElement> = vec![];
+        let mut i = 0;
+        while i < stop.frames.len() {
+            if stop.frames[i].file.is_some() || d.all_frames {
+                rows.push(self.frame_row(d, i, &stop.frames[i], cx));
+                i += 1;
+                continue;
+            }
+            // 프록시와 라이브러리는 한 줄로 접는다. 컨트롤러 → 서비스 → 저장소가 바로 이어진다.
+            let n = stop.frames[i..].iter().take_while(|f| f.file.is_none()).count();
+            rows.push(
+                div()
+                    .id(("folded", i))
+                    .h(LINE)
+                    .px_2()
+                    .pl(px(24.))
+                    .text_color(muted)
+                    .cursor_pointer()
+                    .child(format!("{} {n}", l.pick("라이브러리", "library frames:")))
+                    .on_click(cx.listener(|t, _, _, cx| {
+                        if let Some(d) = &mut t.debug {
+                            d.all_frames = true;
+                            cx.notify();
+                        }
+                    }))
+                    .into_any_element(),
+            );
+            i += n;
+        }
+
+        let mut vars: Vec<AnyElement> = vec![];
+        match &d.vars {
+            None => {}
+            Some(v) if v.is_empty() => vars.push(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_color(muted)
+                    .child(l.pick("이 자리에는 볼 수 있는 변수가 없습니다", "No variables here"))
+                    .into_any_element(),
+            ),
+            Some(v) => self.var_rows(d, v, "", 0, &mut vars, cx),
+        }
+        let pane = |id: &'static str, rows: Vec<AnyElement>| {
+            v_flex().id(id).size_full().py_1().overflow_y_scroll().text_size(px(12.5)).children(rows)
+        };
+        Some(
+            v_flex()
+                .size_full()
+                .bg(sidebar)
+                .border_t_1()
+                .border_color(border)
+                .children(stale)
+                .child(
+                    div().flex_1().min_h_0().child(
+                        h_resizable("debug-panes")
+                            .child(
+                                resizable_panel()
+                                    .size(px(300.))
+                                    .size_range(px(160.)..px(700.))
+                                    .child(pane("frames", rows)),
+                            )
+                            .child(resizable_panel().child(pane("variables", vars))),
+                    ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn frame_row(&self, d: &Session, i: usize, f: &Frame, cx: &mut Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        let own = f.file.is_some();
+        let on = d.frame == i;
+        let role = own.then(|| self.role(f)).flatten();
+        let place = match (&f.file, f.line) {
+            (Some(n), Some(l)) => format!("{n}:{l}"),
+            _ => f.package.clone(),
+        };
+        h_flex()
+            .id(("frame", i))
+            .h(LINE)
+            .px_2()
+            .gap_2()
+            .items_center()
+            .cursor_pointer()
+            .when(on, |x| x.bg(t.list_active))
+            .hover(|x| x.bg(t.list_hover))
+            .text_color(if own { t.foreground } else { t.muted_foreground })
+            .child(
+                div()
+                    .size(px(8.))
+                    .flex_none()
+                    .rounded_full()
+                    .map(|x| if own { x.bg(t.primary) } else { x.border_1().border_color(t.muted_foreground) }),
+            )
+            .child(div().flex_none().max_w(relative(0.62)).truncate().child(method_name(self.lang, f)))
+            .children(role.map(|r| div().flex_none().text_size(px(11.)).text_color(t.primary).child(r)))
+            .child(div().flex_1().min_w_0().truncate().text_size(px(11.)).text_color(t.muted_foreground).child(place))
+            .on_click(cx.listener(move |t, _, w, cx| t.select_frame(i, w, cx)))
+            .into_any_element()
+    }
+
+    /// Spring에서 맡은 역할
+    fn role(&self, f: &Frame) -> Option<&'static str> {
+        let m = self.model.as_ref()?;
+        let class = f.class.split("$$").next()?.replace('$', ".");
+        let ty = m.index.type_by_fqn(&if f.package.is_empty() { class } else { format!("{}.{class}", f.package) })?;
+        let l = self.lang;
+        Some(match m.index.bean(ty)?.kind {
+            BeanKind::Controller => l.pick("컨트롤러", "controller"),
+            BeanKind::Service => l.pick("서비스", "service"),
+            BeanKind::Repository | BeanKind::Mapper => l.pick("저장소", "repository"),
+            _ => return None,
+        })
+    }
+
+    fn var_rows(
+        &self,
+        d: &Session,
+        vars: &[Variable],
+        at: &str,
+        depth: usize,
+        out: &mut Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) {
+        for (n, v) in vars.iter().enumerate() {
+            let key = format!("{at}/{n}");
+            let open = v.value.object.filter(|_| d.open.contains(&key));
+            out.push(self.var_row(v, key.clone(), depth, open.is_some(), out.len(), cx));
+            // 서로 가리키는 객체를 계속 펼쳐도 화면이 버티게 한다.
+            if let Some(kids) = open.filter(|_| depth < 30 && out.len() < 3000).and_then(|o| d.children.get(&o)) {
+                self.var_rows(d, kids, &key, depth + 1, out, cx);
+                if v.value.len.is_some_and(|n| n > kids.len()) {
+                    let rest = v.value.len.unwrap_or(0) - kids.len();
+                    let more = match self.lang {
+                        Lang::Ko => format!("나머지 {rest}개는 보여주지 않습니다"),
+                        Lang::En => format!("{rest} more not shown"),
+                    };
+                    out.push(
+                        div()
+                            .h(LINE)
+                            .pl(px(36. + 14. * depth as f32))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(more)
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+    }
+
+    fn var_row(
+        &self,
+        v: &Variable,
+        key: String,
+        depth: usize,
+        open: bool,
+        n: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = cx.theme();
+        let l = self.lang;
+        let mut value = v.value.text.clone();
+        if let Some(n) = v.value.len {
+            value = format!("{} {n}", l.pick("크기", "size"));
+        }
+        let note = match v.value.note {
+            Some(Note::NotLoaded) => Some(l.pick("지연 로딩 전", "not loaded yet")),
+            Some(Note::Proxy) => Some(l.pick("프록시", "proxy")),
+            None => None,
+        };
+        let object = v.value.object;
+        let literal = v.value.object.is_none() && value != "null";
+        h_flex()
+            .id(("var", n))
+            .h(LINE)
+            .pr_2()
+            .pl(px(8. + 14. * depth as f32))
+            .gap_1p5()
+            .items_center()
+            .hover(|x| x.bg(t.list_hover))
+            .child(div().w(px(12.)).flex_none().when(object.is_some(), |x| {
+                let i = if open { IconName::ChevronDown } else { IconName::ChevronRight };
+                x.child(Icon::new(i).size(px(12.)).text_color(t.muted_foreground))
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .max_w(relative(0.4))
+                    .truncate()
+                    .when(v.kind == VarKind::This, |x| x.text_color(t.muted_foreground))
+                    .child(v.name.clone()),
+            )
+            .child(div().flex_none().text_size(px(11.)).text_color(t.muted_foreground).child(v.value.ty.clone()))
+            .children(note.map(|n| div().flex_none().text_size(px(11.)).text_color(t.warning).child(n)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(t.mono_font_family.clone())
+                    .text_size(px(12.))
+                    .when(literal, |x| x.text_color(t.primary))
+                    .child(value),
+            )
+            .when_some(object, |x, o| {
+                x.cursor_pointer().on_click(cx.listener(move |t, _, _, cx| t.toggle_variable(key.clone(), o, cx)))
+            })
+            .into_any_element()
+    }
+}
+
+/// `lambda$place$0` → `place 안의 람다`
+fn method_name(l: Lang, f: &Frame) -> String {
+    let class = f.class.split("$$").next().unwrap_or(&f.class).replace('$', ".");
+    let class = class.trim_end_matches(|c: char| c == '.' || c.is_ascii_digit());
+    let m = f.method.as_str();
+    let within = m.strip_prefix("lambda$").or_else(|| m.contains("$lambda$").then_some(m));
+    match within.and_then(|w| w.split('$').next()) {
+        Some("new") => format!("{class} {}", l.pick("생성자 안의 람다", "constructor lambda")),
+        Some(w) => format!("{class}.{w} {}", l.pick("안의 람다", "lambda")),
+        None if m == "<init>" => format!("{class} {}", l.pick("생성자", "constructor")),
+        None if m == "<clinit>" => format!("{class} {}", l.pick("정적 초기화", "static initializer")),
+        None => format!("{class}.{m}"),
+    }
+}
+
+fn short(s: &str, n: usize) -> String {
+    if s.chars().count() <= n { s.into() } else { s.chars().take(n).chain(['…']).collect() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Frame, Lang, method_name};
+
+    #[test]
+    fn frames_have_readable_names() {
+        let f = |class: &str, method: &str| Frame {
+            package: "a".into(),
+            class: class.into(),
+            method: method.into(),
+            file: None,
+            line: None,
+        };
+        let ko = |c, m| method_name(Lang::Ko, &f(c, m));
+        assert_eq!(ko("OrderService$$SpringCGLIB$$0", "place"), "OrderService.place");
+        assert_eq!(ko("OrderService", "lambda$place$3"), "OrderService.place 안의 람다");
+        assert_eq!(ko("ShopKt", "main$lambda$0"), "ShopKt.main 안의 람다");
+        assert_eq!(ko("Order$Item", "<init>"), "Order.Item 생성자");
+        assert_eq!(ko("Main$1", "run"), "Main.run");
+    }
+}

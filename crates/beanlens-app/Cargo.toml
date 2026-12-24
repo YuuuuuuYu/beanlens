@@ -10,6 +10,7 @@ repository.workspace = true
 alacritty_terminal = "0.26"
 async-channel = "2"
 beanlens-core.workspace = true
+beanlens-debug.workspace = true
 beanlens-run.workspace = true
 gpui-kit = { version = "1.1", default-features = false, features = [
     "gpui-pre",
