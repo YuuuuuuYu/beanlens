@@ -47,6 +47,14 @@ jobs:
           distribution: temurin
           java-version: 17
       - run: rustup toolchain install stable --profile minimal && rustup default stable
+      # 매번 새로 받으면 Maven Central이 요청이 많다며(429) 거절하는 날이 있다.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.m2/repository
+          key: jvm-deps-${{ hashFiles('crates/beanlens-debug/tests/fixtures/boot/**/build.gradle', 'crates/beanlens-debug/tests/fixtures/boot/**/pom.xml') }}
+          restore-keys: jvm-deps-
       - run: cargo test --locked -p beanlens-debug --test boot -- --test-threads=1
         env:
           BEANLENS_E2E: 1
