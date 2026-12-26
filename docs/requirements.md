@@ -1,6 +1,6 @@
 # beanlens 요구사항
 
-상태: 3판 (자체 검토 반영, [검토 기록](design-review.md))
+상태: 4판 (자체 검토 반영, [검토 기록](design-review.md))
 
 ## 1. 목적
 
@@ -53,10 +53,20 @@ IntelliJ/Eclipse의 모든 기능을 옮기는 것이 아니라, 코드를 "쓰�
 - **F18** IntelliJ / Eclipse 실행 구성을 가져와 실행한다. 없으면 `@SpringBootApplication`을 찾아 바로 실행하게 한다.
 - **F19** Java와 Kotlin 코드에 중단점을 걸고 스택과 변수를 본다. 한 줄씩 실행하고, 떠 있는 JVM에도 연결한다.
 - **F20** 들여쓰기 설정을 가져오고, 디버깅 단축키를 IntelliJ식과 Eclipse식 중에 고른다.
-- **F21** IntelliJ / Eclipse 포맷터와 사용자가 바꾼 단축키를 가져온다.
+- **F21** 바뀐 줄의 들여쓰기와 import 순서를 프로젝트 설정에 맞게 정리한다. 빌드에 포맷터가 있으면 그것을 실행한다.
+- **F22** IntelliJ / Eclipse에서 사용자가 바꾼 단축키를 가져온다.
 
 ### 3.6 선택 기능 (기본 꺼짐)
-HTTP 클라이언트, Actuator 보기, DB 콘솔, Docker Compose, 언어 서버(JDT LS / Kotlin LSP), 에이전트 프로토콜(ACP)
+- **F23** API를 골라 요청을 만들어 보내고 응답을 본다. Actuator 주소도 여기서 부른다.
+
+넣지 않기로 한 것과 이유:
+
+| 기능 | 이유 |
+|---|---|
+| DB 콘솔 | DB마다 드라이버가 필요해 용량이 커지고, 접속 정보를 다뤄야 한다 |
+| 언어 서버 (JDT LS, Kotlin LSP) | JVM을 하나 더 띄워 메모리를 크게 쓴다. P1과 맞지 않는다 |
+| Docker Compose | 명령 창에서 `docker compose up`으로 충분하다 |
+| 에이전트 프로토콜 (ACP) | 에이전트가 이미 터미널에서 그대로 동작한다 |
 
 ### 3.7 수치 목표
 
@@ -76,4 +86,4 @@ HTTP 클라이언트, Actuator 보기, DB 콘솔, Docker Compose, 언어 서버(
 | 3 | 실행 관리 | F11–F14 | 완료 (macOS·Windows 실제 사용 확인 필요) |
 | 4 | 화면 | F15–F17 | 완료 (macOS·Windows 실제 사용 확인 필요) |
 | 5 | 실행 구성 가져오기, 디버깅 | F18–F20 | 완료 (macOS·Windows 실제 사용 확인 필요) |
-| 6 | 포맷터·사용자 단축키, 선택 기능 | F21, 3.6 | 예정 |
+| 6 | 코드 정리, 사용자 단축키, API 호출 | F21–F23 | 진행 중 |
