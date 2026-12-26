@@ -475,10 +475,10 @@ impl Plan {
         }
         if let Some(next) = kids.get(m + 1).filter(|c| c.start_position().row > row) {
             // 뒤이은 줄이 이 줄을 따라가게 한다. 선언 전체가 함께 움직인다.
-            let end = n.end_position().row.min(self.lines.saturating_sub(1));
+            let (first, end) = (next.start_position().row, n.end_position().row.min(self.lines.saturating_sub(1)));
             self.set(*next, src, &[row], Level::Exact(0));
-            for r in next.start_position().row + 1..=end {
-                self.anchor[r] = Some(next.start_position().row);
+            if first < end {
+                self.anchor[first + 1..=end].fill(Some(first));
             }
         }
     }
@@ -622,6 +622,7 @@ pub fn project_formatter(root: &Path, path: &str) -> Option<RunConfig> {
 }
 
 #[cfg(test)]
+#[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::*;
     use crate::style::Indent;
