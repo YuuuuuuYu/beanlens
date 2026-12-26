@@ -743,7 +743,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "beanlens-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "alacritty_terminal",
  "async-channel",
@@ -758,7 +758,7 @@ dependencies = [
 
 [[package]]
 name = "beanlens-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "beanlens-core",
  "serde_json",
@@ -766,7 +766,7 @@ dependencies = [
 
 [[package]]
 name = "beanlens-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "quick-xml 0.43.0",
  "serde",
@@ -780,7 +780,7 @@ dependencies = [
 
 [[package]]
 name = "beanlens-debug"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "beanlens-core",
  "beanlens-run",
@@ -789,7 +789,7 @@ dependencies = [
 
 [[package]]
 name = "beanlens-run"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "portable-pty",
  "sysinfo 0.38.4",

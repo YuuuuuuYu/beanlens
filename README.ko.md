@@ -18,6 +18,9 @@ AI가 고친 Spring 코드를 **파일이 아니라 Spring 단위로** 확인하
 - **Java와 Kotlin**, Gradle과 Maven, 멀티 모듈. 프로젝트를 빌드하거나 실행하지 않고 읽습니다.
 - **디버깅**: 소스에 중단점을 걸고 한 줄씩 실행합니다. 스택은 컨트롤러 → 서비스 → 저장소만 보이고 프록시와 라이브러리는 접힙니다. 변수를 볼 때 메서드를 부르지 않아서 지연 로딩이 일어나지 않습니다.
 - **실행 구성 가져오기**: IntelliJ(`.idea`, `.run`)와 Eclipse(`.launch`, 작업 공간)의 Spring Boot, Application, Gradle, Maven, JUnit, Remote 구성을 읽습니다. 설정이 없으면 `@SpringBootApplication`을 찾아 바로 실행합니다.
+- **코드 정리**: 에이전트가 고친 줄만 프로젝트의 들여쓰기와 import 순서(`.editorconfig`, IntelliJ, Eclipse 설정)에 맞춥니다. 빌드에 Spotless나 ktlint가 있으면 그것을 실행합니다.
+- **쓰던 단축키 그대로**: IntelliJ나 Eclipse에서 직접 바꾼 단축키를 설정 메뉴에서 가져옵니다.
+- **API 호출** (선택 기능): API를 골라 코드에서 만든 요청을 보내고 응답을 봅니다. 설정의 추가 기능에서 켭니다.
 - **에이전트 실행**: 동시에 실행할 수를 정하면 나머지는 기다립니다. 작업이 끝나면 떨어져 나간 데몬까지 정리합니다.
 - **세 가지 배치**: 소스, 명령, 분할
 
@@ -25,7 +28,8 @@ AI가 고친 Spring 코드를 **파일이 아니라 Spring 단위로** 확인하
 
 - 식 평가, 조건부 중단점, 실행 중 코드 바꾸기(핫 스왑)
 - Tomcat 같은 외부 서버 실행 구성. 떠 있는 서버에 디버거를 연결할 수는 있습니다.
-- IntelliJ/Eclipse의 포맷터와 직접 바꾼 단축키 가져오기. [요구사항](docs/requirements.md#4-단계) 참고.
+- IntelliJ/Eclipse 포맷터의 모든 규칙. 줄을 나누거나 합치지 않고 들여쓰기와 import 순서만 맞춥니다.
+- API 호출에서 파일 보내기
 - 자동 완성과 타입 검사: 소스는 읽고 가볍게 고치는 용도입니다.
 - 이름을 바꾼 파일은 삭제와 추가로 나옵니다.
 - WebFlux 함수형 라우터(`router { … }`)는 API로 잡지 못합니다.
@@ -83,7 +87,7 @@ beanlens-app ~/work/my-spring-project
 
 ![멈춘 화면](docs/images/debug.png)
 
-위쪽에서 실행 구성을 고르고 **실행**이나 **디버그**를 누릅니다. 줄 번호 왼쪽을 누르면 중단점이 걸립니다. 단축키는 설정에서 IntelliJ식과 Eclipse식 중에 고릅니다.
+위쪽에서 실행 구성을 고르고 **실행**이나 **디버그**를 누릅니다. 줄 번호 왼쪽을 누르면 중단점이 걸립니다. 단축키는 설정에서 IntelliJ식과 Eclipse식 중에 고르거나, 쓰던 IDE에서 가져옵니다.
 
 | 동작 | IntelliJ식 | Eclipse식 |
 |---|---|---|
@@ -92,8 +96,15 @@ beanlens-app ~/work/my-spring-project
 | 계속 | F9 | F8 |
 | 한 줄 실행 | F8 | F6 |
 | 안으로 / 밖으로 | F7 / shift-F8 | F5 / F7 |
+| 바뀐 줄 정리 | ctrl-alt-L | ctrl-shift-F |
 
 실행은 프로젝트의 Gradle이나 Maven에 맡기고, 빌드 파일은 고치지 않습니다. 구성에 든 환경 변수의 값은 화면에 보여주지 않습니다.
+
+### API 호출
+
+![중단점에 멈춘 채 응답을 기다리는 화면](docs/images/request.png)
+
+설정 → 추가 기능에서 켜면 API 소스 위에 **호출**이 나옵니다. 경로, 쿼리, 본문은 코드에서 만들고, 주소는 `application.yml`과 실행 구성에서 읽습니다. 컴퓨터에 있는 `curl`로 보내며, 누르기 전에는 아무것도 보내지 않습니다.
 
 ## 명령줄
 
@@ -104,6 +115,8 @@ beanlens review --json               # 에이전트나 CI가 읽을 형식
 beanlens flow 'POST /orders'         # API에서 테이블까지
 beanlens table orders                # 이 테이블에 닿는 API
 beanlens runs                        # 실행 구성과, 실행할 때 쓰는 명령
+beanlens tidy                        # 바뀐 줄이 프로젝트 서식에 맞는지 확인
+beanlens tidy --write                # 맞게 고치기
 ```
 
 ## 문서

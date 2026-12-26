@@ -375,7 +375,7 @@ impl Workspace {
                         let name = c.path.rsplit('/').next().unwrap_or(&c.path).to_string();
                         d.child(div().flex_1().min_w_0().truncate().font_semibold().child(name))
                     })
-                    .when(self.current_entry().is_some(), |d| {
+                    .when(self.current_entry(cx).is_some(), |d| {
                         d.child(
                             Button::new("request")
                                 .xsmall()

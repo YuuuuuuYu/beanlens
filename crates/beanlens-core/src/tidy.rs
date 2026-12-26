@@ -576,7 +576,13 @@ fn imports(src: &str, order: &[Slot], rows: Option<&[RangeInclusive<u32>]>) -> O
     let head: String = lines[..first].iter().flat_map(|(l, e)| [*l, *e]).collect();
     let tail: String = lines[last + 1..].iter().flat_map(|(l, e)| [*l, *e]).collect();
     let new = format!("{head}{}{}{tail}", out.join(end), lines[last].1);
-    (new != src).then_some(new)
+    // 순서만 바뀌어야 한다. 한 줄이라도 사라지거나 생기면 쓰지 않는다.
+    let set = |s: &str| {
+        let mut v: Vec<String> = s.lines().map(|l| l.trim_end().to_string()).filter(|l| !l.is_empty()).collect();
+        v.sort_unstable();
+        v
+    };
+    (new != src && set(&new) == set(src)).then_some(new)
 }
 
 // ── 프로젝트의 포맷터 ───────────────────────────────────────

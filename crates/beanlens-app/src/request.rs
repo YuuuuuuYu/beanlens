@@ -39,24 +39,34 @@ impl Request {
 }
 
 impl Workspace {
-    /// 지금 보고 있는 코드의 API. 흐름 안의 메서드를 골랐으면 그 메서드가 직접 받는 것만 본다.
-    pub(super) fn current_entry(&self) -> Option<&Entry> {
+    /// 지금 보고 있는 코드의 API. 목록에서 고른 것이 없으면 커서가 있는 메서드를 본다.
+    pub(super) fn current_entry(&self, cx: &App) -> Option<&Entry> {
         let m = self.model.as_ref().filter(|_| self.settings.api_call)?;
         let c = self.active.map(|a| &self.codes[a]).filter(|c| !c.removed)?;
-        let row = self.title.as_ref()?;
         let http = |e: &&Entry| e.kind == EntryKind::Http && m.index.method_path(e.method) == c.path;
-        let all = || m.index.entries.iter().filter(http);
-        if row.kind == Kind::Entry {
-            let label = format!("{} {}", row.lead, row.label);
-            return all().find(|e| e.label == label);
+        let mut all = m.index.entries.iter().filter(http);
+        match self.title.as_ref() {
+            Some(row) if row.kind == Kind::Entry => {
+                let label = format!("{} {}", row.lead, row.label);
+                all.find(|e| e.label == label)
+            }
+            Some(row) => {
+                let line = row.goto.as_ref()?.line;
+                all.find(|e| m.index.method(e.method).line == line)
+            }
+            None => {
+                let line = c.editor.read(cx).cursor_position().line + 1;
+                all.find(|e| {
+                    let d = m.index.method(e.method);
+                    (d.line..=d.end_line).contains(&line)
+                })
+            }
         }
-        let line = row.goto.as_ref()?.line;
-        all().find(|e| m.index.method(e.method).line == line)
     }
 
     pub(super) fn open_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(m) = self.model.clone() else { return };
-        let Some(e) = self.current_entry().cloned() else { return };
+        let Some(e) = self.current_entry(cx).cloned() else { return };
         self.keep_request(cx);
         let path = m.index.method_path(e.method);
         let draft = http::draft(self.lang, &m.project, &m.index, &e, self.config());
