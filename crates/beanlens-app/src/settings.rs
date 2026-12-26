@@ -55,6 +55,8 @@ pub struct Settings {
     /// 고르지 않았으면 프로젝트에 있는 IDE 설정을 보고 정한다
     pub keys: Option<Keys>,
     pub imported: Option<Imported>,
+    /// 선택 기능: 소스 위에서 API를 바로 불러 본다
+    pub api_call: bool,
     /// 프로젝트마다 고른 실행 구성
     pub run: HashMap<PathBuf, String>,
 }
@@ -73,6 +75,7 @@ impl Default for Settings {
             recent: vec![],
             keys: None,
             imported: None,
+            api_call: false,
             run: HashMap::new(),
         }
     }

@@ -55,7 +55,8 @@ actions!(
         StepInto,
         StepOut,
         StopConfigured,
-        TidyChanged
+        TidyChanged,
+        SendRequest
     ]
 );
 
@@ -81,6 +82,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(key!("d"), ToggleDiff, out),
         KeyBinding::new(key!("o"), OpenFolder, out),
         KeyBinding::new(key!("q"), Quit, any),
+        KeyBinding::new(key!("enter"), SendRequest, Some("Request > Input")),
     ]);
 }
 
@@ -184,6 +186,10 @@ pub struct Workspace {
     bps: Vec<debug::Bp>,
     next_bp: u64,
     debug: Option<debug::Session>,
+    request: Option<request::Request>,
+    next_request: u64,
+    /// 고친 요청. 이 프로그램이 떠 있는 동안만 기억한다
+    drafts: HashMap<String, String>,
     /// 실행 구성마다 마지막으로 띄운 작업
     run_jobs: HashMap<String, JobId>,
     keys: Keys,
@@ -354,6 +360,9 @@ impl Workspace {
             bps: vec![],
             next_bp: 0,
             debug: None,
+            request: None,
+            next_request: 0,
+            drafts: HashMap::new(),
             run_jobs: HashMap::new(),
             keys: settings.keys.unwrap_or_default(),
             bound: Default::default(),
@@ -403,6 +412,8 @@ impl Workspace {
         self.debug = None;
         self.bps.clear();
         self.run_jobs.clear();
+        self.request = None;
+        self.drafts.clear();
         self.keys = self.settings.keys.unwrap_or_else(|| debug::guess_keys(&root));
         self.apply_keys(cx);
         self.settings.opened(root.clone());
@@ -968,6 +979,9 @@ impl Workspace {
 
     fn show_job(&mut self, id: JobId, window: &mut Window, cx: &mut Context<Self>) {
         self.job = Some(id);
+        if let Some(r) = &mut self.request {
+            r.shown = false;
+        }
         self.jobs = self.sup.jobs();
         if let Some(i) = self.jobs.iter().position(|j| j.id == id) {
             self.job_tabs.scroll_to_item(i);
@@ -1073,6 +1087,9 @@ impl Workspace {
         self.lang = self.settings.language();
         self.keys = self.settings.keys.unwrap_or(self.keys);
         self.apply_keys(cx);
+        if !self.settings.api_call {
+            self.request = None;
+        }
         self.sup.set_limits(limits_of(&self.settings));
         apply_look(self.settings.look, window, cx);
         self.placeholders(window, cx);
@@ -1150,14 +1167,9 @@ impl Workspace {
 
     fn use_keymap(&mut self, f: keymap::Found, window: &mut Window, cx: &mut Context<Self>) {
         let l = self.lang;
-        let mut say = match f.changed {
-            0 => l
-                .pick(
-                    "기본 단축키를 쓰고 있어 그대로 적용했습니다",
-                    "It uses the default shortcuts, which are now applied",
-                )
-                .to_string(),
-            n => format!("{}: {n}", l.pick("기본값과 다르게 적용한 단축키", "Shortcuts that differ from the defaults")),
+        let mut say = match l {
+            Lang::Ko => format!("단축키를 {} 키맵으로 바꿨습니다. 기본값과 다른 것: {}", f.map.name, f.changed),
+            Lang::En => format!("Shortcuts now follow {}. Different from the defaults: {}", f.map.name, f.changed),
         };
         if let Some(b) = &f.unknown_base {
             let why = l.pick(
@@ -1326,6 +1338,8 @@ fn apply_look(look: Look, window: &mut Window, cx: &mut App) {
 mod debug;
 #[path = "debug_view.rs"]
 mod debug_view;
+#[path = "request.rs"]
+mod request;
 #[path = "view.rs"]
 mod view;
 
@@ -1446,6 +1460,82 @@ mod tests {
         w.update(cx, |w, cx| {
             w.toggle_breakpoint(9999, cx);
             assert!(w.bps.is_empty() && w.notice.is_some(), "걸 수 없으면 이유를 알린다");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn requests_start_from_the_code_and_keep_edits(cx: &mut TestAppContext) {
+        use beanlens_core::http::{Response, SendError};
+        let (w, cx) = shop(cx);
+        let pick = |cx: &mut VisualTestContext, method: &str| {
+            cx.update(|window, cx| {
+                w.update(cx, |w, cx| {
+                    let m = w.model.clone().unwrap();
+                    let e = m.index.entries.iter().find(|e| e.label.starts_with(method)).unwrap();
+                    let d = m.index.method(e.method);
+                    let (lead, label) = e.label.split_once(' ').unwrap();
+                    let g = super::Goto {
+                        path: m.index.method_path(e.method).into(),
+                        line: d.line,
+                        end_line: d.end_line,
+                        removed: false,
+                    };
+                    w.open_file(&g, window, cx);
+                    w.title = Some(super::Row {
+                        kind: super::Kind::Entry,
+                        lead: lead.to_string().into(),
+                        label: label.to_string().into(),
+                        note: "".into(),
+                        status: None,
+                        unsure: false,
+                        lazy: false,
+                        level: 0,
+                        goto: Some(g),
+                        details: vec![],
+                    });
+                    w.open_request(window, cx);
+                })
+            });
+            cx.run_until_parked();
+        };
+        let text = |cx: &mut VisualTestContext| w.read_with(cx, |w, cx| w.request.as_ref().unwrap().text(cx));
+        pick(cx, "POST");
+        assert!(w.read_with(cx, |w, _| w.request.is_none()), "켜지 않으면 나오지 않는다");
+        cx.update(|window, cx| w.update(cx, |w, cx| w.change_settings(|s| s.api_call = true, window, cx)));
+        pick(cx, "POST");
+        assert!(text(cx).contains("\"memberId\": 0"), "{}", text(cx));
+
+        // 고친 글은 다른 API를 보고 와도 남는다.
+        cx.simulate_input("# mine");
+        let mine = text(cx);
+        assert!(mine.starts_with("# mine"), "바로 고칠 수 있게 포커스가 간다: {mine}");
+        pick(cx, "DELETE");
+        assert!(text(cx).starts_with("DELETE"));
+        // 채우지 않은 값이 있으면 보내지 않는다.
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-enter" } else { "ctrl-enter" });
+        cx.run_until_parked();
+        assert!(w.read_with(cx, |w, _| w.request.as_ref().unwrap().problem().unwrap().contains("{id}")));
+        pick(cx, "POST");
+        assert_eq!(text(cx), mine);
+
+        // 멈춘 요청의 늦은 응답은 버린다.
+        cx.update(|window, cx| {
+            w.update(cx, |w, cx| {
+                w.on_response(99, Ok(Response::default()), window, cx);
+                assert!(!w.request.as_ref().unwrap().answered());
+                w.on_response(99, Err(SendError::Refused), window, cx);
+                let id = w.submit(
+                    super::JobSpec { title: "t".into(), command: "true".into(), ..Default::default() },
+                    None,
+                    window,
+                    cx,
+                );
+                assert!(!w.request.as_ref().unwrap().shown, "작업을 열면 그 화면이 나온다");
+                w.sup.stop(id);
+                w.close_request(window, cx);
+                assert!(w.request.is_none());
+                w.sup.shutdown();
+            })
         });
     }
 

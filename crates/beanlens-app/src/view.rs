@@ -181,61 +181,73 @@ impl Workspace {
             .small()
             .icon(IconName::Settings)
             .tooltip(self.t("설정", "Settings").to_string())
-            .dropdown_menu(move |menu, _, cx| {
+            .dropdown_menu(move |menu, window, cx| {
                 let this = view.read(cx);
-                let s = this.settings.clone();
-                let l = this.lang;
-                let item = |name: &str, on: bool, f: fn(&mut Settings)| {
+                let (s, l, keys) = (this.settings.clone(), this.lang, this.keys);
+                let item = {
                     let view = view.clone();
-                    PopupMenuItem::new(name.to_string())
-                        .checked(on)
-                        .on_click(move |_, w, cx| view.update(cx, |t, cx| t.change_settings(f, w, cx)))
+                    move |name: &str, on: bool, f: fn(&mut Settings)| {
+                        let view = view.clone();
+                        PopupMenuItem::new(name.to_string())
+                            .checked(on)
+                            .on_click(move |_, w, cx| view.update(cx, |t, cx| t.change_settings(f, w, cx)))
+                    }
                 };
-                menu.label(l.pick("화면", "Appearance"))
-                    .item(item(l.pick("시스템에 맞춤", "Match system"), s.look == Look::System, |s| {
+                let (looks, langs, shortcut, limit, extra) =
+                    (item.clone(), item.clone(), item.clone(), item.clone(), item);
+                let (look, mb, min, api) = (s.look, s.memory_budget_mb, s.agent_minutes, s.api_call);
+                let (imported, view) = (s.imported.map(|i| i.name), view.clone());
+                menu.submenu(l.pick("화면", "Appearance"), window, cx, move |m, _, _| {
+                    m.item(looks(l.pick("시스템에 맞춤", "Match system"), look == Look::System, |s| {
                         s.look = Look::System
                     }))
-                    .item(item(l.pick("밝게", "Light"), s.look == Look::Light, |s| s.look = Look::Light))
-                    .item(item(l.pick("어둡게", "Dark"), s.look == Look::Dark, |s| s.look = Look::Dark))
-                    .separator()
-                    .label("Language")
-                    .item(item("한국어", l == Lang::Ko, |s| s.lang = Some("ko".into())))
-                    .item(item("English", l == Lang::En, |s| s.lang = Some("en".into())))
-                    .separator()
-                    .label(l.pick("단축키", "Shortcuts"))
-                    .item(item("IntelliJ", this.keys == Keys::IntelliJ, |s| s.keys = Some(Keys::IntelliJ)))
-                    .item(item("Eclipse", this.keys == Keys::Eclipse, |s| s.keys = Some(Keys::Eclipse)))
-                    .when_some(s.imported.as_ref(), |m, i| {
-                        let name = format!("{} ({})", i.name, l.pick("가져옴", "imported"));
-                        m.item(item(&name, this.keys == Keys::Imported, |s| s.keys = Some(Keys::Imported)))
-                    })
-                    .item(PopupMenuItem::new(l.pick("내 IntelliJ에서 가져오기", "Import from my IntelliJ")).on_click({
+                    .item(looks(l.pick("밝게", "Light"), look == Look::Light, |s| s.look = Look::Light))
+                    .item(looks(l.pick("어둡게", "Dark"), look == Look::Dark, |s| s.look = Look::Dark))
+                })
+                .submenu("Language", window, cx, move |m, _, _| {
+                    m.item(langs("한국어", l == Lang::Ko, |s| s.lang = Some("ko".into()))).item(langs(
+                        "English",
+                        l == Lang::En,
+                        |s| s.lang = Some("en".into()),
+                    ))
+                })
+                .submenu(l.pick("단축키", "Shortcuts"), window, cx, move |m, _, _| {
+                    let from = |name: &str, f: fn(&mut Workspace, &mut Window, &mut Context<Workspace>)| {
                         let view = view.clone();
-                        move |_, w, cx| view.update(cx, |t, cx| t.import_intellij(w, cx))
-                    }))
-                    .item(PopupMenuItem::new(l.pick("내 Eclipse에서 가져오기", "Import from my Eclipse")).on_click({
-                        let view = view.clone();
-                        move |_, w, cx| view.update(cx, |t, cx| t.import_eclipse(w, cx))
-                    }))
-                    .separator()
-                    .label(l.pick("에이전트 메모리 예산(전체)", "Agent memory budget (total)"))
-                    .item(item(l.pick("제한 없음", "No limit"), s.memory_budget_mb.is_none(), |s| {
-                        s.memory_budget_mb = None
-                    }))
-                    .item(item("2GB", s.memory_budget_mb == Some(2048), |s| s.memory_budget_mb = Some(2048)))
-                    .item(item("4GB", s.memory_budget_mb == Some(4096), |s| s.memory_budget_mb = Some(4096)))
-                    .item(item("8GB", s.memory_budget_mb == Some(8192), |s| s.memory_budget_mb = Some(8192)))
-                    .separator()
-                    .label(l.pick("에이전트 시간 상한(하나당)", "Time limit per agent"))
-                    .item(item(l.pick("제한 없음", "No limit"), s.agent_minutes.is_none(), |s| {
-                        s.agent_minutes = None
-                    }))
-                    .item(item(l.pick("30분", "30 minutes"), s.agent_minutes == Some(30), |s| {
-                        s.agent_minutes = Some(30)
-                    }))
-                    .item(item(l.pick("2시간", "2 hours"), s.agent_minutes == Some(120), |s| {
-                        s.agent_minutes = Some(120)
-                    }))
+                        PopupMenuItem::new(name.to_string())
+                            .on_click(move |_, w, cx| view.update(cx, |t, cx| f(t, w, cx)))
+                    };
+                    m.item(shortcut("IntelliJ", keys == Keys::IntelliJ, |s| s.keys = Some(Keys::IntelliJ)))
+                        .item(shortcut("Eclipse", keys == Keys::Eclipse, |s| s.keys = Some(Keys::Eclipse)))
+                        .when_some(imported.as_ref(), |m, n| {
+                            let name = format!("{n} ({})", l.pick("가져옴", "imported"));
+                            m.item(shortcut(&name, keys == Keys::Imported, |s| s.keys = Some(Keys::Imported)))
+                        })
+                        .separator()
+                        .item(from(
+                            l.pick("내 IntelliJ에서 가져오기", "Import from my IntelliJ"),
+                            Workspace::import_intellij,
+                        ))
+                        .item(from(
+                            l.pick("내 Eclipse에서 가져오기", "Import from my Eclipse"),
+                            Workspace::import_eclipse,
+                        ))
+                })
+                .submenu(l.pick("에이전트 제한", "Agent limits"), window, cx, move |m, _, _| {
+                    m.label(l.pick("메모리 예산(전체)", "Memory budget (total)"))
+                        .item(limit(l.pick("제한 없음", "No limit"), mb.is_none(), |s| s.memory_budget_mb = None))
+                        .item(limit("2GB", mb == Some(2048), |s| s.memory_budget_mb = Some(2048)))
+                        .item(limit("4GB", mb == Some(4096), |s| s.memory_budget_mb = Some(4096)))
+                        .item(limit("8GB", mb == Some(8192), |s| s.memory_budget_mb = Some(8192)))
+                        .separator()
+                        .label(l.pick("시간 상한(하나당)", "Time limit (each)"))
+                        .item(limit(l.pick("제한 없음", "No limit"), min.is_none(), |s| s.agent_minutes = None))
+                        .item(limit(l.pick("30분", "30 minutes"), min == Some(30), |s| s.agent_minutes = Some(30)))
+                        .item(limit(l.pick("2시간", "2 hours"), min == Some(120), |s| s.agent_minutes = Some(120)))
+                })
+                .submenu(l.pick("추가 기능", "Extras"), window, cx, move |m, _, _| {
+                    m.item(extra(l.pick("API 호출", "API calls"), api, |s| s.api_call = !s.api_call))
+                })
             })
     }
 
@@ -362,6 +374,16 @@ impl Workspace {
                     .when(title.is_none(), |d| {
                         let name = c.path.rsplit('/').next().unwrap_or(&c.path).to_string();
                         d.child(div().flex_1().min_w_0().truncate().font_semibold().child(name))
+                    })
+                    .when(self.current_entry().is_some(), |d| {
+                        d.child(
+                            Button::new("request")
+                                .xsmall()
+                                .outline()
+                                .label(self.t("호출", "Call").to_string())
+                                .tooltip(self.t("이 API로 요청 보내기", "Send a request to this API").to_string())
+                                .on_click(cx.listener(|t, _, w, cx| t.open_request(w, cx))),
+                        )
                     })
                     .when(!removed, |d| {
                         d.child(
@@ -587,6 +609,7 @@ impl Workspace {
     }
 
     fn commands(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (request_tab, request_pane) = (self.request_tab(cx), self.request_pane(cx));
         let t = cx.theme();
         let (muted, border) = (t.muted_foreground, t.border);
         let dot = |s: &JobState| match s {
@@ -601,7 +624,7 @@ impl Workspace {
             .iter()
             .map(|j| {
                 let id = j.id;
-                let on = self.job == Some(id);
+                let on = self.job == Some(id) && !self.request.as_ref().is_some_and(|r| r.shown);
                 let done = matches!(j.state, JobState::Done(_));
                 h_flex()
                     .id(("job", id as usize))
@@ -670,7 +693,8 @@ impl Workspace {
                         .gap_1()
                         .overflow_x_scroll()
                         .track_scroll(&self.job_tabs)
-                        .children(tabs),
+                        .children(tabs)
+                        .children(request_tab),
                 )
                 .child(
                     Button::new("terminal")
@@ -681,6 +705,17 @@ impl Workspace {
                         .on_click(cx.listener(|t, _, w, cx| t.start_job(String::new(), JobKind::Command, w, cx))),
                 ),
         );
+        // 소스를 숨기면 안내를 볼 곳이 여기뿐이다.
+        if self.settings.layout == Layout::Command {
+            let say =
+                |m: &String, c: Hsla| div().px_3().py_1p5().bg(c.opacity(0.12)).text_size(px(12.)).child(m.clone());
+            panel = panel
+                .children(self.notice.as_ref().map(|m| say(m, t.danger)))
+                .children(self.hint.as_ref().map(|m| say(m, t.info)));
+        }
+        if let Some(pane) = request_pane {
+            return panel.child(div().flex_1().min_h_0().child(pane));
+        }
         if let Some(i) = info {
             panel = panel.child(div().px_3().py_1().text_size(px(12.)).text_color(muted).child(i));
         }
