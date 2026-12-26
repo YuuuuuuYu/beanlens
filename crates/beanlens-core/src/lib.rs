@@ -3,6 +3,7 @@
 pub mod facts;
 pub mod flow;
 pub mod git;
+pub mod http;
 pub mod index;
 pub mod keymap;
 pub mod parse;

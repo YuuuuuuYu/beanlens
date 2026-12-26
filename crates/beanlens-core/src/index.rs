@@ -371,6 +371,22 @@ impl Index {
         &self.methods_of[t]
     }
 
+    /// 이 메서드와, 이것이 구현하는 부모의 선언. 애너테이션이 부모에 있을 수도 있다
+    pub fn declarations(&self, m: usize) -> Vec<usize> {
+        let (t, d) = (self.methods[m].ty, self.method(m));
+        let same = |x: &&usize| {
+            let o = self.method(**x);
+            o.name == d.name && o.params.len() == d.params.len()
+        };
+        let ups = self.supers[t].iter().filter_map(|s| s.id).flat_map(|u| &self.methods_of[u]);
+        std::iter::once(m).chain(ups.filter(same).copied()).collect()
+    }
+
+    /// 프로젝트 안의 부모 타입
+    pub fn parents(&self, t: usize) -> impl Iterator<Item = usize> + '_ {
+        self.supers[t].iter().filter_map(|s| s.id)
+    }
+
     pub fn type_by_fqn(&self, f: &str) -> Option<usize> {
         self.by_fqn.get(f).copied()
     }
@@ -1451,7 +1467,7 @@ impl Index {
     }
 
     /// 정확히 계산되는 문자열만
-    fn eval(&self, t: usize, e: &Expr, depth: usize) -> Option<String> {
+    pub(crate) fn eval(&self, t: usize, e: &Expr, depth: usize) -> Option<String> {
         if depth > 6 {
             return None;
         }
