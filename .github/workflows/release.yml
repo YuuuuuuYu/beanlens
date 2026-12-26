@@ -20,8 +20,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: macos-arm64, os: macos-latest, target: aarch64-apple-darwin }
-          - { name: macos-x64, os: macos-latest, target: x86_64-apple-darwin }
+          # Apple 칩 서버는 모자라서 배정되지 않고 취소되는 일이 잦다. 둘 다 Intel 서버에서 만든다.
+          - { name: macos-arm64, os: macos-15-intel, target: aarch64-apple-darwin, foreign: true }
+          - { name: macos-x64, os: macos-15-intel, target: x86_64-apple-darwin }
           - { name: windows-x64, os: windows-latest, target: x86_64-pc-windows-msvc }
           # 오래된 배포판에서도 실행되게 낮은 버전에서 빌드한다.
           - { name: linux-x64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
@@ -64,6 +65,8 @@ jobs:
               codesign --force --sign - stage/beanlens.app
               codesign --verify --deep --strict stage/beanlens.app
               plutil -lint "$app/Info.plist"
+              case "${{ matrix.target }}" in aarch64-*) arch=arm64 ;; *) arch=x86_64 ;; esac
+              for b in beanlens beanlens-app; do test "$(lipo -archs "$app/MacOS/$b")" = "$arch"; done
               ln -s /Applications stage/Applications
               hdiutil create -volname beanlens -srcfolder stage -ov -format UDZO "dist/$name.dmg"
               ;;
@@ -81,7 +84,9 @@ jobs:
           ls -l dist
 
       # 만든 파일을 풀어서 명령줄이 동작하고 화면 프로그램이 뜬 채로 있는지 본다.
+      # Apple 칩용은 여기서 실행할 수 없어 `check-arm64`에서 본다.
       - name: Smoke test
+        if: ${{ !matrix.foreign }}
         run: |
           set -euo pipefail
           mkdir smoke
@@ -117,6 +122,31 @@ jobs:
           name: ${{ matrix.name }}
           path: dist/*
           if-no-files-found: error
+
+  # Apple 칩용 파일을 진짜 Apple 칩에서 실행해 본다. 서버가 배정되지 않아도 게시는 막지 않는다.
+  check-arm64:
+    needs: build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-arm64
+          path: dist
+      - run: |
+          set -euo pipefail
+          hdiutil attach dist/*.dmg -mountpoint "$PWD/dmg" -nobrowse
+          cp -R dmg/beanlens.app .
+          hdiutil detach dmg
+          dir="$PWD/beanlens.app/Contents/MacOS"
+          project="$PWD/crates/beanlens-core/tests/fixtures/shop"
+          "$dir/beanlens" --version
+          "$dir/beanlens" -C "$project" api
+          "$dir/beanlens-app" "$project" > app.log 2>&1 &
+          pid=$!
+          sleep 15
+          kill -0 $pid || { cat app.log; exit 1; }
+          kill $pid
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
