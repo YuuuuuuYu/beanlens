@@ -6,9 +6,11 @@ use crate::nav::{self, Goto, Kind, Node};
 use crate::settings::{Keys, Layout, Look, Settings};
 use crate::terminal::{START, Terminal, TerminalEvent};
 use beanlens_core::git;
+use beanlens_core::keymap::{self, Act, Preset};
 use beanlens_core::review::Status;
 use beanlens_core::style;
 use beanlens_core::text::{self, Lang};
+use beanlens_core::tidy::{self, Failed};
 use beanlens_run::{End, JobId, JobInfo, JobKind, JobSpec, JobState, Limits, Supervisor, WaitReason};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::{Diff, DiffFile, DiffLinePosition, DiffSide, DiffState};
@@ -29,6 +31,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 actions!(
@@ -50,7 +53,9 @@ actions!(
         Continue,
         StepOver,
         StepInto,
-        StepOut
+        StepOut,
+        StopConfigured,
+        TidyChanged
     ]
 );
 
@@ -77,25 +82,48 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(key!("o"), OpenFolder, out),
         KeyBinding::new(key!("q"), Quit, any),
     ]);
-    // 멈춰 있을 때만 빼앗는다. 그 밖에는 터미널의 프로그램이 기능 키를 쓴다.
-    let (idea, eclipse) = (Some("IdeaKeys && !Terminal"), Some("EclipseKeys && !Terminal"));
-    let (idea_stop, eclipse_stop) = (Some("IdeaKeys && Stopped"), Some("EclipseKeys && Stopped"));
-    cx.bind_keys([
-        KeyBinding::new("shift-f10", RunConfigured, idea),
-        KeyBinding::new("shift-f9", DebugConfigured, idea),
-        KeyBinding::new(key!("f8"), ToggleBreakpoint, idea),
-        KeyBinding::new("f9", Continue, idea_stop),
-        KeyBinding::new("f8", StepOver, idea_stop),
-        KeyBinding::new("f7", StepInto, idea_stop),
-        KeyBinding::new("shift-f8", StepOut, idea_stop),
-        KeyBinding::new(key!("f11"), RunConfigured, eclipse),
-        KeyBinding::new("f11", DebugConfigured, eclipse),
-        KeyBinding::new(key!("shift-b"), ToggleBreakpoint, eclipse),
-        KeyBinding::new("f8", Continue, eclipse_stop),
-        KeyBinding::new("f6", StepOver, eclipse_stop),
-        KeyBinding::new("f5", StepInto, eclipse_stop),
-        KeyBinding::new("f7", StepOut, eclipse_stop),
-    ]);
+}
+
+/// IDE에서 온 단축키를 건다. 한 번 건 키는 뺄 수 없어, 바꿀 때마다 새 이름을 붙이고 화면이 그 이름을 쓰게 한다.
+fn bind_ide_keys(keys: &keymap::Keys, cx: &mut App) -> SharedString {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let name = format!("Keys{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let mut all = vec![];
+    for (act, strokes) in keys {
+        let action: Box<dyn Action> = match act {
+            Act::Run => Box::new(RunConfigured),
+            Act::Debug => Box::new(DebugConfigured),
+            Act::Stop => Box::new(StopConfigured),
+            Act::Breakpoint => Box::new(ToggleBreakpoint),
+            Act::Continue => Box::new(Continue),
+            Act::Over => Box::new(StepOver),
+            Act::Into => Box::new(StepInto),
+            Act::Out => Box::new(StepOut),
+            Act::Save => Box::new(Save),
+            Act::Tidy => Box::new(TidyChanged),
+            Act::Find => Box::new(FocusFilter),
+            Act::Refresh => Box::new(Refresh),
+        };
+        let at = match act {
+            // 멈춰 있을 때만 빼앗는다. 그 밖에는 터미널의 프로그램이 기능 키를 쓴다.
+            Act::Continue | Act::Over | Act::Into | Act::Out => format!("{name} && Stopped"),
+            // Eclipse는 새로 고침과 안으로 들어가기가 같은 키다.
+            Act::Refresh => format!("{name} && !Stopped && !Terminal"),
+            _ => format!("{name} && !Terminal"),
+        };
+        // 편집기가 같은 키를 쓰면 더 안쪽에 있는 편집기가 이긴다. 같은 깊이에도 걸어 둔다.
+        for context in [format!("({at}) > Input"), at] {
+            let Ok(context) = KeyBindingContextPredicate::parse(&context) else { continue };
+            let context = Some(Rc::new(context));
+            all.extend(
+                strokes
+                    .iter()
+                    .filter_map(|k| KeyBinding::load(k, action.boxed_clone(), context.clone(), false, None, cx).ok()),
+            );
+        }
+    }
+    cx.bind_keys(all);
+    name.into()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +171,8 @@ pub struct Workspace {
     codes: Vec<Code>,
     active: Option<usize>,
     notice: Option<String>,
+    /// 문제가 아닌 안내
+    hint: Option<String>,
     sup: Supervisor,
     jobs: Vec<JobInfo>,
     terms: HashMap<JobId, Entity<Terminal>>,
@@ -157,6 +187,8 @@ pub struct Workspace {
     /// 실행 구성마다 마지막으로 띄운 작업
     run_jobs: HashMap<String, JobId>,
     keys: Keys,
+    /// 지금 걸려 있는 단축키와 그 이름
+    bound: (keymap::Keys, SharedString),
     watcher: Option<notify::RecommendedWatcher>,
     watch_task: Option<Task<()>>,
     focus: FocusHandle,
@@ -310,6 +342,7 @@ impl Workspace {
             codes: vec![],
             active: None,
             notice: None,
+            hint: None,
             sup,
             jobs: vec![],
             terms: HashMap::new(),
@@ -323,6 +356,7 @@ impl Workspace {
             debug: None,
             run_jobs: HashMap::new(),
             keys: settings.keys.unwrap_or_default(),
+            bound: Default::default(),
             watcher: None,
             watch_task: None,
             focus: cx.focus_handle(),
@@ -331,6 +365,7 @@ impl Workspace {
             _output: output,
         };
         this.placeholders(window, cx);
+        this.apply_keys(cx);
         if let Some(r) = root {
             this.open_root(r, window, cx);
         }
@@ -369,6 +404,7 @@ impl Workspace {
         self.bps.clear();
         self.run_jobs.clear();
         self.keys = self.settings.keys.unwrap_or_else(|| debug::guess_keys(&root));
+        self.apply_keys(cx);
         self.settings.opened(root.clone());
         self.settings.save();
         window.set_window_title(&format!("{} - beanlens", name_of(&root)));
@@ -562,7 +598,7 @@ impl Workspace {
     // ── 소스 ────────────────────────────────────────────────
 
     fn open_file(&mut self, g: &Goto, window: &mut Window, cx: &mut Context<Self>) {
-        self.notice = None;
+        (self.notice, self.hint) = (None, None);
         let Some(m) = self.model.clone() else { return };
         // 저장하지 않은 파일은 남겨 두고, 나머지는 닫아 메모리를 아낀다.
         if self.active.is_some_and(|a| {
@@ -799,6 +835,70 @@ impl Workspace {
         cx.notify();
     }
 
+    /// 편집기의 내용을 정리한다. 저장은 사용자가 하고, 되돌리기로 돌아갈 수 있다.
+    fn tidy(&mut self, whole: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(a), Some(m)) = (self.active, self.model.clone()) else { return };
+        let l = self.lang;
+        let c = &mut self.codes[a];
+        if c.readonly || c.removed {
+            return;
+        }
+        (self.notice, self.hint) = (None, None);
+        c.show_diff = false;
+        let root = &m.project.root;
+        let text = c.editor.read(cx).value().to_string();
+        let rows = (!whole).then(|| {
+            let old = match &m.review {
+                // 기준에 없던 파일은 모든 줄이 새것이다.
+                Ok(r) => {
+                    let one = std::slice::from_ref(&c.path);
+                    git::contents(root, &r.base, one).ok().map(|mut x| x.remove(&c.path).unwrap_or_default())
+                }
+                Err(_) => None,
+            };
+            tidy::changed_rows(&old.unwrap_or_else(|| c.disk.clone()).replace("\r\n", "\n"), &text)
+        });
+        match tidy::file(root, &c.path, &text, rows.as_deref()) {
+            Ok(new) if new == text => {
+                let what = match rows {
+                    Some(r) if r.is_empty() => {
+                        l.pick("기준과 비교해 바뀐 줄이 없습니다", "No changed lines since the base")
+                    }
+                    _ => l.pick("고칠 것이 없습니다", "Nothing to tidy"),
+                };
+                self.hint = Some(what.into());
+            }
+            Ok(new) => {
+                let n: u32 = tidy::changed_rows(&text, &new).iter().map(|r| r.end() - r.start() + 1).sum();
+                let back = window.focused(cx);
+                c.editor.update(cx, |e, cx| {
+                    let (at, scroll) = (e.cursor_position(), e.scroll_offset());
+                    e.replace_all(new, window, cx);
+                    e.set_cursor_position(at, window, cx);
+                    e.set_scroll_offset(scroll, cx);
+                });
+                if let Some(b) = back {
+                    b.focus(window, cx);
+                }
+                self.hint = Some(format!("{}: {n}", l.pick("정리한 줄", "Lines tidied")));
+            }
+            Err(Failed::Syntax) => {
+                self.notice = Some(
+                    l.pick(
+                        "구문을 다 읽지 못해 정리하지 않았습니다. 오류가 있는지 확인하세요",
+                        "Not tidied, because the code could not be fully parsed. Check it for errors",
+                    )
+                    .into(),
+                );
+            }
+            Err(Failed::Changed) => {
+                self.notice =
+                    Some(l.pick("안전하게 정리할 수 없는 파일입니다", "This file cannot be tidied safely").into());
+            }
+        }
+        cx.notify();
+    }
+
     fn toggle_diff(&mut self, _: &ToggleDiff, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(a) = self.active {
             self.codes[a].show_diff = !self.codes[a].show_diff;
@@ -972,11 +1072,115 @@ impl Workspace {
         self.settings.save();
         self.lang = self.settings.language();
         self.keys = self.settings.keys.unwrap_or(self.keys);
+        self.apply_keys(cx);
         self.sup.set_limits(limits_of(&self.settings));
         apply_look(self.settings.look, window, cx);
         self.placeholders(window, cx);
         self.rebuild(cx);
         self.open_selected(window, cx);
+    }
+
+    fn apply_keys(&mut self, cx: &mut Context<Self>) {
+        let mac = cfg!(target_os = "macos");
+        let keys = match (self.keys, &self.settings.imported) {
+            (Keys::Imported, Some(i)) => i.keys.clone(),
+            (Keys::Eclipse, _) => keymap::preset(Preset::Eclipse, mac),
+            _ => keymap::preset(Preset::IntelliJ, mac),
+        };
+        if self.bound.1.is_empty() || self.bound.0 != keys {
+            let name = bind_ide_keys(&keys, cx);
+            self.bound = (keys, name);
+        }
+    }
+
+    /// 단축키가 듣는 화면의 이름
+    fn key_context(&self) -> String {
+        let stopped = self.debug.as_ref().is_some_and(|d| d.stop.is_some());
+        format!("Workspace {}{}", self.bound.1, if stopped { " Stopped" } else { "" })
+    }
+
+    /// 메뉴에서 골랐을 때만 IDE의 설정 폴더를 읽는다.
+    fn import_intellij(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match keymap::intellij_dir() {
+            Some(d) => self.use_keymap(keymap::from_intellij(&d, cfg!(target_os = "macos")), window, cx),
+            None => {
+                self.notice = Some(
+                    self.t(
+                        "이 컴퓨터에서 IntelliJ 설정을 찾지 못했습니다",
+                        "No IntelliJ settings were found on this computer",
+                    )
+                    .into(),
+                );
+                cx.notify();
+            }
+        }
+    }
+
+    /// 작업 공간의 자리는 사용자마다 달라서, 못 찾으면 고르게 한다.
+    fn import_eclipse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mac = cfg!(target_os = "macos");
+        let here = keymap::eclipse_workspace(self.root.as_deref().unwrap_or(std::path::Path::new("")));
+        if let Some(f) = here.and_then(|w| keymap::from_eclipse(&w, mac)) {
+            return self.use_keymap(f, window, cx);
+        }
+        let ask = self.t("Eclipse 작업 공간 폴더", "Eclipse workspace folder").to_string();
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(ask.into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(p))) = rx.await else { return };
+            let Some(p) = p.into_iter().next() else { return };
+            let _ = this.update_in(cx, |this, window, cx| match keymap::from_eclipse(&p, mac) {
+                Some(f) => this.use_keymap(f, window, cx),
+                None => {
+                    let why = this.t(
+                        "Eclipse 작업 공간이 아닙니다. .metadata 폴더가 들어 있는 폴더를 고르세요",
+                        "Not an Eclipse workspace. Pick the folder that contains .metadata",
+                    );
+                    this.notice = Some(why.into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn use_keymap(&mut self, f: keymap::Found, window: &mut Window, cx: &mut Context<Self>) {
+        let l = self.lang;
+        let mut say = match f.changed {
+            0 => l
+                .pick(
+                    "기본 단축키를 쓰고 있어 그대로 적용했습니다",
+                    "It uses the default shortcuts, which are now applied",
+                )
+                .to_string(),
+            n => format!("{}: {n}", l.pick("기본값과 다르게 적용한 단축키", "Shortcuts that differ from the defaults")),
+        };
+        if let Some(b) = &f.unknown_base {
+            let why = l.pick(
+                "바탕 키맵의 기본값을 몰라 IntelliJ 기본값으로 채웠습니다",
+                "its base keymap is unknown here, so IntelliJ defaults fill the gaps",
+            );
+            say.push_str(&format!(". {b}: {why}"));
+        }
+        if !f.dropped.is_empty() {
+            let why = l.pick("글자 입력을 막거나 읽을 수 없어 뺀 키", "Left out, unreadable or would block typing");
+            say.push_str(&format!(". {why}: {}", f.dropped.join(", ")));
+        }
+        self.change_settings(
+            |s| {
+                s.imported = Some(f.map);
+                s.keys = Some(Keys::Imported);
+            },
+            window,
+            cx,
+        );
+        self.notice = None;
+        self.hint = Some(say);
+        cx.notify();
     }
 
     fn pick_folder(&mut self, _: &OpenFolder, window: &mut Window, cx: &mut Context<Self>) {
@@ -1243,6 +1447,60 @@ mod tests {
             w.toggle_breakpoint(9999, cx);
             assert!(w.bps.is_empty() && w.notice.is_some(), "걸 수 없으면 이유를 알린다");
         });
+    }
+
+    #[gpui_kit::test]
+    fn tidy_follows_the_chosen_shortcuts_and_can_be_undone(cx: &mut TestAppContext) {
+        use beanlens_core::keymap::{Act, Found, Imported, Preset, preset};
+        let (w, cx) = shop(cx);
+        let value =
+            |cx: &mut VisualTestContext| w.read_with(cx, |w, cx| w.codes[0].editor.read(cx).value().to_string());
+        let good = value(cx);
+        let line = good.lines().find(|l| l.contains("public Order create(")).unwrap();
+        let bad = good.replacen(line, &format!("  {line}"), 1);
+        let spoil = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                w.update(cx, |w, cx| {
+                    w.codes[0].editor.update(cx, |e, cx| {
+                        e.set_value(bad.clone(), window, cx);
+                        e.focus(window, cx);
+                    })
+                })
+            });
+            cx.run_until_parked();
+        };
+        let mac = cfg!(target_os = "macos");
+        let key = |p: Preset| preset(p, mac).into_iter().find(|(a, _)| *a == Act::Tidy).unwrap().1.remove(0);
+        spoil(cx);
+        cx.simulate_keystrokes(&key(Preset::IntelliJ));
+        cx.run_until_parked();
+        assert_eq!(value(cx), good);
+        cx.simulate_keystrokes(if mac { "cmd-z" } else { "ctrl-z" });
+        assert_eq!(value(cx), bad, "되돌릴 수 있어야 한다");
+
+        // Eclipse로 바꾸면 예전 키는 듣지 않는다. 편집기가 쓰는 키도 우리 것이 먼저다.
+        let choose = |k: super::Keys, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| w.update(cx, |w, cx| w.change_settings(|s| s.keys = Some(k), window, cx)));
+            cx.run_until_parked();
+        };
+        choose(super::Keys::Eclipse, cx);
+        spoil(cx);
+        cx.simulate_keystrokes(&key(Preset::IntelliJ));
+        assert_eq!(value(cx), bad);
+        cx.simulate_keystrokes(&key(Preset::Eclipse));
+        assert_eq!(value(cx), good);
+
+        let map = Imported { name: "Mine".into(), keys: vec![(Act::Tidy, vec!["ctrl-k t".into(), "??-x".into()])] };
+        let found = Found { map, changed: 1, dropped: vec!["R".into()], unknown_base: None };
+        cx.update(|window, cx| w.update(cx, |w, cx| w.use_keymap(found, window, cx)));
+        assert!(w.read_with(cx, |w, _| w.hint.clone().unwrap().contains('R')));
+        spoil(cx);
+        cx.simulate_keystrokes("ctrl-k t");
+        assert_eq!(value(cx), good);
+        choose(super::Keys::IntelliJ, cx);
+        spoil(cx);
+        cx.simulate_keystrokes(&key(Preset::IntelliJ));
+        assert_eq!(value(cx), good, "다시 고르면 다시 듣는다");
     }
 
     #[gpui_kit::test]

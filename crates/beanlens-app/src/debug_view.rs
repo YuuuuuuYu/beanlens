@@ -69,6 +69,11 @@ impl Workspace {
                     .xsmall()
                     .icon(IconName::Square)
                     .label(l.pick("멈추기", "Stop"))
+                    .tooltip_with_action(
+                        l.pick("멈추기", "Stop").to_string(),
+                        &StopConfigured,
+                        Some(&self.key_context()),
+                    )
                     .on_click(cx.listener(move |t, _, w, cx| t.close_job(id, w, cx))),
             );
         } else {
@@ -80,7 +85,11 @@ impl Workspace {
                         .icon(IconName::Play)
                         .label(l.pick("실행", "Run"))
                         .disabled(!usable)
-                        .tooltip_with_action(l.pick("실행", "Run").to_string(), &RunConfigured, Some("Workspace"))
+                        .tooltip_with_action(
+                            l.pick("실행", "Run").to_string(),
+                            &RunConfigured,
+                            Some(&self.key_context()),
+                        )
                         .on_click(cx.listener(|t, _, w, cx| t.run_selected(false, w, cx))),
                 );
             }
@@ -92,7 +101,7 @@ impl Workspace {
                     .icon(icon("debug"))
                     .label(text)
                     .disabled(!usable)
-                    .tooltip_with_action(text.to_string(), &DebugConfigured, Some("Workspace"))
+                    .tooltip_with_action(text.to_string(), &DebugConfigured, Some(&self.key_context()))
                     .on_click(cx.listener(|t, _, w, cx| t.run_selected(true, w, cx))),
             );
         }
@@ -122,11 +131,12 @@ impl Workspace {
             (Some(d), None) => format!("{}   {}", l.pick("JVM을 기다립니다", "Waiting for the JVM"), d.title),
         };
         let is_stopped = stopped.is_some();
+        let context = self.key_context();
         let step = |id: &'static str, name: &'static str, tip: &str, action: &dyn Action| {
             Button::new(id).ghost().xsmall().icon(icon(name)).disabled(!is_stopped).tooltip_with_action(
                 tip.to_string(),
                 action,
-                Some("Stopped"),
+                Some(&context),
             )
         };
         let own = self.debug.as_ref().is_some_and(|d| d.job.is_some());

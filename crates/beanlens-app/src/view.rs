@@ -27,12 +27,7 @@ impl Render for Workspace {
             g.into_any_element()
         };
         v_flex()
-            .key_context(match (self.keys, self.debug.as_ref().is_some_and(|d| d.stop.is_some())) {
-                (Keys::IntelliJ, false) => "Workspace IdeaKeys",
-                (Keys::IntelliJ, true) => "Workspace IdeaKeys Stopped",
-                (Keys::Eclipse, false) => "Workspace EclipseKeys",
-                (Keys::Eclipse, true) => "Workspace EclipseKeys Stopped",
-            })
+            .key_context(self.key_context().as_str())
             .track_focus(&self.focus)
             .size_full()
             .bg(cx.theme().background)
@@ -53,6 +48,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::quit))
             .on_action(cx.listener(|t, _: &RunConfigured, w, cx| t.run_selected(false, w, cx)))
             .on_action(cx.listener(|t, _: &DebugConfigured, w, cx| t.run_selected(true, w, cx)))
+            .on_action(cx.listener(Self::stop_selected))
+            .on_action(cx.listener(|t, _: &TidyChanged, w, cx| t.tidy(false, w, cx)))
             .on_action(cx.listener(Self::toggle_at_cursor))
             .on_action(cx.listener(|t, _: &Continue, _, cx| t.debug_step(debug::CONTINUE, cx)))
             .on_action(cx.listener(|t, _: &StepOver, _, cx| t.debug_step(debug::OVER, cx)))
@@ -205,9 +202,21 @@ impl Workspace {
                     .item(item("한국어", l == Lang::Ko, |s| s.lang = Some("ko".into())))
                     .item(item("English", l == Lang::En, |s| s.lang = Some("en".into())))
                     .separator()
-                    .label(l.pick("디버깅 단축키", "Debugging shortcuts"))
+                    .label(l.pick("단축키", "Shortcuts"))
                     .item(item("IntelliJ", this.keys == Keys::IntelliJ, |s| s.keys = Some(Keys::IntelliJ)))
                     .item(item("Eclipse", this.keys == Keys::Eclipse, |s| s.keys = Some(Keys::Eclipse)))
+                    .when_some(s.imported.as_ref(), |m, i| {
+                        let name = format!("{} ({})", i.name, l.pick("가져옴", "imported"));
+                        m.item(item(&name, this.keys == Keys::Imported, |s| s.keys = Some(Keys::Imported)))
+                    })
+                    .item(PopupMenuItem::new(l.pick("내 IntelliJ에서 가져오기", "Import from my IntelliJ")).on_click({
+                        let view = view.clone();
+                        move |_, w, cx| view.update(cx, |t, cx| t.import_intellij(w, cx))
+                    }))
+                    .item(PopupMenuItem::new(l.pick("내 Eclipse에서 가져오기", "Import from my Eclipse")).on_click({
+                        let view = view.clone();
+                        move |_, w, cx| view.update(cx, |t, cx| t.import_eclipse(w, cx))
+                    }))
                     .separator()
                     .label(l.pick("에이전트 메모리 예산(전체)", "Agent memory budget (total)"))
                     .item(item(l.pick("제한 없음", "No limit"), s.memory_budget_mb.is_none(), |s| {
@@ -316,7 +325,7 @@ impl Workspace {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
         let Some(c) = self.active.map(|a| &self.codes[a]) else {
-            let m = self.notice.clone().unwrap_or_else(|| {
+            let m = self.notice.clone().or_else(|| self.hint.clone()).unwrap_or_else(|| {
                 self.t("왼쪽에서 API나 메서드를 고르면 소스를 보여줍니다", "Pick an API or method on the left").into()
             });
             let empty = v_flex().size_full().items_center().justify_center().p_6().text_color(muted).child(m);
@@ -365,7 +374,7 @@ impl Workspace {
                         )
                     })
                     .when(!removed && !c.readonly, |d| {
-                        d.child(
+                        d.child(self.tidy_menu(&c.path, cx)).child(
                             Button::new("save")
                                 .xsmall()
                                 .outline()
@@ -439,6 +448,7 @@ impl Workspace {
             .size_full()
             .child(head)
             .when_some(self.notice.clone(), |d, n| d.child(banner(n, cx.theme().danger)))
+            .when_some(self.hint.clone(), |d, n| d.child(banner(n, cx.theme().info)))
             .when(removed, |d| {
                 d.child(banner(
                     self.t(
@@ -506,6 +516,37 @@ impl Workspace {
             .child(div().flex_1().min_h_0().child(body))
             .into_any_element();
         self.with_debug(source, cx)
+    }
+
+    fn tidy_menu(&self, path: &str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (view, l, path) = (cx.entity(), self.lang, path.to_string());
+        Button::new("tidy")
+            .xsmall()
+            .outline()
+            .label(l.pick("정리", "Tidy"))
+            .icon(IconName::ChevronDown)
+            .tooltip_with_action(
+                l.pick("바뀐 줄 정리", "Tidy changed lines").to_string(),
+                &TidyChanged,
+                Some(&self.key_context()),
+            )
+            .dropdown_menu(move |menu, _, cx| {
+                // 메뉴를 열 때만 빌드 파일을 읽는다.
+                let formatter = view.read(cx).root.as_ref().and_then(|r| tidy::project_formatter(r, &path));
+                let on = |whole: bool| {
+                    let view = view.clone();
+                    move |_: &ClickEvent, w: &mut Window, cx: &mut App| view.update(cx, |t, cx| t.tidy(whole, w, cx))
+                };
+                let menu = menu
+                    .item(PopupMenuItem::new(l.pick("바뀐 줄만", "Changed lines only")).on_click(on(false)))
+                    .item(PopupMenuItem::new(l.pick("파일 전체", "Whole file")).on_click(on(true)));
+                let Some(c) = formatter else { return menu };
+                let view = view.clone();
+                menu.separator().label(l.pick("프로젝트의 포맷터", "Project formatter")).item(
+                    PopupMenuItem::new(format!("{} {}", c.name, l.pick("실행", "")).trim().to_string())
+                        .on_click(move |_, w, cx| view.update(cx, |t, cx| t.run_config(c.clone(), false, w, cx))),
+                )
+            })
     }
 
     /// 소스 아래에 디버깅 줄을, 멈췄으면 스택과 변수까지 붙인다.

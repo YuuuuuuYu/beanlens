@@ -1,5 +1,6 @@
 //! 사용자 설정. 프로젝트 폴더가 아니라 사용자 폴더에 저장한다.
 
+use beanlens_core::keymap::Imported;
 use beanlens_core::text::Lang;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -23,13 +24,15 @@ pub enum Look {
     Dark,
 }
 
-/// 디버깅 단축키
+/// 단축키
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Keys {
     #[default]
     IntelliJ,
     Eclipse,
+    /// 쓰던 IDE에서 가져온 것
+    Imported,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -51,6 +54,7 @@ pub struct Settings {
     pub recent: Vec<PathBuf>,
     /// 고르지 않았으면 프로젝트에 있는 IDE 설정을 보고 정한다
     pub keys: Option<Keys>,
+    pub imported: Option<Imported>,
     /// 프로젝트마다 고른 실행 구성
     pub run: HashMap<PathBuf, String>,
 }
@@ -68,6 +72,7 @@ impl Default for Settings {
             agent_command: String::new(),
             recent: vec![],
             keys: None,
+            imported: None,
             run: HashMap::new(),
         }
     }

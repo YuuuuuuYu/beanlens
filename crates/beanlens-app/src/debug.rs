@@ -219,6 +219,10 @@ impl Workspace {
         if self.config_job().is_some() {
             return;
         }
+        self.run_config(c, debug, window, cx);
+    }
+
+    pub(super) fn run_config(&mut self, c: RunConfig, debug: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(m) = self.model.clone() else { return };
         let mut port = None;
         let mut prepared = None;
@@ -262,6 +266,14 @@ impl Workspace {
         }
         if let Some((d, rx)) = prepared {
             self.begin(d, rx, Some(id), c.name.clone(), window, cx);
+        }
+    }
+
+    pub(super) fn stop_selected(&mut self, _: &StopConfigured, window: &mut Window, cx: &mut Context<Self>) {
+        if self.debug.is_some() {
+            self.stop_debug(window, cx);
+        } else if let Some(id) = self.config_job() {
+            self.close_job(id, window, cx);
         }
     }
 
