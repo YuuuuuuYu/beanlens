@@ -4,9 +4,9 @@
 
 mod util;
 
+use beanlens_core::{http, index::Index, project::Project, text::Lang};
 use beanlens_debug::*;
 use beanlens_run::{End, JobState};
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use util::*;
@@ -63,16 +63,15 @@ fn app(root: &Path) {
         .unwrap()
         .parse()
         .unwrap();
-    let http = std::thread::spawn(move || {
-        let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        c.write_all(
-            b"POST /orders?product=mouse HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-        )
-        .unwrap();
-        let mut r = String::new();
-        let _ = c.read_to_string(&mut r);
-        r
-    });
+    // 코드에서 만든 요청 초안을 그대로 보낸다. 포트만 이번에 뜬 것으로 바꾼다.
+    let p = Project::open(root).unwrap();
+    let ix = Index::build(&p);
+    let entry = ix.entries.iter().find(|e| e.label == "POST /orders").unwrap();
+    let draft = http::draft(Lang::En, &p, &ix, entry, None);
+    assert_eq!(draft, "POST http://localhost:8080/orders?product=\n");
+    let text = draft.replace(":8080", &format!(":{port}")).replace("product=", "product=마우스 mouse");
+    let (tx, answer) = std::sync::mpsc::channel();
+    let _sending = http::send(&http::parse(&text).unwrap(), move |r| drop(tx.send(r))).unwrap();
 
     let stop = s.stop();
     assert_eq!((stop.frames[0].class.as_str(), stop.breakpoints.as_slice()), ("OrderController", &[2][..]));
@@ -97,7 +96,7 @@ fn app(root: &Path) {
     assert_eq!(stop.breakpoints, [3]);
     let v = s.locals(0);
     let found = get(&v, "found");
-    assert!(found.value.text.contains("product=\"mouse\""), "{:?}", found.value);
+    assert!(found.value.text.contains("product=\"마우스 mouse\""), "{:?}", found.value);
     let before = s.text().matches("select").count();
     let fields = s.inside(found);
     let member = get(&fields, "member");
@@ -116,8 +115,8 @@ fn app(root: &Path) {
     }
     assert_eq!(stop.frames[0].line, Some(after));
     s.d.send(Command::Continue);
-    let answer = http.join().unwrap();
-    assert!(answer.contains("안녕 1"), "{answer}");
+    let answer = answer.recv_timeout(LIMIT).unwrap().unwrap();
+    assert_eq!((answer.status, answer.text().as_deref()), (200, Some("안녕 1")));
 
     let job = s.job;
     s.sup.stop(job);
