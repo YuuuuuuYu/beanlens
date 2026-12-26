@@ -10,3 +10,4 @@ pub mod review;
 pub mod run;
 pub mod style;
 pub mod text;
+pub mod tidy;

@@ -1,9 +1,11 @@
 use beanlens_core::flow::{FlowNode, flow};
+use beanlens_core::git::{self, FileStatus};
 use beanlens_core::index::{BeanKind, EntryKind, Index, Target};
 use beanlens_core::project::{FileData, Project};
 use beanlens_core::review::{ChangeKind, Review, Status, review};
 use beanlens_core::run::{self, RunKind};
 use beanlens_core::text::{self, Lang};
+use beanlens_core::tidy::{self, Failed};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -23,6 +25,9 @@ beanlens - Spring 프로젝트를 실행하지 않고 읽어서 구조와 변경
                          beanlens flow OrderService.create
   table [이름]       테이블을 쓰는 쿼리와 그 쿼리에 닿는 API
   runs               IntelliJ·Eclipse 실행 구성과, 실행할 때 쓰는 명령
+  tidy [파일...]     바뀐 줄의 들여쓰기와 import 순서가 프로젝트 설정에 맞는지 확인
+    --write          맞게 고쳐서 저장
+    --all            바뀐 줄이 아니라 파일 전체
 
   -C <폴더>          프로젝트 폴더 (기본: 현재 폴더)
   -h, --help         도움말
@@ -46,6 +51,9 @@ Usage: beanlens <command> [args] [-C <project dir>]
                           beanlens flow OrderService.create
   table [name]       queries that use a table and the APIs that reach them
   runs               IntelliJ/Eclipse run configurations and the commands they become
+  tidy [file...]     check indentation and import order of changed lines against project settings
+    --write          fix them in place
+    --all            whole files instead of changed lines
 
   -C <dir>           project directory (default: current)
   -h, --help         help
@@ -73,13 +81,15 @@ fn run(l: Lang, out: &mut String) -> Result<ExitCode, String> {
     let mut args: Vec<String> = vec![];
     let mut dir = PathBuf::from(".");
     let mut base = "HEAD".to_string();
-    let mut json = false;
+    let (mut json, mut write, mut all) = (false, false, false);
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
             "-C" => dir = it.next().ok_or(l.pick("-C 뒤에 폴더를 적어 주세요", "-C needs a directory"))?.into(),
             "--base" => base = it.next().ok_or(l.pick("--base 뒤에 기준을 적어 주세요", "--base needs a revision"))?,
             "--json" => json = true,
+            "--write" => write = true,
+            "--all" => all = true,
             "-h" | "--help" => {
                 out.push_str(l.pick(HELP_KO, HELP_EN));
                 return Ok(ExitCode::SUCCESS);
@@ -95,12 +105,15 @@ fn run(l: Lang, out: &mut String) -> Result<ExitCode, String> {
         out.push_str(l.pick(HELP_KO, HELP_EN));
         return Ok(ExitCode::SUCCESS);
     };
-    if !matches!(cmd.as_str(), "review" | "scan" | "api" | "flow" | "table" | "runs") {
+    if !matches!(cmd.as_str(), "review" | "scan" | "api" | "flow" | "table" | "runs" | "tidy") {
         return Err(format!("{}: {cmd} (beanlens --help)", l.pick("모르는 명령입니다", "unknown command")));
     }
     let p = Project::open(&dir).map_err(|e| {
         format!("{}: {} ({e})", dir.display(), l.pick("폴더를 열 수 없습니다", "cannot open directory"))
     })?;
+    if cmd == "tidy" {
+        return tidy_files(l, &p, &args[1..], &base, write, all, out);
+    }
     let ix = Index::build(&p);
     let arg = args.get(1..).unwrap_or_default().join(" ");
     match cmd.as_str() {
@@ -120,6 +133,58 @@ fn run(l: Lang, out: &mut String) -> Result<ExitCode, String> {
         _ => table(l, &ix, &arg, out),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// 고칠 것이 남아 있으면 1로 끝난다. 에이전트나 CI에서 확인하는 데 쓴다.
+fn tidy_files(
+    l: Lang,
+    p: &Project,
+    only: &[String],
+    base: &str,
+    write: bool,
+    all: bool,
+    out: &mut String,
+) -> Result<ExitCode, String> {
+    let source = |f: &str| f.ends_with(".java") || f.ends_with(".kt");
+    let wanted = |f: &str| source(f) && (only.is_empty() || only.iter().any(|o| o.trim_start_matches("./") == f));
+    let mut files: Vec<String> = vec![];
+    let mut old = Default::default();
+    if all {
+        files.extend(p.files.iter().map(|f| f.path.clone()).filter(|f| wanted(f)));
+    } else {
+        let b = git::base(&p.root, base)?;
+        let changed = git::changed(&p.root, &b)?;
+        files
+            .extend(changed.into_iter().filter(|c| c.status != FileStatus::Deleted && wanted(&c.path)).map(|c| c.path));
+        old = git::contents(&p.root, &b, &files)?;
+    }
+    let mut left = false;
+    for f in &files {
+        let full = p.root.join(f);
+        // UTF-8이 아닌 파일을 다시 쓰면 원본이 깨진다.
+        let Ok(src) = std::fs::read_to_string(&full) else { continue };
+        let rows = (!all).then(|| tidy::changed_rows(old.get(f).map(String::as_str).unwrap_or(""), &src));
+        match tidy::file(&p.root, f, &src, rows.as_deref()) {
+            Ok(new) if new == src => {}
+            Ok(new) => {
+                let n: u32 = tidy::changed_rows(&src, &new).iter().map(|r| r.end() - r.start() + 1).sum();
+                out.push_str(&format!("{f}: {n} {}\n", l.pick("줄", "lines")));
+                if write {
+                    std::fs::write(&full, new).map_err(|e| format!("{f}: {e}"))?;
+                } else {
+                    left = true;
+                }
+            }
+            Err(Failed::Syntax) => out.push_str(&format!(
+                "{f}: {}\n",
+                l.pick("구문을 다 읽지 못해 건너뜀", "skipped, could not parse all of it")
+            )),
+            Err(Failed::Changed) => {
+                out.push_str(&format!("{f}: {}\n", l.pick("안전하지 않아 건너뜀", "skipped, not safe")))
+            }
+        }
+    }
+    Ok(if left { ExitCode::from(1) } else { ExitCode::SUCCESS })
 }
 
 /// 실행하지 않고 보여주기만 한다.
