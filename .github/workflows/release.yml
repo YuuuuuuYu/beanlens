@@ -130,6 +130,9 @@ jobs:
           BEANLENS_NO_LAUNCH: 1
         run: |
           set -euo pipefail
+          # 앞에서 띄운 것이 남아 있으면 설치 스크립트가 멈춘다.
+          pkill -x beanlens-app || true
+          sleep 2
           export BEANLENS_FILE=$(ls "$PWD"/dist/*.dmg "$PWD"/dist/*.tar.gz 2>/dev/null | head -1)
           sh install.sh && sh install.sh
           case "${{ runner.os }}" in
