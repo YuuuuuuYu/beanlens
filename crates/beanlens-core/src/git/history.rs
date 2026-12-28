@@ -7,6 +7,30 @@ use std::path::Path;
 /// 이보다 큰 변경은 앞부분만 보여준다. 화면이 멈추지 않게 한다.
 const MAX_PATCH: usize = 3 * 1024 * 1024;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ref {
+    Local(String),
+    Remote(String),
+    Tag(String),
+}
+
+impl Ref {
+    pub fn name(&self) -> &str {
+        let (Ref::Local(n) | Ref::Remote(n) | Ref::Tag(n)) = self;
+        n
+    }
+
+    /// `HEAD -> refs/heads/main`, `tag: refs/tags/v1`, `refs/remotes/origin/main`
+    fn parse(s: &str) -> Option<Self> {
+        let s = s.trim_start_matches("HEAD -> ").trim_start_matches("tag: ");
+        let under = |p: &str| s.strip_prefix(p).map(str::to_string);
+        under("refs/heads/")
+            .map(Ref::Local)
+            .or_else(|| under("refs/tags/").map(Ref::Tag))
+            .or_else(|| under("refs/remotes/").filter(|r| !r.ends_with("/HEAD")).map(Ref::Remote))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Commit {
     pub id: String,
@@ -17,7 +41,7 @@ pub struct Commit {
     /// 이 컴퓨터의 시간대로 쓴 `2026-12-28 13:39`
     pub date: String,
     /// 이 커밋을 가리키는 브랜치와 태그
-    pub refs: Vec<String>,
+    pub refs: Vec<Ref>,
     pub subject: String,
     /// 파일 히스토리에서, 그때의 경로. 이름이 바뀌었으면 지금과 다르다
     pub path: Option<String>,
@@ -57,7 +81,7 @@ const FORMAT: &str = "--format=%x1e%H%x1f%P%x1f%an%x1f%at%x1f%ad%x1f%D%x1f%s";
 
 pub fn log(root: &Path, scope: &Scope, count: usize) -> Result<Vec<Commit>, String> {
     let n = format!("-n{count}");
-    let mut a = vec!["log", &n, FORMAT, "--date=format-local:%Y-%m-%d %H:%M", "--no-color"];
+    let mut a = vec!["log", &n, FORMAT, "--date=format-local:%Y-%m-%d %H:%M", "--no-color", "--decorate=full"];
     let range = scope.lines.zip(scope.path.as_ref()).map(|((s, e), p)| format!("-L{s},{e}:{p}"));
     let file = scope.path.as_ref().filter(|p| !p.ends_with('/'));
     match (&range, file) {
@@ -104,11 +128,7 @@ fn parse_log(out: &str) -> Vec<Commit> {
                 author: next(),
                 time: next().parse().unwrap_or(0),
                 date: next(),
-                refs: next()
-                    .split(", ")
-                    .map(|r| r.trim_start_matches("HEAD -> ").trim_start_matches("tag: ").to_string())
-                    .filter(|r| !r.is_empty() && r != "HEAD" && !r.ends_with("/HEAD"))
-                    .collect(),
+                refs: next().split(", ").filter_map(Ref::parse).collect(),
                 subject: next(),
                 path: path.map(str::to_string),
             })
@@ -140,7 +160,17 @@ pub fn body(root: &Path, id: &str) -> String {
 pub fn find(root: &Path, rev: &str) -> Option<Commit> {
     let out = run(
         root,
-        &["log", "-n1", FORMAT, "--date=format-local:%Y-%m-%d %H:%M", "--no-color", "--end-of-options", rev, "--"],
+        &[
+            "log",
+            "-n1",
+            FORMAT,
+            "--date=format-local:%Y-%m-%d %H:%M",
+            "--no-color",
+            "--decorate=full",
+            "--end-of-options",
+            rev,
+            "--",
+        ],
     );
     parse_log(&String::from_utf8_lossy(&out.ok()?)).into_iter().next()
 }
@@ -221,7 +251,7 @@ impl Blame {
 
 /// 디스크에 있는 파일의 줄마다 마지막 커밋
 pub fn blame(root: &Path, path: &str) -> Result<Blame, String> {
-    let out = run(root, &["blame", "--porcelain", "--", path])?;
+    let out = run(root, &["blame", "--no-textconv", "--porcelain", "--", path])?;
     Ok(parse_blame(&String::from_utf8_lossy(&out)))
 }
 

@@ -20,7 +20,9 @@ Instead of a list of changed files, it shows which API goes through which servic
 - **Java and Kotlin**, Gradle and Maven, multi-module. Projects are read without building or running them.
 - **Debugger**: set breakpoints in the source and step through. The stack shows controller → service → repository and folds proxies and libraries. Looking at a variable never calls a method, so it never triggers lazy loading.
 - **Run configurations**: reads Spring Boot, Application, Gradle, Maven, JUnit and Remote configurations from IntelliJ (`.idea`, `.run`) and Eclipse (`.launch`, workspace). Without any, it finds `@SpringBootApplication` and runs that.
-- **Finds the right JDK**: looks up installed JDKs, including the ones IntelliJ downloaded, and runs with the one that fits the project's Java and Gradle versions. No `JAVA_HOME` needed.
+- **Imports IDE settings**: if the project was used in IntelliJ or Eclipse, it lists the Java, run configurations, Gradle and Maven settings, encoding and shortcuts found there, and applies only what you pick.
+- **Git**: history of commits, files, folders and methods, comparing commits and branches, the last commit of each line, committing selected files, push and pull, switching branches, stash.
+- **Finds the right JDK**: looks up installed JDKs, including the ones registered in IntelliJ or Eclipse and ones unpacked onto a drive, and runs with the one that fits the project's Java and Gradle versions. No `JAVA_HOME` needed.
 - **Says why a run failed**: picks the reason out of the output, and jumps to the line of a compile error.
 - **Format**: a button appears only when lines an agent changed differ from your project's indentation or import order (`.editorconfig`, IntelliJ, Eclipse settings). It fixes just those lines. Spotless or ktlint from the build can be run too.
 - **Saves by itself**: like IntelliJ, when you pause, switch file or window, or run. A file an agent changed in the meantime is never overwritten; you are asked.
@@ -37,7 +39,8 @@ Instead of a list of changed files, it shows which API goes through which servic
 - Every rule of the IntelliJ/Eclipse formatters. Tidy fixes indentation and import order, and never splits or joins lines.
 - Sending files in API calls.
 - No completion or type checking. The editor is for reading and small edits.
-- Renamed files show up as removed and added.
+- In the Changes tab, renamed files show up as removed and added. History and commit comparisons show the rename.
+- Resolving git conflicts in the UI. Use the terminal or an agent.
 - WebFlux functional routes (`router { … }`) are not recognised as APIs.
 
 The analysis is static, so it cannot see reflection, `getBean`, or SQL built at runtime. Uncertain links are marked with `?`.
@@ -71,7 +74,7 @@ Get the file for your system from [Releases](https://github.com/YuuuuuuYu/beanle
 | Windows | `…-windows-x64.zip` | unzip, run `beanlens-app.exe` |
 | Linux | `…-linux-x64.tar.gz` | unpack, run `./beanlens-app` (needs a Vulkan driver) |
 
-macOS blocks the first launch because the app is not notarized: open it once, then choose **Open Anyway** in System Settings → Privacy & Security. Windows may show a SmartScreen warning: **More info → Run anyway**.
+macOS blocks the first launch because the app is not notarized: open it once, then choose **Open Anyway** in System Settings → Privacy & Security. On Windows, right-click the zip **before unpacking it**, open Properties and tick **Unblock**, and no warning appears. If you already unpacked it, choose **More info → Run anyway** once.
 
 The command line tool `beanlens` is in the zip and tar.gz; on macOS it is at `beanlens.app/Contents/MacOS/beanlens`.
 
@@ -113,6 +116,41 @@ beanlens-app ~/work/my-spring-project
 
 Icons on the left say what something is (controller, service, repository, query). Labels on the right say how it changed (added, changed, removed, affected). The ⓘ above the list explains them.
 
+In the Files tab, folders alternate between yellow and blue by depth, and a line in the same color runs to the end of each folder.
+
+### Opening a project for the first time: importing IDE settings
+
+![the import window](docs/images/import.png)
+
+If the project has `.idea`, `.classpath` or `.settings`, or an Eclipse workspace that imported it is found, you are asked once. To do it again, pick **Import IDE settings** under Settings (the gear). The IDE's own files are only read.
+
+| What | IntelliJ | Eclipse |
+|---|---|---|
+| Java | project JDK, Gradle JVM | JRE in `.classpath`, JREs registered in the workspace |
+| Run configurations | `.idea`, `.run` | `.launch`, workspace |
+| Gradle | installation, user home, offline, VM options | Buildship settings |
+| Maven | `settings.xml`, repository, profiles, offline | m2e settings |
+| Encoding | project or source folder encoding | same |
+| Shortcuts | including keys you changed | same |
+
+Sources saved as EUC-KR (MS949) are read as they are, and saved back in the same encoding.
+
+### History and comparing
+
+![history](docs/images/history.png)
+
+Click a commit in the **History** tab to see what it changed. Click the branch name at the top to commit, push, pull or switch branches.
+
+| To see | Do |
+|---|---|
+| history of a file, folder or method | right-click it in the list |
+| a branch or commit against the current code | the branch menu, or right-click the commit |
+| two commits against each other | right-click one and **Pick for comparison**, then right-click the other |
+| who changed this line, and why | put the cursor on it and look below the source |
+| before and after next to each other | **Side by side** in the comparison |
+
+Commit, push and pull run in the terminal as they are, so you see the output of hooks and login prompts. There is no button to force-push or to delete commits.
+
 ### Running and debugging
 
 ![stopped at a breakpoint](docs/images/debug.png)
@@ -128,7 +166,7 @@ Pick a run configuration at the top and press **Run** or **Debug**. Click left o
 | step into / out | F7 / shift-F8 | F5 / F7 |
 | format changed lines | ctrl-alt-L | ctrl-shift-F |
 
-The JDK is chosen in this order: the one IntelliJ uses for the project, the version in the build file, `JAVA_HOME`. Pick another under **JDK** in the run configuration menu.
+The JDK is chosen in this order: the one your IDE uses for the project, the version in the build file, `JAVA_HOME`. The bottom line shows which one and why; click it to change.
 
 Your project's own Gradle or Maven does the running, and build files are not modified. Values of environment variables in a configuration are never shown.
 
@@ -147,6 +185,7 @@ beanlens review --json               # for agents and CI
 beanlens flow 'POST /orders'         # from an API down to tables
 beanlens table orders                # APIs that reach this table
 beanlens runs                        # run configurations and the commands they become
+beanlens java                        # the Java in use and why, JDKs found, IDE settings that can be imported
 beanlens tidy                        # check changed lines against the project's style
 beanlens tidy --write                # fix them
 ```

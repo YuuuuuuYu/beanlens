@@ -3,6 +3,7 @@
 # The project is a stand-in: its gradlew.bat only leaves a note about how it was called.
 param([Parameter(Mandatory)][string]$App)
 $ErrorActionPreference = 'Stop'
+trap { Write-Host "::error title=Click test::$_"; exit 1 }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 Add-Type @'
 using System;
@@ -109,9 +110,6 @@ try {
     Find-Button 'Commit' | Out-Null
     Find-Button 'Cancel' | Out-Null
     Write-Host '::notice title=Click test::IntelliJ settings, Run, and the commit panel worked with a real mouse'
-} catch {
-    Write-Host "::error title=Click test::$_"
-    throw
 } finally {
     Stop-Process $p -Force -ErrorAction SilentlyContinue
     Remove-Item (Join-Path $env:APPDATA 'JetBrains\IntelliJIdea2026.1') -Recurse -Force -ErrorAction SilentlyContinue

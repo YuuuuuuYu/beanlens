@@ -177,11 +177,6 @@ impl Workspace {
                 .items_center()
                 .justify_center()
                 .bg(shade)
-                .on_key_down(cx.listener(|t, e: &KeyDownEvent, w, cx| {
-                    if e.keystroke.key == "escape" {
-                        t.close_sheet(w, cx);
-                    }
-                }))
                 .child(
                     v_flex()
                         .w(width)
@@ -512,11 +507,6 @@ impl Workspace {
         v_flex()
             .size_full()
             .bg(cx.theme().sidebar)
-            .on_key_down(cx.listener(|t, e: &KeyDownEvent, w, cx| {
-                if e.keystroke.key == "escape" {
-                    t.close_sheet(w, cx);
-                }
-            }))
             .child(self.sheet_head("git-commit-horizontal", Tone::Blue, title, about, cx))
             .children(busy)
             .child(head)

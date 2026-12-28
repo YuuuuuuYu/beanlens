@@ -50,6 +50,7 @@ fn git(root: &Path) -> Command {
     let mut c = Command::new(program());
     c.current_dir(root)
         .args(["-c", "core.fsmonitor=false", "-c", "core.quotepath=false", "-c", "core.pager=cat"])
+        .args(["-c", "log.showSignature=false"])
         .args(["-c", if cfg!(windows) { "core.hooksPath=NUL" } else { "core.hooksPath=/dev/null" }])
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")

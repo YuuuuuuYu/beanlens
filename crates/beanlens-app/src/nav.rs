@@ -2,7 +2,7 @@
 
 use beanlens_core::flow::{FlowNode, flow, reaching};
 use beanlens_core::git::FileStatus;
-use beanlens_core::git::history::{Commit, FileChange};
+use beanlens_core::git::history::{Commit, FileChange, Ref};
 use beanlens_core::index::{BeanKind, EntryKind, Index, Query, Target};
 use beanlens_core::project::Project;
 use beanlens_core::review::{ChangeKind, Review, Status};
@@ -79,7 +79,7 @@ pub struct Node {
     pub note: String,
     pub status: Option<Status>,
     /// 이 커밋을 가리키는 브랜치와 태그
-    pub refs: Vec<String>,
+    pub refs: Vec<Ref>,
     /// 아직 올리지 않은 커밋
     pub unpushed: bool,
     /// 확정할 수 없는 연결

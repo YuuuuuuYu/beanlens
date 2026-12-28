@@ -2,6 +2,19 @@
 # starts it, and removes it again.
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
+$log = @()
+# Shows the reason on the run's summary page, where it can be read without opening the log.
+trap {
+    Write-Host "::error title=Store package::$_ %0A$(($log | Select-Object -Last 12) -join '%0A')"
+    exit 1
+}
+function Run([string]$exe) {
+    # Windows PowerShell treats anything a program writes to stderr as an error.
+    $ErrorActionPreference = 'Continue'
+    $script:log = @(& $exe @args 2>&1 | ForEach-Object { "$_" })
+    $script:log | Write-Host
+    if ($LASTEXITCODE) { throw "$(Split-Path $exe -Leaf) $($args[0]) failed with $LASTEXITCODE" }
+}
 $zip = Get-ChildItem dist/beanlens-*-windows-x64.zip | Select-Object -First 1
 $version = [regex]::Match($zip.Name, 'v(\d+\.\d+\.\d+)').Groups[1].Value
 if (-not $version) { throw "no version in $($zip.Name)" }
@@ -21,14 +34,10 @@ $xml = $xml.Replace('@PUBLISHER@', $env:STORE_PUBLISHER).Replace('@VERSION@', $v
 $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\makeappx.exe" | Sort-Object FullName | Select-Object -Last 1
 $bin = $sdk.DirectoryName
 # The resource index lets Windows pick the right icon size.
-Push-Location $root
-& "$bin\makepri.exe" createconfig /cf (Join-Path $work 'pri.xml') /dq ko-KR /o | Out-Null
-& "$bin\makepri.exe" new /pr $root /cf (Join-Path $work 'pri.xml') /of (Join-Path $root 'resources.pri') /o | Out-Null
-Pop-Location
-if ($LASTEXITCODE) { throw 'makepri failed' }
+Run "$bin\makepri.exe" createconfig /cf "$work\pri.xml" /dq ko-KR /o
+Run "$bin\makepri.exe" new /pr $root /cf "$work\pri.xml" /of "$root\resources.pri" /mn "$root\AppxManifest.xml" /o
 $out = Join-Path (Resolve-Path store) "beanlens-v$version-store.msix"
-& "$bin\makeappx.exe" pack /d $root /p $out /o
-if ($LASTEXITCODE) { throw 'makeappx failed' }
+Run "$bin\makeappx.exe" pack /d $root /p $out /o
 
 # The Store signs the real one. A throwaway certificate is enough to see that it installs and starts.
 $test = Join-Path $work 'test.msix'
@@ -39,8 +48,7 @@ $pub = Join-Path $work 'test.cer'
 Export-Certificate $cert -FilePath $pub | Out-Null
 Import-Certificate $pub -CertStoreLocation 'Cert:\LocalMachine\TrustedPeople' | Out-Null
 try {
-    & "$bin\signtool.exe" sign /fd SHA256 /sha1 $cert.Thumbprint $test
-    if ($LASTEXITCODE) { throw 'signtool failed' }
+    Run "$bin\signtool.exe" sign /fd SHA256 /sha1 $cert.Thumbprint $test
     Add-AppxPackage $test
     $app = Get-AppxPackage $env:STORE_NAME
     if (-not $app) { throw 'the package is not installed' }
@@ -52,9 +60,6 @@ try {
     $p | Stop-Process -Force
     Remove-AppxPackage $app.PackageFullName
     Write-Host "::notice title=Store package::$($app.PackageFullName) installed and started"
-} catch {
-    Write-Host "::error title=Store package::$_"
-    throw
 } finally {
     Get-ChildItem Cert:\LocalMachine\TrustedPeople, Cert:\CurrentUser\My | Where-Object Thumbprint -eq $cert.Thumbprint | Remove-Item
 }

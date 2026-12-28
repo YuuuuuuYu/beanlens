@@ -563,21 +563,50 @@ impl Workspace {
         }
     }
 
-    /// 지난 커밋을 옮겨 오거나 거꾸로 되돌리는 커밋을 만든다.
+    /// 지난 커밋을 옮겨 오거나 거꾸로 되돌리는 커밋을 만든다. 커밋이 하나 생기므로 먼저 묻는다.
     pub(super) fn apply_commit(&mut self, c: &Commit, undo: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.autosave(cx);
         let Some(root) = self.root.clone() else { return };
-        let (title, step, done) = if undo {
-            (self.t("커밋 되돌리기", "Revert"), work::revert(&c.id), self.t("되돌리는 커밋을 만들었습니다", "Reverted"))
+        let l = self.lang;
+        let branch = self.repo().and_then(|s| s.branch.clone()).unwrap_or_else(|| "HEAD".into());
+        let (title, step, done, ask) = if undo {
+            (
+                l.pick("커밋 되돌리기", "Revert"),
+                work::revert(&c.id),
+                l.pick("되돌리는 커밋을 만들었습니다", "Reverted"),
+                match l {
+                    Lang::Ko => format!("{branch}에 이 커밋을 되돌리는 새 커밋을 만들까요?"),
+                    Lang::En => format!("Create a commit on {branch} that undoes this one?"),
+                },
+            )
         } else {
             (
-                self.t("커밋 가져오기", "Cherry-pick"),
+                l.pick("커밋 가져오기", "Cherry-pick"),
                 work::pick(&c.id),
-                self.t("이 브랜치로 가져왔습니다", "Cherry-picked"),
+                l.pick("이 브랜치로 가져왔습니다", "Cherry-picked"),
+                match l {
+                    Lang::Ko => format!("이 커밋을 {branch}로 가져올까요?"),
+                    Lang::En => format!("Cherry-pick this commit onto {branch}?"),
+                },
             )
         };
         let done = format!("{done}: {}", c.subject);
-        self.run_git(title.into(), root, vec![step], done, window, cx);
+        let detail = format!("{}  {}", c.short(), c.subject);
+        let answer = window.prompt(
+            PromptLevel::Info,
+            &ask,
+            Some(&detail),
+            &[l.pick("커밋 만들기", "Create the commit"), l.pick("취소", "Cancel")],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.run_git(title.into(), root, vec![step], done, window, cx);
+                });
+            }
+        })
+        .detach();
     }
 
     /// 화면을 막지 않고 한 가지 일을 한 뒤 결과를 알린다.

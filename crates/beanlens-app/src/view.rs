@@ -35,6 +35,11 @@ impl Render for Workspace {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .text_size(px(13.))
+            .on_key_down(cx.listener(|t, e: &KeyDownEvent, w, cx| {
+                if e.keystroke.key == "escape" && t.sheet.is_some() {
+                    t.close_sheet(w, cx);
+                }
+            }))
             .on_action(cx.listener(|t, _: &ShowSource, w, cx| t.set_layout(Layout::Source, w, cx)))
             .on_action(cx.listener(|t, _: &ShowCommand, w, cx| t.set_layout(Layout::Command, w, cx)))
             .on_action(cx.listener(|t, _: &ShowSplit, w, cx| t.set_layout(Layout::Split, w, cx)))
@@ -1623,6 +1628,17 @@ fn render_row(l: Lang, ix: usize, depth: usize, folder: bool, open: bool, row: O
     )
 }
 
+/// 내 브랜치, 원격 브랜치, 태그를 색으로 나눈다.
+pub(super) fn ref_chip(r: &git::history::Ref, cx: &App) -> Div {
+    use git::history::Ref;
+    let tone = match r {
+        Ref::Local(_) => Tone::Green,
+        Ref::Remote(_) => Tone::Gray,
+        Ref::Tag(_) => Tone::Violet,
+    };
+    look::chip(r.name().to_string(), tone, cx)
+}
+
 /// 히스토리의 커밋 한 줄: 브랜치 표, 제목, 만든 사람과 때
 fn commit_row(l: Lang, folder: bool, open: bool, r: Row, cx: &App) -> Div {
     let muted = cx.theme().muted_foreground;
@@ -1638,9 +1654,7 @@ fn commit_row(l: Lang, folder: bool, open: bool, r: Row, cx: &App) -> Div {
         .items_center()
         .child(chevron(folder, open, cx))
         .child(icon(picture).size(px(14.)).flex_none().text_color(tone.color(cx)))
-        .children(r.refs.iter().take(2).map(|n| {
-            look::chip(n.clone(), if n.contains('/') { Tone::Gray } else { Tone::Green }, cx).max_w(px(110.)).truncate()
-        }))
+        .children(r.refs.iter().take(2).map(|n| ref_chip(n, cx).max_w(px(110.)).truncate()))
         .child(div().flex_1().min_w_0().truncate().when(plain, |d| d.text_color(tone.color(cx))).child(r.label))
         .when(r.unpushed, |d| d.child(look::chip(l.pick("안 올림", "local"), Tone::Orange, cx)))
         .child(div().flex_none().max_w(px(150.)).truncate().text_size(px(11.5)).text_color(muted).child(r.note))

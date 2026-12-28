@@ -104,14 +104,22 @@ beanlens가 `127.0.0.1`의 빈 포트에서 기다리고 JVM이 접속해 온다
 
 제외: 식 평가, 조건부 중단점, 핫 스왑, 값 바꾸기.
 
-### 5.5.1 JDK 고르기 (`beanlens-core::run::jdk`)
+### 5.5.1 JDK 고르기 (`beanlens-core::run::jdk`, `run::java`)
 
 IntelliJ가 받은 JDK는 `~/.jdks`에만 있고 `JAVA_HOME`에도 `PATH`에도 없다. 그대로 래퍼를 부르면 "JAVA_HOME is not set"으로 끝난다.
 
-- 찾는 곳: `JAVA_HOME`과 `PATH`, IntelliJ에 등록된 JDK(`options/jdk.table.xml`), JDK를 흔히 두는 폴더(`~/.jdks`, SDKMAN, Gradle, mise, asdf, Homebrew, `Program Files` 등). 폴더와 `release` 파일만 읽고 아무것도 실행하지 않는다.
-- 필요한 버전: 빌드 파일의 toolchain·`sourceCompatibility`·`java.version`, 래퍼의 Gradle 버전이 허용하는 범위, Spring Boot 3 이상이면 17.
-- 고르는 순서: 사용자가 고른 것 → IntelliJ가 이 프로젝트에 쓰는 것 → 빌드 파일에 적힌 버전 → 지금 환경 → 가장 가까운 것. 맞는 것이 없으면 있는 것으로 해 보되 알린다.
-- 실행 버튼을 누르거나 JDK 메뉴를 열 때만 찾는다. 환경은 띄우는 프로세스에만 바꾼다.
+- 찾는 곳: `JAVA_HOME`과 `PATH`의 모든 자바, 이름에 JAVA나 JDK가 든 환경 변수, 모든 버전의 IntelliJ에 등록된 JDK(`options/jdk.table.xml`), Eclipse 작업 공간에 등록된 JRE, JDK를 흔히 두는 폴더(`~/.jdks`, SDKMAN, Gradle, mise, asdf, Homebrew, `Program Files` 등). Windows에서는 레지스트리와, 드라이브 바로 아래와 `dev`, `tools` 같은 폴더도 본다. 폴더와 `release` 파일만 읽고 아무것도 실행하지 않는다.
+- 필요한 버전은 차례로 본다: 빌드 파일(toolchain, `sourceCompatibility`, `java.version` 등) → `.java-version` 같은 도구 파일 → `.idea` → `.classpath`와 `.settings`. 빌드 파일에 변수로 적혀 있으면 `ext`, `gradle.properties`, `libs.versions.toml`, `buildSrc`, 부모 pom까지 따라간다. 래퍼의 Gradle 버전이 허용하는 범위와, Spring Boot 3 이상이면 17도 따진다.
+- 고르는 순서: 사용자가 고른 것 → IDE가 이 프로젝트에 쓰는 것 → `org.gradle.java.home` → 적힌 버전 → 지금 환경 → 가장 가까운 것. 맞는 것이 없으면 있는 것으로 해 보되 알린다.
+- Gradle은 IDE에만 등록된 JDK를 모른다. 툴체인이 다른 버전을 찾으면 고를 수 있게 `org.gradle.java.installations.paths`로 알려 준다. 다른 컴퓨터의 자리가 `org.gradle.java.home`으로 커밋되어 있으면 명령에서 덮는다.
+- 고른 것과 까닭을 아래쪽 줄에 늘 보인다. 환경은 띄우는 프로세스에만 바꾼다.
+
+### 5.5.1.1 IDE 설정 가져오기 (`beanlens-core::run::ide`)
+
+- 처음 연 프로젝트에 IDE의 흔적이 있으면 한 번 묻는다. 고르기 전에는 아무것도 바꾸지 않고, IDE의 파일은 읽기만 한다. 고른 것은 사용자 폴더의 설정에 프로젝트마다 적어 둔다.
+- 여러 프로젝트가 든 폴더나 모듈 폴더만 열어도 찾는다. Eclipse 작업 공간은 프로젝트와 다른 곳에 있을 수 있어, 흔한 자리와 Eclipse의 기록에서 찾은 다음 작업 공간의 `.location`에 이 프로젝트가 있는지 확인한다.
+- 빌드 도구 설정은 명령의 인자와 환경 변수로만 넘긴다(`--offline`, `-s`, `-P`, `GRADLE_USER_HOME` 등).
+- 인코딩: UTF-8로 읽히지 않는 파일은 IDE에 적힌 인코딩, 다음으로 EUC-KR로 읽는다. 다시 썼을 때 같은 바이트가 나올 때만 고칠 수 있게 하고, 같은 인코딩으로 저장한다. 그 인코딩에 없는 글자가 있으면 저장하지 않고 알린다. 빌드 파일에 인코딩이 없으면 컴파일할 때도 알려 준다.
 
 ### 5.5.2 실패한 까닭 (`beanlens-core::run::why`)
 
@@ -176,10 +184,19 @@ IntelliJ나 Eclipse의 포맷터를 똑같이 흉내 내지 않는다. 옵션이
 - 제목 줄에 놓는 단추는 반드시 `on_title_bar()` 안에 둔다. Windows는 제목 줄에서 누른 것을 창 옮기기로 가져가고, 뗀 것을 돌려주지 않는다.
 - 표시 언어는 한국어와 영어.
 
+### 6.1 git (`beanlens-core::git`)
+
+- 히스토리는 200개씩 읽는다. 커밋을 펼칠 때 그 커밋의 파일을, 고를 때 바뀐 내용을 읽는다. 모두 뒤에서 하고 화면을 막지 않는다. 바뀐 내용이 3MB를 넘으면 파일 경계에서 자르고 알린다.
+- 메서드의 히스토리는 `git log -L`을 쓴다. 지금 소스의 줄을 마지막 커밋의 줄로 바꿔서 묻는다.
+- 커밋, 올리기, 받기는 터미널에서 실행한다. 훅의 출력과 로그인 물음이 보이고, 실패하면 까닭이 그대로 남는다. 잘 끝나면 탭을 닫고 한 줄로 알린다.
+- 커밋은 고른 파일만 담는다(`git commit --only`). 따로 스테이징해 둔 것은 건드리지 않는다.
+- 받기는 내 커밋이 없을 때만 바로 된다. 갈라졌으면 사용자가 rebase나 merge를 고른다.
+- 파일 탭의 폴더는 깊이의 홀짝으로 색을 번갈아 쓴다. 노랑과 파랑 계열이라 색을 구분하기 어려운 사람에게도 다르게 보인다.
+
 ## 7. 안전
 
 - 프로젝트를 여는 것만으로 빌드 도구나 스크립트를 실행하지 않는다.
-- git을 부를 때 훅, fsmonitor, 외부 diff, textconv를 끈다.
+- 읽으려고 git을 부를 때는 훅, fsmonitor, 외부 diff, textconv, 서명 확인을 끈다. 사용자가 누른 커밋·올리기·받기·브랜치 전환만 사용자의 설정과 훅을 그대로 쓴다.
 - 가져온 실행 구성은 보여주기만 하고, 실행은 사용자가 직접 누른다.
 - 디버그 연결은 `127.0.0.1`에서만 기다린다. JVM이 보낸 길이와 개수는 믿지 않고 상한을 둔다.
 
@@ -193,5 +210,7 @@ IntelliJ나 Eclipse의 포맷터를 똑같이 흉내 내지 않는다. 옵션이
 | alacritty_terminal, portable-pty | 터미널 | Apache-2.0 / MIT |
 | sysinfo | 메모리·프로세스 확인 | MIT |
 | notify | 파일 변화 감지 | CC0-1.0 |
+| encoding_rs | UTF-8이 아닌 소스 읽고 쓰기 | Apache-2.0 / MIT, BSD-3-Clause |
+| windows-registry | Windows에서 설치된 JDK 찾기 | Apache-2.0 / MIT |
 
 Kotlin 문법은 `tree-sitter-kotlin-sg`를 쓴다. `-ng`와 비교해 읽지 못하는 파일이 적었고(1.7% 대 6.4%, Exposed 991개 파일), 화면 부품이 쓰는 것과 같다. 두 문법은 C 심볼 이름이 같아 함께 넣으면 안 된다.

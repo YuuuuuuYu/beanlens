@@ -1,6 +1,6 @@
 //! 히스토리와 커밋: 진짜 git 저장소를 만들어 확인한다.
 
-use beanlens_core::git::history::{self, Scope};
+use beanlens_core::git::history::{self, Ref, Scope};
 use beanlens_core::git::work::{self, CommitPlan, Pull};
 use beanlens_core::git::{FileStatus, changed};
 use std::path::{Path, PathBuf};
@@ -75,7 +75,7 @@ fn log_follows_files_and_lines() {
     assert_eq!(subjects(&all), ["b만 고침", "y를 고침", "이름 바꿈", "처음 | 넣음"]);
     assert_eq!(
         (all[0].id.as_str(), all[0].author.as_str(), all[0].refs.as_slice()),
-        (last.as_str(), "홍길동", &["main".to_string(), "v1".into()][..])
+        (last.as_str(), "홍길동", &[Ref::Local("main".into()), Ref::Tag("v1".into())][..])
     );
     assert_eq!(all[0].date.len(), "2026-12-28 13:39".len());
 

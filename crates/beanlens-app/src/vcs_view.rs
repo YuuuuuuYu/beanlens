@@ -298,7 +298,7 @@ impl Workspace {
                             .tooltip(l.pick("커밋 번호 복사", "Copy commit id").to_string())
                             .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(id.clone()))),
                     )
-                    .children(c.refs.iter().take(3).map(|r| look::chip(r.clone(), Tone::Green, cx)))
+                    .children(c.refs.iter().take(3).map(|r| view::ref_chip(r, cx)))
             }))
             .when(!p.body.is_empty(), |d| {
                 d.child(

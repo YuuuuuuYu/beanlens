@@ -153,7 +153,7 @@ struct Row {
     label: SharedString,
     note: SharedString,
     status: Option<Status>,
-    refs: Vec<String>,
+    refs: Vec<git::history::Ref>,
     unpushed: bool,
     unsure: bool,
     lazy: bool,

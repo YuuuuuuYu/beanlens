@@ -6,6 +6,8 @@ on:
     tags: ["v*"]
     branches: ["feat/**"]
     paths: [".github/workflows/release.yml", "packaging/**", "install.*"]
+  # Store 정보를 넣은 뒤 묶음만 다시 만들 때
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -83,24 +85,6 @@ jobs:
           esac
           ls -l dist
 
-      # Microsoft Store에 올릴 묶음. Store가 서명하므로 여기서는 서명하지 않는다.
-      # 이름과 게시자는 Partner Center가 정해 준 값을 저장소 변수로 넣는다(docs/signing.md).
-      # 시험용 인증서로 서명해 한 번 깔고, 띄우고, 지워 본다.
-      - name: Store package
-        if: runner.os == 'Windows'
-        shell: powershell
-        env:
-          STORE_NAME: ${{ vars.STORE_NAME || 'YuuuuuuYu.beanlens' }}
-          STORE_PUBLISHER: ${{ vars.STORE_PUBLISHER || 'CN=beanlens' }}
-          STORE_PUBLISHER_NAME: ${{ vars.STORE_PUBLISHER_NAME || 'YuuuuuuYu' }}
-        run: packaging/windows/store/pack.ps1
-      - if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
-        with:
-          name: microsoft-store
-          path: store/*.msix
-          if-no-files-found: error
-
       # 만든 파일을 풀어서 명령줄이 동작하고 화면 프로그램이 뜬 채로 있는지 본다.
       # Apple 칩용은 여기서 실행할 수 없어 `check-arm64`에서 본다.
       - name: Smoke test
@@ -177,6 +161,24 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $dir 'uninstall.ps1')
           foreach ($p in $dir, $menu, $key) { if (Test-Path $p) { throw "left behind: $p" } }
 
+      # Microsoft Store에 올릴 묶음. Store가 서명하므로 여기서는 서명하지 않는다.
+      # 이름과 게시자는 Partner Center가 정해 준 값을 저장소 변수로 넣는다(docs/signing.md).
+      # 시험용 인증서로 서명해 한 번 깔고, 띄우고, 지워 본다.
+      - name: Store package
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          STORE_NAME: ${{ vars.STORE_NAME || 'YuuuuuuYu.beanlens' }}
+          STORE_PUBLISHER: ${{ vars.STORE_PUBLISHER || 'CN=beanlens' }}
+          STORE_PUBLISHER_NAME: ${{ vars.STORE_PUBLISHER_NAME || 'YuuuuuuYu' }}
+        run: packaging/windows/store/pack.ps1
+      - if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: microsoft-store
+          path: store/*.msix
+          if-no-files-found: error
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
@@ -247,3 +249,25 @@ jobs:
             gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
               --title "$title" --notes-file notes.md
           fi
+
+  # 게시된 것을 사용자와 똑같이 한 줄로 깔아 본다. SmartScreen이 보는 "인터넷에서 받음" 표시가 없어야 한다.
+  check-install:
+    needs: [build, publish]
+    if: always() && (needs.publish.result == 'success' || github.ref_type == 'branch')
+    runs-on: windows-latest
+    steps:
+      - shell: powershell
+        env:
+          BEANLENS_NO_LAUNCH: 1
+        run: |
+          $ErrorActionPreference = 'Stop'
+          irm https://raw.githubusercontent.com/${{ github.repository }}/main/install.ps1 | iex
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\beanlens'
+          $marked = Get-ChildItem $dir -Recurse -File | Where-Object { Get-Item $_.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue }
+          if ($marked) { throw "marked as downloaded: $marked" }
+          # 탐색기로 누른 것처럼 연다. 경고가 뜨면 프로그램이 시작되지 않는다.
+          Start-Process explorer.exe "`"$dir\beanlens-app.exe`""
+          Start-Sleep 12
+          if (-not (Get-Process beanlens-app -ErrorAction SilentlyContinue)) { throw 'the installed app did not open' }
+          $version = & (Join-Path $dir 'beanlens.exe') --version
+          Write-Host "::notice title=Published install::$version opened without a warning"
