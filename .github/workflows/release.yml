@@ -136,7 +136,7 @@ jobs:
           export BEANLENS_FILE=$(ls "$PWD"/dist/*.dmg "$PWD"/dist/*.tar.gz 2>/dev/null | head -1)
           sh install.sh && sh install.sh
           case "${{ runner.os }}" in
-            macOS) bin=$(ls -d /Applications/beanlens.app ~/Applications/beanlens.app 2>/dev/null | head -1)/Contents/MacOS ;;
+            macOS) bin=/Applications/beanlens.app/Contents/MacOS ;;
             Linux) bin=~/.local/bin; test -f ~/.local/share/applications/beanlens.desktop ;;
           esac
           "$bin/beanlens" --version
