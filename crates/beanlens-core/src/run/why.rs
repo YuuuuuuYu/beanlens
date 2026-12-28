@@ -1,0 +1,224 @@
+//! 실행이 실패했을 때 출력에서 까닭을 찾는다. 확실한 말이 있을 때만 답한다.
+
+use crate::project::{FileData, Project};
+use crate::text::Lang;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Why {
+    pub text: String,
+    /// 컴파일 오류가 난 곳(프로젝트 안의 경로와 줄)
+    pub at: Option<(String, u32)>,
+    /// 다른 JDK를 고르면 풀릴 문제
+    pub jdk: bool,
+}
+
+/// `out`은 터미널에 나온 글. 좁은 터미널에서 줄이 잘려 있어도 찾는다.
+pub fn why(l: Lang, p: &Project, out: &str) -> Option<Why> {
+    if let Some((path, line, message)) = compile_error(p, out) {
+        let file = path.rsplit('/').next().unwrap_or(&path).to_string();
+        let text = format!("{}  {file}:{line}  {message}", l.pick("컴파일 오류", "Compile error"));
+        return Some(Why { text: text.trim_end().into(), at: Some((path, line)), jdk: false });
+    }
+    // 줄이 어디서 잘렸는지 모르므로 빈칸을 모두 빼고 견준다.
+    let flat: String = out.chars().filter(|c| !c.is_whitespace()).collect();
+    let has = |s: &str| flat.contains(&s.replace(' ', ""));
+    let after = |s: &str, ok: fn(char) -> bool| -> Option<String> {
+        let rest = &flat[flat.rfind(&s.replace(' ', ""))? + s.replace(' ', "").len()..];
+        let v: String = rest.chars().take_while(|c| ok(*c)).collect();
+        (!v.is_empty()).then_some(v)
+    };
+    let digit = |c: char| c.is_ascii_digit();
+    let say = |text: String, jdk: bool| Some(Why { text, at: None, jdk });
+    let ko = l == Lang::Ko;
+
+    if has("JAVA_HOME is not set") || has("Unable to locate a Java Runtime") {
+        return say(l.pick("자바(JDK)를 찾지 못했습니다", "Java (JDK) was not found").into(), true);
+    }
+    if has("JAVA_HOME is set to an invalid directory") || has("JAVA_HOME environment variable is not defined correctly")
+    {
+        return say(
+            l.pick("JAVA_HOME이 없는 폴더를 가리킵니다", "JAVA_HOME points to a folder that does not exist").into(),
+            true,
+        );
+    }
+    let least = after("Gradle requires JVM ", digit).or_else(|| after("requires at least JVM runtime version ", digit));
+    if let Some(v) = least {
+        return say(
+            if ko {
+                format!("JDK {v} 이상으로 실행해야 합니다")
+            } else {
+                format!("This build needs JDK {v} or later")
+            },
+            true,
+        );
+    }
+    if let Some(v) = after("Unsupported class file major version ", digit).and_then(|v| v.parse::<u32>().ok()) {
+        let v = v.saturating_sub(44);
+        return say(
+            if ko {
+                format!("이 빌드 도구는 JDK {v}에서 실행할 수 없습니다. 더 낮은 JDK를 고르세요")
+            } else {
+                format!("This build tool cannot run on JDK {v}. Pick an older JDK")
+            },
+            true,
+        );
+    }
+    let missing = after("invalid source release: ", digit)
+        .or_else(|| after("invalid target release: ", digit))
+        .or_else(|| after("잘못된 소스 릴리스: ", digit))
+        .or_else(|| after("잘못된 대상 릴리스: ", digit))
+        .or_else(|| {
+            let i = has("Cannot find a Java installation") || has("No matching toolchains found");
+            i.then(|| after("languageVersion=", digit)).flatten()
+        })
+        .or_else(|| {
+            let v = after("release version ", digit)?;
+            has(&format!("release version {v} not supported")).then_some(v)
+        });
+    if let Some(v) = missing {
+        return say(
+            if ko {
+                format!("이 프로젝트에는 JDK {v} 이상이 필요합니다")
+            } else {
+                format!("This project needs JDK {v} or later")
+            },
+            true,
+        );
+    }
+    if has("was already in use") || has("Address already in use") || has("BindException") {
+        let port = flat
+            .find("wasalreadyinuse")
+            .map(|i| flat[..i].chars().rev().take_while(|c| c.is_ascii_digit()).collect::<Vec<_>>())
+            .map(|v| v.into_iter().rev().collect::<String>())
+            .filter(|v| !v.is_empty());
+        let which = port.map(|p| format!(" {p}")).unwrap_or_default();
+        return say(
+            if ko {
+                format!("포트{which}을 이미 다른 프로그램이 쓰고 있습니다. 먼저 띄운 애플리케이션을 끄세요")
+            } else {
+                format!("Port{which} is already in use. Stop the other application first")
+            },
+            false,
+        );
+    }
+    let rules: &[(&[&str], &str, &str)] = &[
+        (
+            &["Failed to configure a DataSource"],
+            "DB 접속 설정(spring.datasource)이 없습니다. 프로필이 맞는지 확인하세요",
+            "No database settings (spring.datasource). Check the active profile",
+        ),
+        (
+            &[
+                "Communications link failure",
+                "Connection to localhost",
+                "HikariPool-1 - Exception during pool initialization",
+            ],
+            "DB에 연결하지 못했습니다. DB가 떠 있는지, 접속 정보가 맞는지 확인하세요",
+            "Could not connect to the database. Check that it is running and the settings are right",
+        ),
+        (
+            &["Could not resolve placeholder"],
+            "설정 값이 빠져 있습니다. 환경 변수나 프로필을 확인하세요",
+            "A configuration value is missing. Check environment variables and profiles",
+        ),
+        (
+            &["ClassNotFoundException", "Could not find or load main class"],
+            "main 클래스를 찾지 못했습니다",
+            "The main class was not found",
+        ),
+        (
+            &["Unable to tunnel through proxy", "UnknownHostException", "Could not GET", "Could not transfer artifact"],
+            "필요한 파일을 내려받지 못했습니다. 인터넷이나 사내 프록시 설정을 확인하세요",
+            "A download failed. Check the network or proxy settings",
+        ),
+        (
+            &["Unable to access jarfile"],
+            "빌드 래퍼 파일(gradle-wrapper.jar)을 열지 못했습니다. 저장소에서 빠졌거나, 이 Windows가 폴더 이름의 글자를 읽지 못합니다",
+            "gradle-wrapper.jar could not be opened. It is missing, or Windows cannot read a character in the folder name",
+        ),
+        (
+            &["APPLICATION FAILED TO START"],
+            "애플리케이션이 시작하다 멈췄습니다. 출력의 Description을 확인하세요",
+            "The application failed to start. See Description in the output",
+        ),
+    ];
+    let hit = rules.iter().find(|(k, ..)| k.iter().any(|k| has(k)))?;
+    say(l.pick(hit.1, hit.2).into(), false)
+}
+
+/// 처음 나온 컴파일 오류: (프로젝트 안의 경로, 줄, 설명)
+fn compile_error(p: &Project, out: &str) -> Option<(String, u32, String)> {
+    for line in out.lines() {
+        let l = line.trim();
+        let kotlin = l.strip_prefix("e: ").map(|l| l.trim_start_matches("file://"));
+        let maven = l.strip_prefix("[ERROR] ");
+        let javac = l.contains(": error: ") || l.contains(": 오류: ");
+        if kotlin.is_none() && maven.is_none() && !javac {
+            continue;
+        }
+        let l = kotlin.or(maven).unwrap_or(l);
+        for ext in [".java:", ".kt:"] {
+            let Some((a, b)) = l.split_once(ext) else { continue };
+            // `12: error: …`, `12:5 …`, `[12,5] …`
+            let b = b.trim_start_matches('[');
+            let n: String = b.chars().take_while(|c| c.is_ascii_digit()).collect();
+            let Ok(no) = n.parse::<u32>() else { continue };
+            let rest = b[n.len()..].trim_start_matches(|c: char| c.is_ascii_digit() || " :,]".contains(c));
+            let rest = rest.trim_start_matches("error:").trim_start_matches("오류:").trim();
+            let full = format!("{a}{}", ext.trim_end_matches(':')).replace('\\', "/");
+            let hit = p
+                .files
+                .iter()
+                .filter(|f| matches!(f.data, FileData::Source(..)))
+                .find(|f| full == f.path || full.ends_with(&format!("/{}", f.path)))?;
+            return Some((hit.path.clone(), no, rest.to_string()));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn shop() -> Project {
+        Project::open(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/shop")).unwrap()
+    }
+
+    #[test]
+    fn explains_common_failures() {
+        let p = shop();
+        let w = |s: &str| why(Lang::Ko, &p, s);
+        // 좁은 터미널에서 잘린 글
+        let t = w("ERROR: JAVA_HOME is not set and no 'java\n' command could be found in your PATH.").unwrap();
+        assert!(t.jdk && t.text.contains("찾지 못했습니다"), "{t:?}");
+        let t =
+            w("Gradle requires JVM 17 or later to run. Your build is currently configured to us\ne JVM 8.").unwrap();
+        assert!(t.jdk && t.text.contains("JDK 17"), "{t:?}");
+        assert!(w("Unsupported class file major version 69").unwrap().text.contains("JDK 25"));
+        assert!(w("error: release version 21 not supported").unwrap().text.contains("21"));
+        assert!(w("Web server failed to start. Port 8080 was already in use.").unwrap().text.contains("포트 8080"));
+        assert!(w("Description:\nFailed to configure a DataSource: 'url'").unwrap().text.contains("DB"));
+        assert_eq!(w("Process finished with exit value 1"), None);
+    }
+
+    #[test]
+    fn finds_the_first_compile_error() {
+        let p = shop();
+        let f = "src/main/java/com/shop/order/OrderServiceImpl.java";
+        let at = |s: String| why(Lang::Ko, &p, &s).unwrap();
+        let t = at(format!(
+            "> Task :compileJava\nC:\\work\\shop\\{}:12: error: cannot find symbol\n",
+            f.replace('/', "\\")
+        ));
+        assert_eq!(
+            (t.at, t.text.as_str()),
+            (Some((f.into(), 12)), "컴파일 오류  OrderServiceImpl.java:12  cannot find symbol")
+        );
+        assert_eq!(at(format!("[ERROR] /w/{f}:[7,20] ';' expected")).at, Some((f.into(), 7)));
+        let k = "src/main/kotlin/com/shop/coupon/Coupon.kt";
+        let t = at(format!("e: file:///w/{k}:9:5 Unresolved reference: x"));
+        assert_eq!((t.at, t.text.ends_with("Unresolved reference: x")), (Some((k.into(), 9)), true));
+    }
+}

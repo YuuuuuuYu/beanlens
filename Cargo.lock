@@ -793,6 +793,7 @@ version = "0.2.0"
 dependencies = [
  "portable-pty",
  "sysinfo 0.38.4",
+ "tempfile",
 ]
 
 [[package]]

@@ -21,6 +21,8 @@ pub struct Step {
     pub classpath: Vec<PathBuf>,
     /// 앞 단계가 클래스패스를 적어 둘 파일
     pub classpath_files: Vec<PathBuf>,
+    /// 실행 구성이 자바를 직접 정했다. 다른 것으로 바꾸지 않는다
+    pub fixed_java: bool,
 }
 
 /// 앞에서부터 차례로 실행한다. 하나라도 실패하면 멈춘다.
@@ -41,18 +43,24 @@ pub enum PlanError {
     IsAttach,
     /// 이 Maven 명령에는 디버거를 붙일 곳이 없다
     CannotDebug,
+    /// 이 컴퓨터에서 JDK를 하나도 찾지 못했다
+    NoJdk {
+        least: u32,
+        /// `JAVA_HOME`이 가리키는, 없는 폴더
+        broken: Option<PathBuf>,
+    },
     Io(String),
 }
 
-struct Build {
-    gradle: bool,
-    root: PathBuf,
-    module: PathBuf,
+pub(super) struct Build {
+    pub gradle: bool,
+    pub root: PathBuf,
+    pub module: PathBuf,
 }
 
 impl Build {
     /// 모듈 폴더에서 위로 올라가며 빌드 파일을 찾는다.
-    fn of(dir: &Path) -> Option<Self> {
+    pub fn of(dir: &Path) -> Option<Self> {
         let has = |d: &Path, n: &[&str]| n.iter().any(|n| d.join(n).is_file());
         let gradle = ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"];
         let module = dir.ancestors().find(|d| has(d, &gradle) || has(d, &["pom.xml"]))?.to_path_buf();
@@ -190,6 +198,23 @@ pub fn error(l: Lang, e: &PlanError) -> String {
                 "Cannot debug this Maven command. It needs spring-boot:run or test",
             )
             .into(),
+        PlanError::NoJdk { least, broken } => {
+            let mut s = match l {
+                Lang::Ko => format!(
+                    "이 컴퓨터에서 JDK를 찾지 못했습니다. JDK {least} 이상이 필요합니다. 설치했다면 실행 구성 메뉴의 JDK에서 폴더를 고르세요"
+                ),
+                Lang::En => format!(
+                    "No JDK was found on this computer. JDK {least} or later is needed. If you have one, pick its folder under JDK in the run configuration menu"
+                ),
+            };
+            if let Some(b) = broken {
+                s.push_str(&match l {
+                    Lang::Ko => format!(". JAVA_HOME은 없는 폴더를 가리킵니다: {}", b.display()),
+                    Lang::En => format!(". JAVA_HOME points to a folder that has no JDK: {}", b.display()),
+                });
+            }
+            s
+        }
         PlanError::Io(e) => format!("{}: {e}", l.pick("실행을 준비하지 못했습니다", "Could not prepare the run")),
     }
 }
@@ -295,6 +320,7 @@ fn main_class(
         steps.push(Step { argv, cwd: b.root.clone(), env: c.env.clone(), ..Default::default() });
         files.push(out);
     }
+    let fixed_java = java.is_some();
     let java = java.map(|j| j.to_string_lossy().into_owned()).unwrap_or_else(system_java);
     let mut argv = vec![java];
     argv.extend(debug.map(agent));
@@ -306,7 +332,7 @@ fn main_class(
     if found.is_test {
         classpath.insert(0, target.join("test-classes"));
     }
-    steps.push(Step { argv, cwd, env: c.env.clone(), classpath, classpath_files: files });
+    steps.push(Step { argv, cwd, env: c.env.clone(), classpath, classpath_files: files, fixed_java });
     Ok(steps)
 }
 

@@ -24,6 +24,9 @@ const GRACE: Duration = Duration::from_secs(3);
 /// 작업이 띄운 프로세스에 남기는 표식. 부모와 연결을 끊은 데몬(예: Gradle)도 이것으로 찾는다.
 const MARK: &str = "BEANLENS_JOB";
 
+/// Windows에서 셸에 명령을 넘기는 변수
+const COMMAND: &str = "BEANLENS_COMMAND";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum JobKind {
     /// 동시 실행 수에 포함된다
@@ -274,7 +277,10 @@ impl Supervisor {
         // 부모를 따라가며 자손을 찾는다. 한 번 본 자손은 부모가 바뀌어도(데몬) 놓치지 않는다.
         let mut kids: HashMap<Pid, Vec<Pid>> = HashMap::new();
         for (pid, p) in self.sys.processes() {
-            if let Some(pp) = p.parent() {
+            // Windows는 부모가 끝나도 부모의 번호를 그대로 둔다. 그 번호를 우리 작업이 물려받으면
+            // 상관없는 프로세스가 자식으로 보인다. 부모보다 먼저 태어난 자식은 없다.
+            let real = |pp: &Pid| self.sys.process(*pp).is_none_or(|x| x.start_time() <= p.start_time());
+            if let Some(pp) = p.parent().filter(real) {
                 kids.entry(pp).or_default().push(*pid);
             }
         }
@@ -482,13 +488,29 @@ fn signal(sys: &System, r: &mut Running, s: Signal) {
     }
 }
 
+/// Windows에서 이름만 적힌 프로그램의 실제 파일. Gradle과 Maven의 `bin`에는 확장자 없는 유닉스용
+/// 스크립트가 함께 있어서, 이름이 똑같은 파일부터 찾으면 실행할 수 없는 것을 집는다.
+fn windows_program(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
+    if name.contains(['/', '\\', '.']) {
+        return None;
+    }
+    std::env::split_paths(path)
+        .flat_map(|d| ["exe", "cmd", "bat", "com"].map(|e| d.join(format!("{name}.{e}"))))
+        .find(|f| f.is_file())
+}
+
 fn step_command(s: &Step) -> Result<CommandBuilder, String> {
     let program = s.argv.first().ok_or("실행할 프로그램이 없습니다")?;
     let mut c = CommandBuilder::new(program);
-    c.args(&s.argv[1..]);
     for (k, v) in &s.env {
         c.env(k, v);
     }
+    if cfg!(windows)
+        && let Some(p) = c.get_env("PATH").and_then(|path| windows_program(program, path))
+    {
+        c.get_argv_mut()[0] = p.into();
+    }
+    c.args(&s.argv[1..]);
     let mut parts: Vec<String> = s.classpath.iter().map(|p| p.to_string_lossy().into_owned()).collect();
     for f in &s.classpath_files {
         let read = std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?;
@@ -513,7 +535,9 @@ fn spawn(spec: &JobSpec, step: usize, id: JobId, on_output: OnOutput) -> Result<
     } else if cfg!(windows) {
         let mut c = CommandBuilder::new("cmd.exe");
         if !spec.command.is_empty() {
-            c.args(["/C", &spec.command]);
+            // 인자로 넘기면 따옴표가 `\"`로 바뀌어 cmd가 알아듣지 못한다. 변수로 넘기면 적은 그대로 읽는다.
+            c.env(COMMAND, &spec.command);
+            c.args(["/D", "/C", &format!("%{COMMAND}%")]);
         }
         c
     } else {
@@ -553,4 +577,24 @@ fn spawn(spec: &JobSpec, step: usize, id: JobId, on_output: OnOutput) -> Result<
         })
         .map_err(|e| e.to_string())?;
     Ok(Running { child, master: pty.master, writer, seen: HashMap::new(), kill_at: None, exit_seen: false })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::windows_program;
+
+    #[test]
+    fn windows_skips_the_unix_script() {
+        let d = tempfile::tempdir().unwrap();
+        for f in ["gradle", "gradle.bat", "mvn", "mvn.cmd", "tool.exe"] {
+            std::fs::write(d.path().join(f), "").unwrap();
+        }
+        let path = std::env::join_paths([d.path().join("none"), d.path().to_path_buf()]).unwrap();
+        let find = |n: &str| windows_program(n, &path).map(|p| p.file_name().unwrap().to_string_lossy().into_owned());
+        assert_eq!(find("gradle").as_deref(), Some("gradle.bat"));
+        assert_eq!(find("mvn").as_deref(), Some("mvn.cmd"));
+        assert_eq!(find("tool").as_deref(), Some("tool.exe"));
+        assert_eq!(find("nothing"), None);
+        assert_eq!(find("C:\\x\\gradlew.bat"), None);
+    }
 }

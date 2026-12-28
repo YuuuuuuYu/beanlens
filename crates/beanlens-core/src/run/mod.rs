@@ -4,7 +4,9 @@
 
 mod eclipse;
 mod intellij;
+pub mod jdk;
 mod launch;
+pub mod why;
 pub(crate) mod xml;
 
 pub use launch::{Launch, PlanError, Step, error, note, plan};
@@ -132,9 +134,13 @@ pub fn find(p: &Project, ix: &Index) -> RunConfigs {
             });
         }
     }
+    // 골라 둔 것이 여기서 실행할 수 없는 종류(예: Tomcat)면 실행할 수 있는 것을 대신 고른다.
+    let runnable = |i: &usize| !matches!(configs[*i].kind, RunKind::Unsupported(_));
     let selected = selected
+        .filter(runnable)
         .or_else(|| configs.iter().position(|c| matches!(&c.kind, RunKind::Main(m) if m.boot)))
-        .or_else(|| configs.iter().position(|c| !matches!(c.kind, RunKind::Unsupported(_))));
+        .or_else(|| configs.iter().position(|c| !matches!(c.kind, RunKind::Unsupported(_))))
+        .or(selected);
     RunConfigs { configs, selected }
 }
 
