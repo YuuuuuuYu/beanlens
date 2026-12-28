@@ -17,18 +17,39 @@ env:
   MACOSX_DEPLOYMENT_TARGET: "11.0"
 
 jobs:
+  # 병합하기 전에 게시를 누르면 태그가 예전 코드에 붙는다. 20분 동안 빌드한 뒤가 아니라 바로 알린다.
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error title=$TAG 태그가 $version 코드에 붙었습니다::새 버전을 main에 병합했는지 확인하고, 이 릴리스와 태그를 지운 다음 다시 게시하세요."
+            exit 1
+          fi
+
   build:
+    needs: check
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Apple 칩 서버는 모자라서 배정되지 않고 취소되는 일이 잦다. 둘 다 Intel 서버에서 만든다.
-          - { name: macos-arm64, os: macos-15-intel, target: aarch64-apple-darwin, foreign: true }
+          # macOS 서버는 모자라서 배정되지 않고 취소되는 일이 잦다. 같은 파일을 다른 종류의 서버에서도
+          # 하나씩 더 만들어(spare), 한쪽이 배정되지 않아도 게시한다. `collect`가 고른다.
+          - { name: macos-arm64, os: macos-15, target: aarch64-apple-darwin }
           - { name: macos-x64, os: macos-15-intel, target: x86_64-apple-darwin }
+          - { name: macos-arm64, os: macos-15-intel, target: aarch64-apple-darwin, spare: -spare }
+          - { name: macos-x64, os: macos-15, target: x86_64-apple-darwin, spare: -spare }
           - { name: windows-x64, os: windows-latest, target: x86_64-pc-windows-msvc }
           # 오래된 배포판에서도 실행되게 낮은 버전에서 빌드한다.
           - { name: linux-x64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
     runs-on: ${{ matrix.os }}
+    # 배정되지 않은 macOS 서버 때문에 전체가 실패로 남지 않게 한다. 진짜 실패는 `collect`가 막는다.
+    continue-on-error: ${{ startsWith(matrix.name, 'macos') }}
     defaults:
       run:
         shell: bash
@@ -86,9 +107,9 @@ jobs:
           ls -l dist
 
       # 만든 파일을 풀어서 명령줄이 동작하고 화면 프로그램이 뜬 채로 있는지 본다.
-      # Apple 칩용은 여기서 실행할 수 없어 `check-arm64`에서 본다.
+      # 다른 종류의 서버에서 만든 여분은 여기서 실행할 수 없다.
       - name: Smoke test
-        if: ${{ !matrix.foreign }}
+        if: ${{ !matrix.spare }}
         run: |
           set -euo pipefail
           mkdir smoke
@@ -127,7 +148,7 @@ jobs:
 
       # 설치 스크립트로 깔고, 다시 깔고(갱신), Windows에서는 지우기까지 해 본다.
       - name: Install script
-        if: ${{ !matrix.foreign && runner.os != 'Windows' }}
+        if: ${{ !matrix.spare && runner.os != 'Windows' }}
         env:
           BEANLENS_NO_LAUNCH: 1
         run: |
@@ -181,38 +202,43 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.name }}
+          name: ${{ matrix.name }}${{ matrix.spare }}
           path: dist/*
           if-no-files-found: error
+          overwrite: true
 
-  # Apple 칩용 파일을 진짜 Apple 칩에서 실행해 본다. 서버가 배정되지 않아도 게시는 막지 않는다.
-  check-arm64:
+      # 빌드나 시험이 실패했다는 표. 서버가 배정되지 않았으면 이 단계도 돌지 않으므로 둘을 구분할 수 있다.
+      - if: failure()
+        run: echo "${{ matrix.name }}${{ matrix.spare }}" > failed.txt
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed-${{ github.run_attempt }}-${{ matrix.name }}${{ matrix.spare }}
+          path: failed.txt
+
+  # 게시할 파일을 모은다. 배정되지 않은 서버의 것만 여분으로 메우고, 빌드나 시험이 하나라도
+  # 실패했으면 멈춘다. 브랜치에서도 돌려 게시하기 전에 확인한다.
+  collect:
     needs: build
-    runs-on: macos-latest
+    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
-          name: macos-arm64
-          path: dist
-      - run: |
-          set -euo pipefail
-          hdiutil attach dist/*.dmg -mountpoint "$PWD/dmg" -nobrowse
-          cp -R dmg/beanlens.app .
-          hdiutil detach dmg
-          dir="$PWD/beanlens.app/Contents/MacOS"
-          project="$PWD/crates/beanlens-core/tests/fixtures/shop"
-          "$dir/beanlens" --version
-          "$dir/beanlens" -C "$project" api
-          "$dir/beanlens-app" "$project" > app.log 2>&1 &
-          pid=$!
-          sleep 15
-          kill -0 $pid || { cat app.log; exit 1; }
-          kill $pid
+          path: all
+      - run: packaging/collect.sh all dist "$GITHUB_RUN_ATTEMPT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: dist/*
+          if-no-files-found: error
+          overwrite: true
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: collect
+    # `needs`가 건너뛰지 않게 적는다. 여분으로 메운 실행은 앞의 `build`가 성공이 아니다.
+    if: ${{ !cancelled() && needs.collect.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -223,12 +249,10 @@ jobs:
       TAG: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v5
-      # Store에 올릴 묶음은 서명이 없어 직접 깔 수 없으므로 게시하지 않는다.
       - uses: actions/download-artifact@v4
         with:
+          name: release
           path: dist
-          pattern: "*-*64"
-          merge-multiple: true
       # 이 저장소의 이 커밋으로 만든 파일이라는 증명을 남긴다: gh attestation verify <파일> -R <저장소>
       - uses: actions/attest-build-provenance@v3
         continue-on-error: true
@@ -237,7 +261,6 @@ jobs:
       - name: Publish prerelease
         run: |
           set -euo pipefail
-          grep -q "^version = \"${TAG#v}\"$" Cargo.toml || { echo "tag $TAG does not match Cargo.toml"; exit 1; }
           (cd dist && sha256sum beanlens-* > SHA256SUMS)
           sed "s/@TAG@/$TAG/g" packaging/release-notes.md > notes.md
           title="beanlens $TAG (시험판)"
@@ -252,8 +275,8 @@ jobs:
 
   # 게시된 것을 사용자와 똑같이 한 줄로 깔아 본다. SmartScreen이 보는 "인터넷에서 받음" 표시가 없어야 한다.
   check-install:
-    needs: [build, publish]
-    if: always() && (needs.publish.result == 'success' || github.ref_type == 'branch')
+    needs: [collect, publish]
+    if: ${{ !cancelled() && (needs.publish.result == 'success' || github.ref_type == 'branch') }}
     runs-on: windows-latest
     steps:
       - shell: powershell
