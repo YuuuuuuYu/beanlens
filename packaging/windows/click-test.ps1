@@ -104,12 +104,32 @@ try {
     if ($ran -notmatch '--offline') { throw 'the Gradle setting from IntelliJ was not used' }
     if ($ran -notmatch 'JAVA_HOME=C:[\\/]dev[\\/]my jdk') { throw 'the run did not use the JDK from IntelliJ' }
 
+    # Drag the runs panel to the bottom edge of the window.
+    $from = (Find-Button 'Move Runs and agents').Current.BoundingRectangle
+    $all = [Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle).Current.BoundingRectangle
+    $x = [int]($from.Left + $from.Width / 2); $y = [int]($from.Top + $from.Height / 2)
+    $tx = [int]($all.Left + $all.Width / 2); $ty = [int]($all.Bottom - 26 - 12)
+    [Mouse]::SetCursorPos($x, $y) | Out-Null
+    Start-Sleep -Milliseconds 300
+    [Mouse]::mouse_event(2, 0, 0, 0, [IntPtr]::Zero)
+    foreach ($i in 1..12) {
+        [Mouse]::SetCursorPos([int]($x + ($tx - $x) * $i / 12), [int]($y + ($ty - $y) * $i / 12)) | Out-Null
+        # SetCursorPos alone does not always send a move to the window under it.
+        [Mouse]::mouse_event(1, 0, 0, 0, [IntPtr]::Zero)
+        Start-Sleep -Milliseconds 60
+    }
+    Start-Sleep -Milliseconds 300
+    [Mouse]::mouse_event(4, 0, 0, 0, [IntPtr]::Zero)
+    Start-Sleep 1
+    $panes = (Get-Content -Raw $settings | ConvertFrom-Json).panes
+    if (@($panes.column)[-1].what.pane -ne 'commands') { throw "the panel did not move from $x,$y to $tx,$ty in ${all}: $($panes | ConvertTo-Json -Depth 8 -Compress)" }
+
     Click-Button 'History'
     # ran.txt is new, so there is one file to commit.
     Click-Button 'Commit 1'
     Find-Button 'Commit' | Out-Null
     Find-Button 'Cancel' | Out-Null
-    Write-Host '::notice title=Click test::IntelliJ settings, Run, and the commit panel worked with a real mouse'
+    Write-Host '::notice title=Click test::IntelliJ settings, Run, moving a panel, and the commit panel worked with a real mouse'
 } finally {
     Stop-Process $p -Force -ErrorAction SilentlyContinue
     Remove-Item (Join-Path $env:APPDATA 'JetBrains\IntelliJIdea2026.1') -Recurse -Force -ErrorAction SilentlyContinue

@@ -255,7 +255,13 @@ impl Workspace {
             Pane::Commands => "grip-commands",
             Pane::Debug => "grip-debug",
         };
+        // 그림만 있는 단추라, 화면을 읽어 주는 프로그램에 이름을 알려 준다.
+        let label = match l {
+            Lang::Ko => format!("{} 패널 옮기기", name(l, p)),
+            Lang::En => format!("Move {}", name(l, p)),
+        };
         let mut grip = Button::new(id)
+            .accessibility_label(label)
             .ghost()
             .xsmall()
             .flex_none()
