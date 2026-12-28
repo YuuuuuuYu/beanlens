@@ -1,0 +1,27 @@
+Downloading beanlens-v0.2.0-windows-x64.zip
+beanlens  is installed. Find it in the Start menu.
+
+Name                       Length
+----                       ------
+beanlens-app.exe         22159872
+beanlens.exe              7574016
+LICENSE                     11357
+THIRD-PARTY-LICENSES.txt   813317
+uninstall.ps1                 531
+
+
+
+streams:
+
+end streams
+opened from Explorer:
+
+Name         MainWindowTitle
+----         ---------------
+beanlens-app                
+smartscreen                 
+
+
+
+Downloading beanlens-v0.1.0-windows-x64.zip
+beanlens  is installed. Find it in the Start menu.
