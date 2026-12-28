@@ -26,25 +26,55 @@ def starter(kind, dst):
     p = next(f for f in glob.glob(dst + "/src/main/java/**/*.java", recursive=True))
     open(os.path.join(os.path.dirname(p), "Hi.java"), "w").write("package com.example.demo;\nimport org.springframework.web.bind.annotation.*;\n@RestController\nclass Hi {\n    @GetMapping(\"/hi\")\n    String hi() {\n        String a = \"x\";\n        return a;\n    }\n}\n")
     say("boot", [l.strip() for l in open(glob.glob(dst + "/build.gradle")[0] if kind.startswith("gradle") else dst + "/pom.xml") if "boot" in l][:4])
-def trial(name, project, env, key, wait=150):
+
+user32 = ctypes.windll.user32; user32.SetProcessDPIAware()
+def click(x, y, right=False):
+    user32.SetCursorPos(x, y); time.sleep(.4); d, u = (8, 16) if right else (2, 4)
+    user32.mouse_event(d, 0, 0, 0, 0); time.sleep(.08); user32.mouse_event(u, 0, 0, 0, 0); time.sleep(.6)
+def opened(name, project, env):
     sh("taskkill /F /IM java.exe"); say("=====", name)
-    p = subprocess.Popen([app, project], env=env); time.sleep(12); shot(name + "-1-open")
-    keys(p.pid, key); time.sleep(6); shot(name + "-2-after")
-    t = time.time(); ok = False
-    while time.time() - t < wait:
-        if port_open(8080): ok = True; break
-        time.sleep(2)
-    say(name, "port 8080 open:", ok, "after", int(time.time() - t)); time.sleep(3); shot(name + "-3-late"); say(procs())
-    p.kill(); sh("taskkill /F /IM java.exe"); time.sleep(2)
+    p = subprocess.Popen([app, project], env=env); time.sleep(12)
+    ps("Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.Interaction]::AppActivate(%d)" % p.pid); time.sleep(1); return p
+def wait8080(t0, limit):
+    while time.time() - t0 < limit:
+        if port_open(8080): return True
+        time.sleep(1)
+    return False
+def close(p): p.kill(); sh("taskkill /F /IM java.exe"); time.sleep(2)
 base = dict(os.environ); base["BEANLENS_LANG"] = "ko"
-nojava = {k: v for k, v in base.items() if k.upper() != "JAVA_HOME"}
-nojava["PATH"] = ";".join(x for x in base["PATH"].split(";") if not any(w in x.lower() for w in ("java", "jdk", "javapath", "gradle", "maven", "chocolatey", "temurin")))
-say("nojava java ->", shutil.which("java", path=nojava["PATH"]), shutil.which("git", path=nojava["PATH"]))
-starter("gradle-project", r"C:\work\demo"); starter("maven-project", r"C:\work\mdemo"); starter("gradle-project", "C:\\work\\내 가게\\demo app")
-trial("gradle", r"C:\work\demo", base, "+{F10}")
-trial("gradle-debug", r"C:\work\demo", base, "+{F9}")
-trial("gradle-space", "C:\\work\\내 가게\\demo app", base, "+{F10}")
-trial("gradle-nojava", r"C:\work\demo", nojava, "+{F10}", 40)
-trial("maven", r"C:\work\mdemo", base, "+{F10}", 240)
-shutil.rmtree(r"C:\work\nw", ignore_errors=True); shutil.copytree(r"C:\work\demo", r"C:\work\nw"); [os.remove(os.path.join(r"C:\work\nw", f)) for f in ("gradlew", "gradlew.bat")]
-trial("gradle-nowrapper", r"C:\work\nw", base, "+{F10}", 90)
+D = r"C:\work\demo"; starter("gradle-project", D)
+# 1. 마우스로 실행
+p = opened("mouse-run", D, base); shot("mouse-1-open"); click(652, 17); shot("mouse-2-clicked"); say("8080", wait8080(time.time(), 90)); shot("mouse-3-late"); 
+click(612, 17); shot("mouse-4-stop"); time.sleep(8); say("after stop", port_open(8080)); shot("mouse-5-stopped"); close(p)
+# 2. 마우스로 디버그, 중단점
+p = opened("mouse-debug", D, base); click(60, 137); time.sleep(2); shot("dbg-1-source"); click(697, 17); shot("dbg-2-clicked"); say("8080", wait8080(time.time(), 90)); time.sleep(2); shot("dbg-3-running"); close(p)
+# 3. 등록된 자바가 하나도 없고 IntelliJ가 받은 JDK만 있는 컴퓨터
+jdk = os.environ["JAVA_HOME"]; home = os.environ["USERPROFILE"]; os.makedirs(home + r"\.jdks", exist_ok=True)
+say(sh('mklink /J "%s\\.jdks\\temurin-17.0.21" "%s"' % (home, jdk)))
+def clean(v): return ";".join(x for x in v.split(";") if not any(w in x.lower() for w in ("java", "jdk", "gradle", "maven", "chocolatey", "temurin")))
+import winreg
+for root, key in ((winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"), (winreg.HKEY_CURRENT_USER, "Environment")):
+    try: k = winreg.OpenKey(root, key, 0, winreg.KEY_ALL_ACCESS)
+    except OSError as e: say("reg", e); continue
+    names = []; i = 0
+    while True:
+        try: names.append(winreg.EnumValue(k, i)); i += 1
+        except OSError: break
+    for n, v, t in names:
+        if "JAVA" in n.upper(): say("del", n); winreg.DeleteValue(k, n)
+        elif n.upper() == "PATH": winreg.SetValueEx(k, n, 0, t, clean(v))
+nojava = {k: v for k, v in base.items() if "JAVA" not in k.upper()}
+for k in list(nojava):
+    if k.upper() == "PATH": nojava[k] = clean(nojava[k])
+p = opened("intellij-jdk-only", D, nojava); keys(p.pid, "+{F10}"); say("8080", wait8080(time.time(), 45)); shot("nojdk-late"); close(p)
+bad = dict(nojava); bad["JAVA_HOME"] = r"C:\Program Files\Java\jdk-11.0.2"
+p = opened("bad-java-home", D, bad); keys(p.pid, "+{F10}"); say("8080", wait8080(time.time(), 30)); shot("badhome-late"); close(p)
+old = dict(nojava); old["JAVA_HOME"] = os.environ.get("JAVA_HOME_8_X64", ""); say("jdk8", old["JAVA_HOME"])
+p = opened("jdk8", D, old); keys(p.pid, "+{F10}"); say("8080", wait8080(time.time(), 45)); shot("jdk8-late"); close(p)
+# 4. 빈칸이 든 폴더
+S = r"C:\work\my shop\demo app"; shutil.copytree(D, S, ignore=shutil.ignore_patterns("build", ".gradle"))
+p = opened("space", S, base); keys(p.pid, "+{F10}"); say("8080", wait8080(time.time(), 60)); shot("space-late"); close(p)
+# 5. IntelliJ에서 Tomcat 구성을 골라 둔 프로젝트
+os.makedirs(D + r"\.idea", exist_ok=True)
+open(D + r"\.idea\workspace.xml", "w").write('<project version="4"><component name="RunManager" selected="Tomcat Server.Tomcat 9"><configuration name="Tomcat 9" type="#com.intellij.j2ee.web.tomcat.TomcatRunConfigurationFactory" factoryName="Local"><option name="x" value="1"/></configuration></component></project>')
+p = opened("tomcat", D, base); shot("tomcat-1"); click(652, 17); time.sleep(3); shot("tomcat-2"); close(p)
