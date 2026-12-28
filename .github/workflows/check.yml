@@ -1,0 +1,21 @@
+name: windows check
+on:
+  push:
+    branches: [tmp/windows-check]
+permissions:
+  contents: write
+jobs:
+  look:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - run: python .github/check/look.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - if: always()
+        shell: bash
+        run: |
+          cd out && git init -q && git checkout -q -b results && git add -A
+          git -c user.name=check -c user.email=check@local commit -qm "windows check ${{ github.run_id }}"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" results:tmp/windows-results
