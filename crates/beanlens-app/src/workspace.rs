@@ -1,15 +1,18 @@
 //! 주 화면: 목록, 소스, 명령을 배치하고 잇는다.
 
 use crate::code::{self, Code, Loaded, Marks, Saved};
+use crate::look::{self, Tone};
 use crate::model::{self, Changed, Model};
-use crate::nav::{self, Goto, Kind, Node};
+use crate::nav::{self, Goto, Kind, Mark, Node};
 use crate::settings::{Keys, Layout, Look, Settings};
 use crate::terminal::{START, Terminal, TerminalEvent};
 use beanlens_core::git;
 use beanlens_core::keymap::{self, Act, Preset};
 use beanlens_core::review::Status;
+use beanlens_core::run::RunConfig;
+use beanlens_core::run::why::{Why, not_started, why};
 use beanlens_core::style;
-use beanlens_core::text::{self, Lang};
+use beanlens_core::text::Lang;
 use beanlens_core::tidy::{self, Failed};
 use beanlens_run::{End, JobId, JobInfo, JobKind, JobSpec, JobState, Limits, Supervisor, WaitReason};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -33,6 +36,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+
+/// 마지막으로 고친 뒤 저장하기까지의 시간
+const SAVE_AFTER: Duration = Duration::from_millis(1500);
 
 actions!(
     beanlens,
@@ -139,6 +145,8 @@ enum NavTab {
 #[derive(Clone)]
 struct Row {
     kind: Kind,
+    mark: Mark,
+    sql: Option<SharedString>,
     lead: SharedString,
     label: SharedString,
     note: SharedString,
@@ -148,6 +156,15 @@ struct Row {
     level: usize,
     goto: Option<Goto>,
     details: Vec<String>,
+}
+
+/// 안내 옆에 붙는 되돌리기
+#[derive(Clone)]
+enum Undo {
+    /// 정리하기 전의 글
+    Tidy(String, SharedString),
+    /// 되돌리기 전의 파일 내용
+    Revert(String, Rc<Vec<u8>>),
 }
 
 type Rows = Rc<RefCell<HashMap<SharedString, Row>>>;
@@ -175,6 +192,12 @@ pub struct Workspace {
     notice: Option<String>,
     /// 문제가 아닌 안내
     hint: Option<String>,
+    undo: Option<Undo>,
+    /// 고친 뒤 잠시 멈추면 저장한다
+    save_timer: Option<Task<()>>,
+    /// 지금 파일에서 프로젝트 서식과 다른, 바뀐 줄의 수
+    untidy: usize,
+    untidy_task: Option<Task<()>>,
     sup: Supervisor,
     jobs: Vec<JobInfo>,
     terms: HashMap<JobId, Entity<Terminal>>,
@@ -192,6 +215,10 @@ pub struct Workspace {
     drafts: HashMap<String, String>,
     /// 실행 구성마다 마지막으로 띄운 작업
     run_jobs: HashMap<String, JobId>,
+    /// 실행 구성으로 띄운 작업과 디버그 여부
+    launched: HashMap<JobId, (RunConfig, bool)>,
+    /// 실패한 까닭. 찾는 중이거나 모르면 `None`
+    why: HashMap<JobId, Option<Why>>,
     keys: Keys,
     /// 지금 걸려 있는 단축키와 그 이름
     bound: (keymap::Keys, SharedString),
@@ -323,6 +350,12 @@ impl Workspace {
                 this.sup.shutdown();
                 async {}
             }),
+            // 다른 프로그램으로 넘어가면 저장한다. 터미널이나 IDE에서 바로 고친 내용이 보인다.
+            cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() {
+                    this.autosave(cx);
+                }
+            }),
             cx.observe_window_appearance(window, |this, window, cx| {
                 if this.settings.look == Look::System {
                     apply_look(Look::System, window, cx);
@@ -349,6 +382,10 @@ impl Workspace {
             active: None,
             notice: None,
             hint: None,
+            undo: None,
+            save_timer: None,
+            untidy: 0,
+            untidy_task: None,
             sup,
             jobs: vec![],
             terms: HashMap::new(),
@@ -364,6 +401,8 @@ impl Workspace {
             next_request: 0,
             drafts: HashMap::new(),
             run_jobs: HashMap::new(),
+            launched: HashMap::new(),
+            why: HashMap::new(),
             keys: settings.keys.unwrap_or_default(),
             bound: Default::default(),
             watcher: None,
@@ -400,6 +439,7 @@ impl Workspace {
     // ── 프로젝트 ────────────────────────────────────────────
 
     fn open_root(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.autosave(cx);
         if let Some(f) = self.unsaved().first() {
             self.notice = Some(format!(
                 "{}: {f}",
@@ -412,6 +452,7 @@ impl Workspace {
         self.debug = None;
         self.bps.clear();
         self.run_jobs.clear();
+        (self.undo, self.untidy) = (None, 0);
         self.request = None;
         self.drafts.clear();
         self.keys = self.settings.keys.unwrap_or_else(|| debug::guess_keys(&root));
@@ -578,6 +619,8 @@ impl Workspace {
             id.clone(),
             Row {
                 kind: n.kind,
+                mark: n.mark,
+                sql: n.sql.map(Into::into),
                 lead: n.lead.into(),
                 label: label.clone(),
                 note: n.note.into(),
@@ -609,8 +652,11 @@ impl Workspace {
     // ── 소스 ────────────────────────────────────────────────
 
     fn open_file(&mut self, g: &Goto, window: &mut Window, cx: &mut Context<Self>) {
-        (self.notice, self.hint) = (None, None);
+        (self.notice, self.hint, self.undo) = (None, None, None);
         let Some(m) = self.model.clone() else { return };
+        if self.active.is_some_and(|a| self.codes[a].path != g.path) {
+            self.autosave(cx);
+        }
         // 저장하지 않은 파일은 남겨 두고, 나머지는 닫아 메모리를 아낀다.
         if self.active.is_some_and(|a| {
             !self.codes[a].dirty && (self.codes[a].path != g.path || self.codes[a].removed != g.removed)
@@ -665,6 +711,7 @@ impl Workspace {
             e.set_scroll_offset(point(px(0.), -height * line.saturating_sub(3) as f32), cx);
         });
         self.update_diff(cx);
+        self.look_for_untidy(cx);
         // 커서를 옮기며 가져온 포커스를 목록에 돌려주어 화살표로 계속 훑게 한다.
         let h = self.tree.read(cx).focus_handle(cx);
         h.focus(window, cx);
@@ -711,6 +758,9 @@ impl Workspace {
                 if dirty != c.dirty {
                     c.dirty = dirty;
                     cx.notify();
+                }
+                if dirty {
+                    this.autosave_soon(cx);
                 }
             }
         });
@@ -783,6 +833,7 @@ impl Workspace {
                 }
             };
             if text == c.disk {
+                c.conflict = false;
                 continue;
             }
             if c.dirty {
@@ -795,26 +846,56 @@ impl Workspace {
         self.locate_stop(cx);
         self.follow_all_breakpoints(cx);
         self.update_diff(cx);
+        self.look_for_untidy(cx);
     }
 
+    /// 열어 둔 파일을 저장한다. 다른 곳에서 바뀐 파일은 덮어쓰지 않는다.
     fn save(&mut self, _: &Save, _: &mut Window, cx: &mut Context<Self>) {
-        let (Some(a), Some(m)) = (self.active, self.model.clone()) else { return };
-        let c = &mut self.codes[a];
-        if c.readonly || !c.dirty {
+        if let Some(a) = self.active {
+            self.save_code(a, cx);
+        }
+    }
+
+    fn save_code(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        let c = &mut self.codes[i];
+        if c.readonly || c.removed || !c.dirty {
             return;
         }
         let text = code::restore_newlines(&c.disk, &c.editor.read(cx).value());
-        match code::save(&m.project.root.join(&c.path), &c.disk, &text) {
+        match code::save(&root.join(&c.path), &c.disk, &text) {
             Saved::Ok => {
                 c.disk = text;
                 c.dirty = false;
                 c.conflict = false;
-                self.notice = None;
             }
             Saved::Conflict => c.conflict = true,
             Saved::Failed(e) => self.notice = Some(format!("{}: {e}", self.t("저장하지 못했습니다", "Could not save"))),
         }
         cx.notify();
+    }
+
+    /// 고치던 파일을 모두 저장한다. 다른 파일이나 창으로 옮기거나 실행하기 직전에 부른다.
+    fn autosave(&mut self, cx: &mut Context<Self>) {
+        self.save_timer = None;
+        if self.settings.auto_save {
+            for i in 0..self.codes.len() {
+                if !self.codes[i].conflict {
+                    self.save_code(i, cx);
+                }
+            }
+        }
+    }
+
+    /// 글자를 넣을 때마다 다시 세어, 손을 멈춘 뒤에 한 번만 저장한다.
+    fn autosave_soon(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.auto_save {
+            return;
+        }
+        self.save_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_AFTER).await;
+            let _ = this.update(cx, |this, cx| this.autosave(cx));
+        }));
     }
 
     /// 충돌 해결: 디스크 내용을 받아들이거나 내 내용으로 덮는다.
@@ -846,7 +927,35 @@ impl Workspace {
         cx.notify();
     }
 
-    /// 편집기의 내용을 정리한다. 저장은 사용자가 하고, 되돌리기로 돌아갈 수 있다.
+    /// 바뀐 줄 가운데 프로젝트 서식과 다른 줄이 있는지 뒤에서 세어 둔다. 있을 때만 단추가 나온다.
+    fn look_for_untidy(&mut self, cx: &mut Context<Self>) {
+        let found = self.active.zip(self.model.clone()).map(|(a, m)| (&self.codes[a], m));
+        let Some((c, m)) = found.filter(|(c, _)| !c.readonly && !c.removed && debug::source_lang(&c.path).is_some())
+        else {
+            (self.untidy, self.untidy_task) = (0, None);
+            return;
+        };
+        let (path, disk, text) = (c.path.clone(), c.disk.clone(), c.editor.read(cx).value().to_string());
+        let same = path.clone();
+        let count = cx.background_executor().spawn(async move {
+            let rows = rows_to_tidy(&m, &path, &disk, &text);
+            match tidy::file(&m.project.root, &path, &text, Some(&rows)) {
+                Ok(new) if new != text => tidy::changed_rows(&text, &new).iter().map(|r| r.end() - r.start() + 1).sum(),
+                _ => 0u32,
+            }
+        });
+        self.untidy_task = Some(cx.spawn(async move |this, cx| {
+            let n = count.await as usize;
+            let _ = this.update(cx, |this, cx| {
+                if this.active.is_some_and(|a| this.codes[a].path == same) && this.untidy != n {
+                    this.untidy = n;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// 편집기의 내용을 정리한다. 되돌리기로 돌아갈 수 있다.
     fn tidy(&mut self, whole: bool, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(a), Some(m)) = (self.active, self.model.clone()) else { return };
         let l = self.lang;
@@ -854,28 +963,18 @@ impl Workspace {
         if c.readonly || c.removed {
             return;
         }
-        (self.notice, self.hint) = (None, None);
+        (self.notice, self.hint, self.undo) = (None, None, None);
         c.show_diff = false;
         let root = &m.project.root;
         let text = c.editor.read(cx).value().to_string();
-        let rows = (!whole).then(|| {
-            let old = match &m.review {
-                // 기준에 없던 파일은 모든 줄이 새것이다.
-                Ok(r) => {
-                    let one = std::slice::from_ref(&c.path);
-                    git::contents(root, &r.base, one).ok().map(|mut x| x.remove(&c.path).unwrap_or_default())
-                }
-                Err(_) => None,
-            };
-            tidy::changed_rows(&old.unwrap_or_else(|| c.disk.clone()).replace("\r\n", "\n"), &text)
-        });
+        let rows = (!whole).then(|| rows_to_tidy(&m, &c.path, &c.disk, &text));
         match tidy::file(root, &c.path, &text, rows.as_deref()) {
             Ok(new) if new == text => {
                 let what = match rows {
                     Some(r) if r.is_empty() => {
                         l.pick("기준과 비교해 바뀐 줄이 없습니다", "No changed lines since the base")
                     }
-                    _ => l.pick("고칠 것이 없습니다", "Nothing to tidy"),
+                    _ => l.pick("이미 프로젝트 서식에 맞습니다", "Already in the project's format"),
                 };
                 self.hint = Some(what.into());
             }
@@ -891,7 +990,16 @@ impl Workspace {
                 if let Some(b) = back {
                     b.focus(window, cx);
                 }
-                self.hint = Some(format!("{}: {n}", l.pick("정리한 줄", "Lines tidied")));
+                self.hint = Some(match l {
+                    Lang::Ko => {
+                        format!("{n}줄의 들여쓰기와 import 순서를 프로젝트 서식에 맞췄습니다. 코드의 뜻은 그대로입니다")
+                    }
+                    Lang::En => format!(
+                        "{n} lines now follow the project's indentation and import order. The code itself is unchanged"
+                    ),
+                });
+                self.undo = Some(Undo::Tidy(c.path.clone(), text.into()));
+                self.untidy = 0;
             }
             Err(Failed::Syntax) => {
                 self.notice = Some(
@@ -908,6 +1016,86 @@ impl Workspace {
             }
         }
         cx.notify();
+    }
+
+    /// 안내 옆의 되돌리기
+    fn undo_last(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.undo.take() {
+            Some(Undo::Tidy(path, before)) => {
+                if let Some(c) = self.active.map(|a| &self.codes[a]).filter(|c| c.path == path) {
+                    c.editor.update(cx, |e, cx| {
+                        let (at, scroll) = (e.cursor_position(), e.scroll_offset());
+                        e.replace_all(before, window, cx);
+                        e.set_cursor_position(at, window, cx);
+                        e.set_scroll_offset(scroll, cx);
+                    });
+                    self.look_for_untidy(cx);
+                }
+            }
+            Some(Undo::Revert(path, before)) => {
+                if let Some(root) = &self.root
+                    && let Err(e) = std::fs::write(root.join(&path), &*before)
+                {
+                    self.notice = Some(e.to_string());
+                }
+                self.pending.files.insert(path);
+                self.load(window, cx);
+            }
+            None => {}
+        }
+        self.hint = None;
+        cx.notify();
+    }
+
+    /// 파일 하나를 비교 기준의 내용으로 되돌린다. 먼저 묻고, 되돌린 뒤에도 한 번 물릴 수 있다.
+    fn revert_file(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((root, base)) =
+            self.model.as_ref().and_then(|m| Some((m.project.root.clone(), m.review.as_ref().ok()?.base.clone())))
+        else {
+            return;
+        };
+        let l = self.lang;
+        let from =
+            if self.base == "HEAD" { l.pick("마지막 커밋", "the last commit").into() } else { self.base.clone() };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &match l {
+                Lang::Ko => format!("이 파일을 {from}의 내용으로 되돌릴까요?"),
+                Lang::En => format!("Revert this file to {from}?"),
+            },
+            Some(&path),
+            &[l.pick("되돌리기", "Revert"), l.pick("취소", "Cancel")],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.save_timer = None;
+                let before = std::fs::read(root.join(&path)).ok();
+                match git::restore(&root, &base, &path) {
+                    Ok(()) => {
+                        // 고치던 내용도 함께 버린다. 디스크의 새 내용을 다시 읽는다.
+                        if let Some(c) = this.codes.iter_mut().find(|c| c.path == path && !c.removed) {
+                            (c.dirty, c.conflict) = (false, false);
+                            if let Loaded::Text(t) = code::load(&root.join(&path)) {
+                                c.disk = t.clone();
+                                replace_text(&c.editor, &t, window, cx);
+                            }
+                        }
+                        let name = path.rsplit('/').next().unwrap_or(&path);
+                        this.hint = Some(format!("{}: {name}", l.pick("되돌렸습니다", "Reverted")));
+                        this.undo = before.map(|b| Undo::Revert(path.clone(), Rc::new(b)));
+                        this.pending.files.insert(path);
+                        this.load(window, cx);
+                    }
+                    Err(e) => this.notice = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn toggle_diff(&mut self, _: &ToggleDiff, _: &mut Window, cx: &mut Context<Self>) {
@@ -933,7 +1121,20 @@ impl Workspace {
     }
 
     fn start_job(&mut self, command: String, kind: JobKind, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(cwd) = self.root.clone() else { return };
+        if let Some(cwd) = self.root.clone() {
+            self.start_job_in(cwd, command, kind, window, cx);
+        }
+    }
+
+    fn start_job_in(
+        &mut self,
+        cwd: PathBuf,
+        command: String,
+        kind: JobKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.autosave(cx);
         let agent = kind == JobKind::Agent;
         let title = match command.split_whitespace().next() {
             Some(_) => command.chars().take(40).collect(),
@@ -1000,6 +1201,8 @@ impl Workspace {
         if done {
             self.sup.remove(id);
             self.terms.remove(&id);
+            self.launched.remove(&id);
+            self.why.remove(&id);
         } else {
             self.sup.stop(id);
             self.keep_ticking(cx);
@@ -1023,7 +1226,39 @@ impl Workspace {
         if job.is_some_and(|id| self.jobs.iter().any(|j| j.id == id && matches!(j.state, JobState::Done(_)))) {
             self.end_debug(cx);
         }
+        self.explain_failures(cx);
         cx.notify();
+    }
+
+    /// 실행 구성이 실패로 끝났으면 출력에서 까닭을 찾는다.
+    fn explain_failures(&mut self, cx: &mut Context<Self>) {
+        for j in &self.jobs {
+            if !self.launched.contains_key(&j.id) || self.why.contains_key(&j.id) {
+                continue;
+            }
+            match &j.state {
+                JobState::Done(End::CouldNotStart(e)) => {
+                    let text = not_started(self.lang, e);
+                    self.why.insert(j.id, text.map(|text| Why { text, at: None, jdk: false }));
+                }
+                JobState::Done(End::Failed(_)) => {
+                    self.why.insert(j.id, None);
+                    let id = j.id;
+                    cx.spawn(async move |this, cx| {
+                        // 끝난 뒤에도 마지막 출력이 조금 늦게 온다.
+                        cx.background_executor().timer(Duration::from_millis(300)).await;
+                        let _ = this.update(cx, |this, cx| {
+                            let Some(text) = this.terms.get(&id).map(|t| t.read(cx).all_text()) else { return };
+                            let found = this.model.as_ref().and_then(|m| why(this.lang, &m.project, &text));
+                            this.why.insert(id, found);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+                _ => {}
+            }
+        }
     }
 
     /// 작업이 있을 때만 상태를 살핀다. 쉬고 있을 때는 아무 일도 하지 않는다.
@@ -1210,6 +1445,7 @@ impl Workspace {
 
     /// 닫아도 되면 참. 저장하지 않은 파일이나 실행 중인 작업이 있으면 묻고, 닫기를 고르면 스스로 닫는다.
     pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.autosave(cx);
         let (unsaved, running, l) = (self.unsaved(), self.running(), self.lang);
         if unsaved.is_empty() && running == 0 {
             return true;
@@ -1250,6 +1486,19 @@ impl Workspace {
     fn running(&self) -> usize {
         self.jobs.iter().filter(|j| matches!(j.state, JobState::Running)).count()
     }
+}
+
+/// 정리할 줄: 기준과 비교해 바뀐 줄
+fn rows_to_tidy(m: &Model, path: &str, disk: &str, text: &str) -> Vec<std::ops::RangeInclusive<u32>> {
+    let old = match &m.review {
+        // 기준에 없던 파일은 모든 줄이 새것이다.
+        Ok(r) => {
+            let one = [path.to_string()];
+            git::contents(&m.project.root, &r.base, &one).ok().map(|mut x| x.remove(path).unwrap_or_default())
+        }
+        Err(_) => None,
+    };
+    tidy::changed_rows(&old.unwrap_or_else(|| disk.to_string()).replace("\r\n", "\n"), text)
 }
 
 fn pos(line: u32) -> gpui_kit::component::input::Position {
@@ -1338,6 +1587,8 @@ fn apply_look(look: Look, window: &mut Window, cx: &mut App) {
 mod debug;
 #[path = "debug_view.rs"]
 mod debug_view;
+#[path = "menu.rs"]
+mod menu;
 #[path = "request.rs"]
 mod request;
 #[path = "view.rs"]
@@ -1483,6 +1734,8 @@ mod tests {
                     w.open_file(&g, window, cx);
                     w.title = Some(super::Row {
                         kind: super::Kind::Entry,
+                        mark: super::Mark::None,
+                        sql: None,
                         lead: lead.to_string().into(),
                         label: label.to_string().into(),
                         note: "".into(),

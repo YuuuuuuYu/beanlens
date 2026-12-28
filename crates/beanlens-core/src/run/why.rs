@@ -127,7 +127,13 @@ pub fn why(l: Lang, p: &Project, out: &str) -> Option<Why> {
             "The main class was not found",
         ),
         (
-            &["Unable to tunnel through proxy", "UnknownHostException", "Could not GET", "Could not transfer artifact"],
+            &[
+                "was not found in any of the following sources",
+                "Unable to tunnel through proxy",
+                "UnknownHostException",
+                "Could not GET",
+                "Could not transfer artifact",
+            ],
             "필요한 파일을 내려받지 못했습니다. 인터넷이나 사내 프록시 설정을 확인하세요",
             "A download failed. Check the network or proxy settings",
         ),
@@ -142,8 +148,36 @@ pub fn why(l: Lang, p: &Project, out: &str) -> Option<Why> {
             "The application failed to start. See Description in the output",
         ),
     ];
-    let hit = rules.iter().find(|(k, ..)| k.iter().any(|k| has(k)))?;
-    say(l.pick(hit.1, hit.2).into(), false)
+    match rules.iter().find(|(k, ..)| k.iter().any(|k| has(k))) {
+        Some(hit) => say(l.pick(hit.1, hit.2).into(), false),
+        None => say(tool_says(out)?, false),
+    }
+}
+
+/// 아는 까닭이 아니면 빌드 도구가 적은 말을 그대로 옮긴다.
+fn tool_says(out: &str) -> Option<String> {
+    let text = match out.rsplit_once("* What went wrong:") {
+        Some((_, rest)) => {
+            let lines = rest.lines().map(str::trim).skip_while(|l| l.is_empty()).take_while(|l| !l.is_empty());
+            lines.take(4).collect::<Vec<_>>().join(" ")
+        }
+        None => {
+            // 첫 줄이 까닭이고, 뒤는 도움말이다.
+            let l = out.lines().find_map(|l| l.trim().strip_prefix("[ERROR] ").filter(|l| !l.trim().is_empty()))?;
+            l.trim().to_string()
+        }
+    };
+    let short: String = text.chars().take(300).collect();
+    (!short.is_empty()).then_some(if short.len() < text.len() { format!("{short}…") } else { short })
+}
+
+/// 프로그램을 띄우지도 못했을 때
+pub fn not_started(l: Lang, error: &str) -> Option<String> {
+    let tool = [("gradle", "Gradle", "gradlew"), ("mvn", "Maven", "mvnw")].into_iter().find(|t| error.contains(t.0))?;
+    Some(match l {
+        Lang::Ko => format!("프로젝트에 {} 파일이 없고 이 컴퓨터에 {}도 설치되어 있지 않습니다", tool.2, tool.1),
+        Lang::En => format!("The project has no {} and {} is not installed on this computer", tool.2, tool.1),
+    })
 }
 
 /// 처음 나온 컴파일 오류: (프로젝트 안의 경로, 줄, 설명)
@@ -201,6 +235,13 @@ mod tests {
         assert!(w("Web server failed to start. Port 8080 was already in use.").unwrap().text.contains("포트 8080"));
         assert!(w("Description:\nFailed to configure a DataSource: 'url'").unwrap().text.contains("DB"));
         assert_eq!(w("Process finished with exit value 1"), None);
+        let t = w("FAILURE: Build failed\n\n* What went wrong:\nTask 'x' not found\nin root project.\n\n* Try:\n> Run")
+            .unwrap();
+        assert_eq!(t.text, "Task 'x' not found in root project.");
+        assert_eq!(
+            w("[INFO] a\n[ERROR] Unknown lifecycle phase \"x\".\n[ERROR] help").unwrap().text,
+            "Unknown lifecycle phase \"x\"."
+        );
     }
 
     #[test]

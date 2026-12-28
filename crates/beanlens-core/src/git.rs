@@ -188,6 +188,11 @@ pub fn patch(root: &Path, base: &str, path: &str, context: usize) -> Result<Stri
     Ok(out)
 }
 
+/// 작업 폴더의 파일 하나를 기준점의 내용으로 되돌린다. 스테이징한 것은 건드리지 않는다.
+pub fn restore(root: &Path, base: &str, path: &str) -> Result<(), String> {
+    run(root, &["--literal-pathspecs", "restore", "--source", base, "--worktree", "--", path]).map(drop)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineMark {
     Added,

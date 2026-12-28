@@ -307,3 +307,22 @@ fn clear_errors() {
     let p = Project::open(d.path()).unwrap();
     assert!(review(&p, &Index::build(&p), "HEAD").is_err());
 }
+
+#[test]
+fn one_file_can_go_back_to_the_base() {
+    for sub in ["", "back end/[api]"] {
+        let r = Repo::in_sub(sub);
+        let before = std::fs::read(r.sub.join(SVC)).unwrap();
+        r.edit(SVC, "\"CREATED\"", "\"NEW\"");
+        r.edit(API, "create", "create2");
+        let base = beanlens_core::git::base(&r.sub, "HEAD").unwrap();
+        beanlens_core::git::restore(&r.sub, &base, SVC).unwrap();
+        assert_eq!(std::fs::read(r.sub.join(SVC)).unwrap(), before);
+        assert_eq!(r.review().others.len() + r.review().changes.iter().filter(|c| c.file == SVC).count(), 0);
+        assert!(r.review().changes.iter().any(|c| c.file == API), "다른 파일은 그대로 둔다");
+        std::fs::remove_file(r.sub.join(MAPPER)).unwrap();
+        beanlens_core::git::restore(&r.sub, &base, MAPPER).unwrap();
+        assert!(r.sub.join(MAPPER).is_file(), "지운 파일도 되살린다");
+        assert!(beanlens_core::git::restore(&r.sub, &base, "없는파일").is_err());
+    }
+}

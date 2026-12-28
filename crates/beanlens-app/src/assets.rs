@@ -1,4 +1,4 @@
-//! 부품이 주는 아이콘에 디버깅 아이콘을 더한다.
+//! 부품이 주는 아이콘에 이 프로그램이 쓰는 것을 더한다. 대부분은 Lucide(ISC)의 것이다.
 
 use gpui_kit::{AssetSource, Result, SharedString};
 use std::borrow::Cow;
@@ -11,8 +11,69 @@ macro_rules! own {
     };
 }
 
-const OWN: &[(&str, &[u8])] =
-    own!["breakpoint", "breakpoint-unbound", "here", "resume", "step-over", "step-into", "step-out", "debug"];
+const OWN: &[(&str, &[u8])] = own![
+    "arrow-right",
+    "bot",
+    "box",
+    "breakpoint",
+    "breakpoint-unbound",
+    "calendar-clock",
+    "check",
+    "chevrons-down-up",
+    "chevrons-up-down",
+    "circle-dot",
+    "code",
+    "coffee",
+    "cog",
+    "columns-2",
+    "copy",
+    "crosshair",
+    "database",
+    "debug",
+    "ellipsis",
+    "external-link",
+    "file-code",
+    "file-cog",
+    "file-text",
+    "files",
+    "flask-conical",
+    "folder",
+    "folder-open",
+    "git-branch",
+    "git-compare",
+    "globe",
+    "hammer",
+    "here",
+    "info",
+    "layers",
+    "link-2-off",
+    "list-tree",
+    "logo",
+    "mail",
+    "package",
+    "panel-left",
+    "play",
+    "plug",
+    "power",
+    "radio",
+    "resume",
+    "rotate-cw",
+    "route",
+    "search",
+    "send",
+    "sparkles",
+    "square",
+    "step-into",
+    "step-out",
+    "step-over",
+    "table-2",
+    "terminal",
+    "triangle-alert",
+    "undo-2",
+    "wand-sparkles",
+    "workflow",
+    "zap"
+];
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {

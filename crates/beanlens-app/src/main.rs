@@ -5,6 +5,7 @@ mod code;
 mod keys;
 #[cfg(unix)]
 mod launch;
+mod look;
 mod model;
 mod nav;
 mod settings;

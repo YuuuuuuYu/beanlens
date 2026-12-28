@@ -2,7 +2,7 @@
 
 use beanlens_core::index::Index;
 use beanlens_core::project::Project;
-use beanlens_core::run::{Launch, Origin, PlanError, RunConfigs, RunKind, RunNote, TestSelect, find, plan};
+use beanlens_core::run::{Launch, Origin, PlanError, RunConfigs, RunKind, RunNote, TestSelect, find, of_file, plan};
 use beanlens_core::text::Lang;
 use std::path::Path;
 
@@ -310,4 +310,48 @@ fn broken_files_are_skipped() {
     assert_eq!(names, ["a", "ShopApplication", "BatchApplication"]);
     assert_eq!(c.selected, Some(1));
     assert_eq!(launch(&p, &c, "ShopApplication", None), Err(PlanError::NoBuildFile));
+}
+
+#[test]
+fn a_file_knows_what_it_can_run() {
+    let d = tempfile::tempdir().unwrap();
+    write(d.path(), &sources());
+    let nested = "package com.shop.order;\nclass NestedTest { class Inner { @ParameterizedTest void a() {} } }\n";
+    write(
+        d.path(),
+        &[
+            ("settings.gradle", ""),
+            ("api/src/test/java/com/shop/order/NestedTest.java", nested),
+            (
+                "api/src/test/java/com/shop/order/Fixtures.java",
+                "package com.shop.order;\nclass Fixtures { void a() {} }\n",
+            ),
+        ],
+    );
+    let (p, c) = open(d.path());
+    let kind = |f: &str| of_file(&p, &c, f).map(|c| c.kind);
+    assert!(matches!(kind("api/src/main/java/com/shop/ShopApplication.java"), Some(RunKind::Main(m)) if m.boot));
+    let class = |n: &str| Some(RunKind::Test { select: TestSelect::Class(vec![n.into()]), vm: vec![] });
+    assert_eq!(kind("api/src/test/java/com/shop/order/OrderTest.java"), class("com.shop.order.OrderTest"));
+    assert_eq!(kind("api/src/test/java/com/shop/order/NestedTest.java"), class("com.shop.order.NestedTest"));
+    assert_eq!(kind("api/src/test/java/com/shop/order/Fixtures.java"), None);
+    assert_eq!(kind("settings.gradle"), None);
+}
+
+#[test]
+fn a_tomcat_selection_falls_back_to_something_runnable() {
+    let d = tempfile::tempdir().unwrap();
+    write(d.path(), &sources());
+    write(
+        d.path(),
+        &[(
+            ".idea/workspace.xml",
+            r##"<project><component name="RunManager" selected="Tomcat Server.Tomcat 9">
+<configuration name="Tomcat 9" type="#com.intellij.j2ee.web.tomcat.TomcatRunConfigurationFactory" /></component></project>"##,
+        )],
+    );
+    let (_, c) = open(d.path());
+    let chosen = &c.configs[c.selected.unwrap()];
+    assert!(matches!(chosen.kind, RunKind::Main(_)), "{chosen:?}");
+    assert!(c.configs.iter().any(|c| c.name == "Tomcat 9"), "목록에는 남아 있어야 한다");
 }

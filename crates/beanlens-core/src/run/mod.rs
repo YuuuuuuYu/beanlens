@@ -165,6 +165,36 @@ fn boot_mains(ix: &Index) -> Vec<String> {
     out
 }
 
+/// 이 소스 파일에서 바로 실행할 수 있는 것: main 클래스나 테스트 클래스
+pub fn of_file(p: &Project, c: &RunConfigs, path: &str) -> Option<RunConfig> {
+    let f = p.files.iter().find(|f| f.path == path)?;
+    let FileData::Source(_, s) = &f.data else { return None };
+    if !f.is_test {
+        let own = |c: &&RunConfig| matches!(&c.kind, RunKind::Main(m) if s.types.iter().any(|t| jvm_name(s, &t.name) == m.class));
+        return c.configs.iter().find(own).cloned();
+    }
+    let test = |a: &crate::facts::Annotation| {
+        matches!(a.simple(), "Test" | "ParameterizedTest" | "RepeatedTest" | "TestFactory" | "ArchTest")
+    };
+    let t = s.types.iter().find(|t| {
+        !t.is_abstract
+            && !t.name.contains('.')
+            && s.types.iter().any(|x| {
+                // `@Nested`에만 테스트가 있어도 바깥 클래스를 실행한다.
+                (x.name == t.name || x.name.starts_with(&format!("{}.", t.name)))
+                    && x.methods.iter().any(|m| m.annotations.iter().any(test))
+            })
+    })?;
+    Some(RunConfig {
+        name: t.name.clone(),
+        origin: Origin::Source,
+        kind: RunKind::Test { select: TestSelect::Class(vec![jvm_name(s, &t.name)]), vm: vec![] },
+        env: vec![],
+        cwd: None,
+        notes: vec![],
+    })
+}
+
 fn jvm_name(s: &SourceFacts, ty: &str) -> String {
     let ty = ty.replace('.', "$");
     if s.package.is_empty() { ty } else { format!("{}.{ty}", s.package) }

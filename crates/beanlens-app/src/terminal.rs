@@ -303,6 +303,13 @@ impl Terminal {
         f
     }
 
+    /// 지나간 출력까지 모두. 화면 폭 때문에 나뉜 줄은 이어 붙인다.
+    pub fn all_text(&self) -> String {
+        let g = self.term.grid();
+        let end = Cell::new(g.bottommost_line(), g.last_column());
+        self.term.bounds_to_string(Cell::new(g.topmost_line(), Column(0)), end)
+    }
+
     fn cursor_at(&self) -> Point<Pixels> {
         let p = self.term.grid().cursor.point;
         let row = (p.line.0 + self.term.grid().display_offset() as i32).max(0) as f32;

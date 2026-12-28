@@ -2,7 +2,7 @@
 
 use beanlens_core::flow::{FlowNode, flow, reaching};
 use beanlens_core::git::FileStatus;
-use beanlens_core::index::{EntryKind, Index, Target};
+use beanlens_core::index::{BeanKind, EntryKind, Index, Query, Target};
 use beanlens_core::project::Project;
 use beanlens_core::review::{ChangeKind, Review, Status};
 use beanlens_core::text::{self, Lang};
@@ -31,10 +31,36 @@ pub enum Kind {
     File,
 }
 
+/// 무엇인지 한눈에 알아보게 하는 그림과 색을 고르는 기준
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mark {
+    #[default]
+    None,
+    Entry(EntryKind),
+    Controller,
+    Service,
+    Repository,
+    Component,
+    Query,
+    Table,
+    Entity,
+    Config,
+    Code,
+    Warning,
+    Changed,
+    Affected,
+    Unreached,
+    Folder,
+    File,
+}
+
 #[derive(Debug, Clone)]
 pub struct Node {
     pub id: String,
     pub kind: Kind,
+    pub mark: Mark,
+    /// 쿼리면 SQL 전체
+    pub sql: Option<String>,
     /// `POST`처럼 앞에 짧게 붙는 말
     pub lead: String,
     pub label: String,
@@ -59,6 +85,14 @@ impl Node {
         Node {
             id: id.into(),
             kind,
+            mark: match kind {
+                Kind::Query => Mark::Query,
+                Kind::Hint => Mark::Warning,
+                Kind::Dir => Mark::Folder,
+                Kind::File => Mark::File,
+                Kind::Section | Kind::Entry | Kind::Method | Kind::Change => Mark::None,
+            },
+            sql: None,
             lead: String::new(),
             label: label.into(),
             note: String::new(),
@@ -73,8 +107,9 @@ impl Node {
         }
     }
 
-    fn section(id: &str, label: &str, children: Vec<Node>) -> Option<Node> {
+    fn section(id: &str, mark: Mark, label: &str, children: Vec<Node>) -> Option<Node> {
         (!children.is_empty()).then(|| Node {
+            mark,
             note: children.len().to_string(),
             open: true,
             children,
@@ -86,6 +121,16 @@ impl Node {
     pub fn walk<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(self);
         self.children.iter().for_each(|c| c.walk(f));
+    }
+}
+
+/// 메서드가 맡은 층
+fn layer(ix: &Index, m: usize) -> Mark {
+    match ix.bean(ix.methods[m].ty).map(|b| b.kind) {
+        Some(BeanKind::Controller) => Mark::Controller,
+        Some(BeanKind::Service) => Mark::Service,
+        Some(BeanKind::Repository | BeanKind::Mapper) => Mark::Repository,
+        _ => Mark::Component,
     }
 }
 
@@ -115,6 +160,10 @@ fn flatten(mut n: Node, level: usize, out: &mut Vec<Node>) {
     children.into_iter().for_each(|c| flatten(c, level + 1, out));
 }
 
+fn sql_of(q: &Query) -> Option<String> {
+    Some(q.sql.trim().to_string()).filter(|s| !s.is_empty())
+}
+
 /// 목록에서는 테이블 이름이 가장 먼저 보이게 한다.
 fn query_note(l: Lang, ix: &Index, q: usize) -> String {
     let q = &ix.queries[q];
@@ -136,6 +185,7 @@ fn flow_node(l: Lang, ix: &Index, n: &FlowNode, id: &str, marks: &HashMap<Target
             let d = ix.method(m);
             let mut x = Node {
                 goto: at(ix.method_path(m), d.line, d.end_line),
+                mark: if merged.is_some() { Mark::Query } else { layer(ix, m) },
                 ..Node::new(&id, if merged.is_some() { Kind::Query } else { Kind::Method }, ix.method_name(m))
             };
             let tx = ix.tx(m).map(|t| t.label());
@@ -145,6 +195,7 @@ fn flow_node(l: Lang, ix: &Index, n: &FlowNode, id: &str, marks: &HashMap<Target
                 // XML에 적힌 쿼리는 SQL이 있는 곳으로 간다.
                 let y = &ix.queries[q];
                 x.goto = at(&ix.files[y.file].path, y.line, y.end_line);
+                x.sql = sql_of(y);
             } else if let Some(t) = &tx {
                 x.note = t.clone();
             }
@@ -157,6 +208,7 @@ fn flow_node(l: Lang, ix: &Index, n: &FlowNode, id: &str, marks: &HashMap<Target
                 note: query_note(l, ix, q),
                 details: query_details(l, ix, q),
                 goto: at(&ix.files[y.file].path, y.line, y.end_line),
+                sql: sql_of(y),
                 ..Node::new(&id, Kind::Query, y.name.clone())
             }
         }
@@ -193,6 +245,12 @@ fn change_node(l: Lang, r: &Review, i: usize, id: &str) -> Node {
         lead: text::change_kind(l, c.kind).into(),
         note: details.join(" / "),
         status: Some(c.status),
+        mark: match c.kind {
+            ChangeKind::Entity => Mark::Entity,
+            ChangeKind::Config | ChangeKind::Dependency => Mark::Config,
+            ChangeKind::Query => Mark::Query,
+            ChangeKind::Method | ChangeKind::Type => Mark::Code,
+        },
         goto: Some(Goto { path: c.file.clone(), line: c.line, end_line: c.end_line, removed }),
         details,
         ..Node::new(format!("{id}/c{i}"), Kind::Change, c.title.clone())
@@ -227,7 +285,8 @@ pub fn changes(l: Lang, ix: &Index, r: &Review) -> Vec<Node> {
         let i = &r.impacts[n];
         let id = format!("impact:{}:{}", i.module.as_deref().unwrap_or(""), i.label);
         let (lead, label) = split_label(&i.label);
-        let mut x = Node { lead, status: Some(i.status), ..Node::new(&id, Kind::Entry, label) };
+        let mut x =
+            Node { lead, status: Some(i.status), mark: Mark::Entry(i.kind), ..Node::new(&id, Kind::Entry, label) };
         x.note = match &i.before {
             Some(b) => format!("← {}", split_label(b).1),
             None => i.module.clone().filter(|_| multi).unwrap_or_default(),
@@ -255,30 +314,40 @@ pub fn changes(l: Lang, ix: &Index, r: &Review) -> Vec<Node> {
         .map(|o| Node {
             lead: text::other_reason(l, o.reason).into(),
             status: Some(file_status(o.status)),
+            mark: Mark::File,
             goto: Some(Goto { path: o.path.clone(), line: 1, end_line: 1, removed: o.status == FileStatus::Deleted }),
-            ..Node::new(format!("other:{}", o.path), Kind::Change, o.path.clone())
+            note: o.path.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default(),
+            ..Node::new(format!("other:{}", o.path), Kind::Change, o.path.rsplit('/').next().unwrap_or(&o.path))
         })
         .collect();
     [
-        Node::section("s:hints", l.pick("확인할 곳", "To check"), hints),
-        Node::section("s:changed", l.pick("바뀐 진입점", "Changed entry points"), part(&|s| s != Status::Affected)),
+        Node::section("s:hints", Mark::Warning, l.pick("확인할 곳", "To check"), hints),
+        Node::section(
+            "s:changed",
+            Mark::Changed,
+            l.pick("바뀐 진입점", "Changed entry points"),
+            part(&|s| s != Status::Affected),
+        ),
         Node::section(
             "s:affected",
+            Mark::Affected,
             l.pick("영향받는 진입점", "Affected entry points"),
             part(&|s| s == Status::Affected),
         ),
         Node::section(
             "s:unreached",
+            Mark::Unreached,
             l.pick("진입점을 찾지 못한 변경", "No entry point found"),
             r.unreached.iter().map(|i| change_node(l, r, *i, "unreached")).collect(),
         ),
-        Node::section("s:entity", l.pick("엔티티", "Entities"), of(&[ChangeKind::Entity])),
+        Node::section("s:entity", Mark::Entity, l.pick("엔티티", "Entities"), of(&[ChangeKind::Entity])),
         Node::section(
             "s:config",
+            Mark::Config,
             l.pick("설정과 의존성", "Config and dependencies"),
             of(&[ChangeKind::Config, ChangeKind::Dependency]),
         ),
-        Node::section("s:others", l.pick("그 밖의 파일", "Other files"), others),
+        Node::section("s:others", Mark::File, l.pick("그 밖의 파일", "Other files"), others),
     ]
     .into_iter()
     .flatten()
@@ -301,7 +370,7 @@ pub fn structure(l: Lang, ix: &Index, open: &HashSet<String>) -> Vec<Node> {
         let module = ix.module(e.method).unwrap_or("").to_string();
         let id = format!("entry{n}:{}", e.label);
         let (lead, label) = split_label(&e.label);
-        let mut x = Node { lead, lazy: true, ..Node::new(&id, Kind::Entry, label) };
+        let mut x = Node { lead, lazy: true, mark: Mark::Entry(e.kind), ..Node::new(&id, Kind::Entry, label) };
         x.goto = at(ix.method_path(e.method), ix.method(e.method).line, ix.method(e.method).end_line);
         x.details = vec![ix.method_name(e.method)];
         if open.contains(&id) {
@@ -315,7 +384,7 @@ pub fn structure(l: Lang, ix: &Index, open: &HashSet<String>) -> Vec<Node> {
         .filter_map(|((k, m), v)| {
             let name = text::entry_kind(l, k);
             let label = if m.is_empty() { name.to_string() } else { format!("{name}  {m}") };
-            Node::section(&format!("g:{k:?}:{m}"), &label, v)
+            Node::section(&format!("g:{k:?}:{m}"), Mark::Entry(k), &label, v)
         })
         .collect();
 
@@ -333,6 +402,7 @@ pub fn structure(l: Lang, ix: &Index, open: &HashSet<String>) -> Vec<Node> {
             let mut x = Node {
                 note: format!("{} {}  {} {w}", l.pick("읽기", "read"), qs.len() - w, l.pick("쓰기", "write")),
                 lazy: true,
+                mark: Mark::Table,
                 ..Node::new(&id, Kind::Dir, t)
             };
             if open.contains(&id) {
@@ -342,7 +412,7 @@ pub fn structure(l: Lang, ix: &Index, open: &HashSet<String>) -> Vec<Node> {
             x
         })
         .collect();
-    out.extend(Node::section("s:tables", l.pick("테이블", "Tables"), tables));
+    out.extend(Node::section("s:tables", Mark::Table, l.pick("테이블", "Tables"), tables));
     out
 }
 
@@ -359,6 +429,7 @@ fn table_query(l: Lang, ix: &Index, q: usize, id: &str) -> Node {
             let (lead, label) = split_label(&e.label);
             Node {
                 lead,
+                mark: Mark::Entry(e.kind),
                 goto: at(ix.method_path(e.method), ix.method(e.method).line, ix.method(e.method).end_line),
                 ..Node::new(format!("{id}/e{n}"), Kind::Entry, label)
             }
@@ -368,6 +439,7 @@ fn table_query(l: Lang, ix: &Index, q: usize, id: &str) -> Node {
         note: query_note(l, ix, q),
         details: query_details(l, ix, q),
         goto: at(&ix.files[y.file].path, y.line, y.end_line),
+        sql: sql_of(y),
         children,
         ..Node::new(&id, Kind::Query, y.name.clone())
     }

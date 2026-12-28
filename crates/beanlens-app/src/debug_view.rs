@@ -3,14 +3,53 @@
 use super::debug::{CONTINUE, INTO, OUT, OVER, Session};
 use super::*;
 use beanlens_core::index::BeanKind;
-use beanlens_core::run::RunKind;
+use beanlens_core::run::{RunKind, jdk};
 use beanlens_debug::{Frame, Note, VarKind, Variable};
 use gpui_kit::component::Icon;
+use gpui_kit::component::menu::PopupMenu;
+use look::icon;
 
 const LINE: Pixels = px(22.);
 
-fn icon(name: &str) -> Icon {
-    Icon::default().path(format!("beanlens/{name}.svg"))
+/// 쓸 JDK 고르기. `again`이 있으면 고른 다음 그 실행을 다시 한다.
+pub(super) fn jdk_items(view: &Entity<Workspace>, mut menu: PopupMenu, again: Option<JobId>, cx: &App) -> PopupMenu {
+    let this = view.read(cx);
+    let l = this.lang;
+    let picked = this.picked_jdk().map(|p| p.to_path_buf());
+    let machine = jdk::Machine::read();
+    let auto = this.model.as_ref().zip(this.config()).and_then(|(m, c)| jdk::pick(c, &m.project, &machine, None).ok());
+    let auto = match auto.and_then(|c| c.jdk) {
+        Some(j) => format!("{} (JDK {})", l.pick("저절로 고르기", "Automatic"), j.version),
+        None => l.pick("저절로 고르기", "Automatic").into(),
+    };
+    let on = |home: Option<PathBuf>| {
+        let view = view.clone();
+        move |_: &ClickEvent, w: &mut Window, cx: &mut App| {
+            view.update(cx, |t, cx| {
+                t.choose_jdk(home.clone(), cx);
+                if let Some(id) = again {
+                    t.run_again(id, w, cx);
+                }
+            })
+        }
+    };
+    menu = menu.max_h(px(420.)).scrollable(true);
+    menu = menu.item(PopupMenuItem::new(auto).checked(picked.is_none()).on_click(on(None))).separator();
+    for j in machine.installed.iter().rev() {
+        let name = format!("JDK {}   {}", j.version, j.home.display());
+        menu = menu.item(
+            PopupMenuItem::new(name).checked(picked.as_ref() == Some(&j.home)).on_click(on(Some(j.home.clone()))),
+        );
+    }
+    if machine.installed.is_empty() {
+        menu = menu.label(l.pick("찾은 JDK가 없습니다", "No JDK found"));
+    }
+    let view = view.clone();
+    menu.separator().item(
+        PopupMenuItem::new(l.pick("폴더 고르기…", "Choose a folder…"))
+            .icon(icon("folder-open"))
+            .on_click(move |_, w, cx| view.update(cx, |t, cx| t.browse_jdk(w, cx))),
+    )
 }
 
 impl Workspace {
@@ -23,18 +62,19 @@ impl Workspace {
         let label = current.as_ref().map(|c| c.name.clone()).unwrap_or_else(|| self.t("실행 구성", "Run").into());
         let running = self.config_job();
         let attach = matches!(current.as_ref().map(|c| &c.kind), Some(RunKind::Attach { .. }));
-        let usable = current.as_ref().is_some_and(|c| !matches!(c.kind, RunKind::Unsupported(_)));
         let name = current.as_ref().map(|c| c.name.clone());
         let l = self.lang;
         let picker = Button::new("config")
             .outline()
-            .xsmall()
-            .max_w(px(220.))
+            .small()
+            .max_w(px(240.))
             .label(label)
-            .icon(IconName::ChevronDown)
-            .tooltip(l.pick("실행 구성", "Run configuration").to_string())
-            .dropdown_menu(move |menu, _, _| {
-                let mut menu = menu.max_h(px(480.)).scrollable(true);
+            .icon(icon("power").size(px(13.)).text_color(Tone::Green.color(cx)))
+            .dropdown_caret(true)
+            .tooltip(l.pick("무엇을 실행할지와 JDK 고르기", "Choose what to run, and the JDK").to_string())
+            .dropdown_menu(move |menu, window, cx| {
+                let mut menu = menu.label(l.pick("실행할 것", "What to run"));
+                let owner = view.clone();
                 for c in &configs {
                     let (view, n) = (view.clone(), c.name.clone());
                     let from = match (&c.kind, c.origin.label()) {
@@ -51,6 +91,9 @@ impl Workspace {
                 if configs.is_empty() {
                     menu = menu.label(l.pick("실행할 main 클래스를 찾지 못했습니다", "No main class found"));
                 }
+                menu = menu.separator().submenu_with_icon(Some(icon("coffee")), "JDK", window, cx, move |m, _, cx| {
+                    jdk_items(&owner, m, None, cx)
+                });
                 menu = menu.separator().label(l.pick("떠 있는 JVM에 디버거 연결", "Attach to a running JVM"));
                 for port in [5005u16, 8000] {
                     let view = view.clone();
@@ -61,13 +104,13 @@ impl Workspace {
                 }
                 menu
             });
-        let mut bar = h_flex().gap_1().items_center().child(picker);
+        let mut bar = h_flex().gap_1p5().items_center().child(picker);
         if let Some(id) = running {
             bar = bar.child(
                 Button::new("stop-config")
                     .outline()
-                    .xsmall()
-                    .icon(IconName::Square)
+                    .small()
+                    .icon(icon("square").size(px(13.)).text_color(Tone::Red.color(cx)))
                     .label(l.pick("멈추기", "Stop"))
                     .tooltip_with_action(
                         l.pick("멈추기", "Stop").to_string(),
@@ -81,10 +124,9 @@ impl Workspace {
                 bar = bar.child(
                     Button::new("run-config")
                         .outline()
-                        .xsmall()
-                        .icon(IconName::Play)
+                        .small()
+                        .icon(icon("play").size(px(13.)).text_color(Tone::Green.color(cx)))
                         .label(l.pick("실행", "Run"))
-                        .disabled(!usable)
                         .tooltip_with_action(
                             l.pick("실행", "Run").to_string(),
                             &RunConfigured,
@@ -97,10 +139,9 @@ impl Workspace {
             bar = bar.child(
                 Button::new("debug-config")
                     .outline()
-                    .xsmall()
-                    .icon(icon("debug"))
+                    .small()
+                    .icon(icon("debug").size(px(13.)).text_color(Tone::Orange.color(cx)))
                     .label(text)
-                    .disabled(!usable)
                     .tooltip_with_action(text.to_string(), &DebugConfigured, Some(&self.key_context()))
                     .on_click(cx.listener(|t, _, w, cx| t.run_selected(true, w, cx))),
             );
@@ -117,7 +158,8 @@ impl Workspace {
         }
         let l = self.lang;
         let t = cx.theme();
-        let (muted, border, warning, danger) = (t.muted_foreground, t.border, t.warning, t.danger);
+        let (muted, border, danger) = (t.muted_foreground, t.border, t.danger);
+        let (warning, go) = (Tone::Orange.color(cx), Tone::Green.color(cx));
         let stopped = self.debug.as_ref().and_then(|d| d.stop.as_ref());
         let status = match (&self.debug, stopped) {
             (None, _) => String::new(),
@@ -132,12 +174,15 @@ impl Workspace {
         };
         let is_stopped = stopped.is_some();
         let context = self.key_context();
-        let step = |id: &'static str, name: &'static str, tip: &str, action: &dyn Action| {
-            Button::new(id).ghost().xsmall().icon(icon(name)).disabled(!is_stopped).tooltip_with_action(
-                tip.to_string(),
-                action,
-                Some(&context),
-            )
+        // 누를 수 있을 때는 이름까지 보인다.
+        let step = |id: &'static str, name: &'static str, short: &'static str, tip: &str, action: &dyn Action| {
+            Button::new(id)
+                .ghost()
+                .xsmall()
+                .icon(icon(name).when(is_stopped, |i| i.text_color(go)))
+                .when(is_stopped, |b| b.label(short))
+                .disabled(!is_stopped)
+                .tooltip_with_action(tip.to_string(), action, Some(&context))
         };
         let own = self.debug.as_ref().is_some_and(|d| d.job.is_some());
         let n = self.bps.len();
@@ -159,26 +204,50 @@ impl Workspace {
             .text_size(px(12.))
             .when(self.debug.is_some(), |d| {
                 d.child(
-                    step("dbg-go", "resume", l.pick("계속", "Continue"), &Continue)
-                        .on_click(cx.listener(|t, _, _, cx| t.debug_step(CONTINUE, cx))),
+                    step(
+                        "dbg-go",
+                        "resume",
+                        l.pick("계속", "Continue"),
+                        l.pick("다음 중단점까지 실행", "Run to the next breakpoint"),
+                        &Continue,
+                    )
+                    .on_click(cx.listener(|t, _, _, cx| t.debug_step(CONTINUE, cx))),
                 )
                 .child(
-                    step("dbg-over", "step-over", l.pick("한 줄 실행", "Step over"), &StepOver)
-                        .on_click(cx.listener(|t, _, _, cx| t.debug_step(OVER, cx))),
+                    step(
+                        "dbg-over",
+                        "step-over",
+                        l.pick("한 줄", "Over"),
+                        l.pick("이 줄을 실행하고 다음 줄에서 멈추기", "Run this line and stop at the next"),
+                        &StepOver,
+                    )
+                    .on_click(cx.listener(|t, _, _, cx| t.debug_step(OVER, cx))),
                 )
                 .child(
-                    step("dbg-into", "step-into", l.pick("안으로 들어가기", "Step into"), &StepInto)
-                        .on_click(cx.listener(|t, _, _, cx| t.debug_step(INTO, cx))),
+                    step(
+                        "dbg-into",
+                        "step-into",
+                        l.pick("안으로", "Into"),
+                        l.pick("이 줄에서 부르는 메서드 안으로 들어가기", "Step into the method this line calls"),
+                        &StepInto,
+                    )
+                    .on_click(cx.listener(|t, _, _, cx| t.debug_step(INTO, cx))),
                 )
                 .child(
-                    step("dbg-out", "step-out", l.pick("밖으로 나가기", "Step out"), &StepOut)
-                        .on_click(cx.listener(|t, _, _, cx| t.debug_step(OUT, cx))),
+                    step(
+                        "dbg-out",
+                        "step-out",
+                        l.pick("밖으로", "Out"),
+                        l.pick("이 메서드를 마치고 부른 곳으로 나가기", "Finish this method and return to its caller"),
+                        &StepOut,
+                    )
+                    .on_click(cx.listener(|t, _, _, cx| t.debug_step(OUT, cx))),
                 )
                 .child(
                     Button::new("dbg-stop")
                         .ghost()
                         .xsmall()
-                        .icon(if own { IconName::Square } else { IconName::Close })
+                        .icon(icon(if own { "square" } else { "plug" }).text_color(danger))
                         .tooltip(
                             if own {
                                 l.pick("프로그램 멈추기", "Stop the program")
@@ -294,8 +363,22 @@ impl Workspace {
             ),
             Some(v) => self.var_rows(d, v, "", 0, &mut vars, cx),
         }
-        let pane = |id: &'static str, rows: Vec<AnyElement>| {
-            v_flex().id(id).size_full().py_1().overflow_y_scroll().text_size(px(12.5)).children(rows)
+        let pane = |id: &'static str, name: &'static str, rows: Vec<AnyElement>| {
+            v_flex()
+                .size_full()
+                .child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .flex_none()
+                        .border_b_1()
+                        .border_color(border)
+                        .text_size(px(11.5))
+                        .font_semibold()
+                        .text_color(muted)
+                        .child(name),
+                )
+                .child(v_flex().id(id).flex_1().min_h_0().py_1().overflow_y_scroll().text_size(px(12.5)).children(rows))
         };
         Some(
             v_flex()
@@ -307,13 +390,12 @@ impl Workspace {
                 .child(
                     div().flex_1().min_h_0().child(
                         h_resizable("debug-panes")
-                            .child(
-                                resizable_panel()
-                                    .size(px(240.))
-                                    .size_range(px(160.)..px(700.))
-                                    .child(pane("frames", rows)),
-                            )
-                            .child(resizable_panel().child(pane("variables", vars))),
+                            .child(resizable_panel().size(px(240.)).size_range(px(160.)..px(700.)).child(pane(
+                                "frames",
+                                l.pick("호출 순서 (위가 지금)", "Call stack (latest first)"),
+                                rows,
+                            )))
+                            .child(resizable_panel().child(pane("variables", l.pick("변수", "Variables"), vars))),
                     ),
                 )
                 .into_any_element(),

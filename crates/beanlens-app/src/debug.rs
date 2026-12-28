@@ -4,7 +4,7 @@ use super::*;
 use beanlens_core::facts::Lang as Source;
 use beanlens_core::parse::lines::breakable;
 use beanlens_core::project::FileData;
-use beanlens_core::run::{self, RunConfig, RunKind};
+use beanlens_core::run::{self, RunConfig, RunKind, jdk};
 use beanlens_debug::{Breakpoint, Command, Debugger, Depth, Event, Frame, Sink, Sources, Stop, Variable};
 use beanlens_run::Step;
 use std::path::Path;
@@ -211,8 +211,14 @@ impl Workspace {
     }
 
     pub(super) fn run_selected(&mut self, debug: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(c) = self.config().cloned() else { return };
         self.notice = None;
+        let Some(c) = self.config().cloned() else {
+            let why = self.t(
+                "실행할 것을 찾지 못했습니다. @SpringBootApplication이 붙은 main 클래스나 IntelliJ·Eclipse 실행 구성이 있어야 합니다",
+                "Nothing to run. A main class with @SpringBootApplication or an IntelliJ/Eclipse run configuration is needed",
+            );
+            return self.fail(why.into(), cx);
+        };
         if let RunKind::Attach { host, port } = &c.kind {
             return self.attach(c.name.clone(), host.clone(), *port, window, cx);
         }
@@ -222,8 +228,16 @@ impl Workspace {
         self.run_config(c, debug, window, cx);
     }
 
-    pub(super) fn run_config(&mut self, c: RunConfig, debug: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn run_config(&mut self, mut c: RunConfig, debug: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(m) = self.model.clone() else { return };
+        self.autosave(cx);
+        let asked = c.clone();
+        let machine = jdk::Machine::read();
+        jdk::resolve_named(&mut c, &machine);
+        let choice = match jdk::pick(&c, &m.project, &machine, self.picked_jdk()) {
+            Ok(j) => j,
+            Err(e) => return self.fail(run::error(self.lang, &e), cx),
+        };
         let mut port = None;
         let mut prepared = None;
         if debug {
@@ -234,10 +248,11 @@ impl Workspace {
             }
         }
         let work = Settings::file().and_then(|f| Some(f.parent()?.join("run"))).unwrap_or_else(std::env::temp_dir);
-        let l = match run::plan(&c, &m.project, port, &work, self.lang) {
+        let mut l = match run::plan(&c, &m.project, port, &work, self.lang) {
             Ok(l) => l,
             Err(e) => return self.fail(run::error(self.lang, &e), cx),
         };
+        jdk::apply(&mut l, &choice, self.lang);
         let steps: Vec<Step> = l
             .steps
             .iter()
@@ -258,6 +273,7 @@ impl Workspace {
         let spec = JobSpec { title: c.name.clone(), cwd, steps, kind: JobKind::Command, ..Default::default() };
         let id = self.submit(spec, Some(&intro), window, cx);
         self.run_jobs.insert(c.name.clone(), id);
+        self.launched.insert(id, (asked, debug));
         let unsaved = self.unsaved();
         if !unsaved.is_empty() {
             let why = self
@@ -266,6 +282,61 @@ impl Workspace {
         }
         if let Some((d, rx)) = prepared {
             self.begin(d, rx, Some(id), c.name.clone(), window, cx);
+        }
+    }
+
+    /// 이 프로젝트에 직접 고른 JDK
+    pub(super) fn picked_jdk(&self) -> Option<&Path> {
+        self.settings.jdk.get(self.root.as_ref()?).map(PathBuf::as_path)
+    }
+
+    /// `None`이면 저절로 고르게 한다.
+    pub(super) fn choose_jdk(&mut self, home: Option<PathBuf>, cx: &mut Context<Self>) {
+        if let Some(r) = self.root.clone() {
+            match home {
+                Some(h) => self.settings.jdk.insert(r, h),
+                None => self.settings.jdk.remove(&r),
+            };
+            self.settings.save();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn browse_jdk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ask = self.t("JDK 폴더", "JDK folder").to_string();
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(ask.into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(p))) = rx.await else { return };
+            let Some(p) = p.into_iter().next() else { return };
+            let _ = this.update(cx, |this, cx| {
+                // macOS의 묶음은 안쪽에 진짜 폴더가 있다.
+                let hit = [p.clone(), p.join("Contents/Home")].iter().find_map(|p| jdk::Jdk::at(p));
+                match hit {
+                    Some(j) => this.choose_jdk(Some(j.home), cx),
+                    None => this.fail(
+                        this.t(
+                            "JDK 폴더가 아닙니다. bin 안에 java와 javac가 있는 폴더를 고르세요",
+                            "Not a JDK. Pick the folder whose bin has java and javac",
+                        )
+                        .into(),
+                        cx,
+                    ),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 실패한 실행을 같은 방식으로 다시 한다.
+    pub(super) fn run_again(&mut self, id: JobId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((c, debug)) = self.launched.get(&id).cloned() {
+            self.close_job(id, window, cx);
+            self.run_config(c, debug, window, cx);
         }
     }
 

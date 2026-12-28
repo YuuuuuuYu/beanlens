@@ -57,8 +57,12 @@ pub struct Settings {
     pub imported: Option<Imported>,
     /// 선택 기능: 소스 위에서 API를 바로 불러 본다
     pub api_call: bool,
+    /// 고친 내용을 저절로 저장한다
+    pub auto_save: bool,
     /// 프로젝트마다 고른 실행 구성
     pub run: HashMap<PathBuf, String>,
+    /// 프로젝트마다 고른 JDK. 없으면 저절로 고른다
+    pub jdk: HashMap<PathBuf, PathBuf>,
 }
 
 impl Default for Settings {
@@ -76,7 +80,9 @@ impl Default for Settings {
             keys: None,
             imported: None,
             api_call: false,
+            auto_save: true,
             run: HashMap::new(),
+            jdk: HashMap::new(),
         }
     }
 }
@@ -135,6 +141,7 @@ impl Settings {
         self.recent.truncate(8);
         // 목록에서 빠진 프로젝트의 선택도 잊는다.
         self.run.retain(|p, _| self.recent.contains(p));
+        self.jdk.retain(|p, _| self.recent.contains(p));
     }
 }
 
@@ -145,7 +152,7 @@ mod tests {
     #[test]
     fn old_or_partial_files_still_load() {
         let s: Settings = serde_json::from_str(r#"{"layout":"command","unknown":1}"#).unwrap();
-        assert_eq!((s.layout, s.max_agents), (Layout::Command, 1));
+        assert_eq!((s.layout, s.max_agents, s.auto_save), (Layout::Command, 1, true));
         let again: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(s, again);
     }
