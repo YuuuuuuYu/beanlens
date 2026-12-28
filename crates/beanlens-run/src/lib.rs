@@ -499,18 +499,39 @@ fn windows_program(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
         .find(|f| f.is_file())
 }
 
+/// 배치 파일을 부르는 한 줄. cmd는 따옴표가 여럿이면 맨 앞과 맨 뒤의 것을 떼어 버려서, 프로그램과
+/// 인자에 모두 빈칸이 있으면 경로가 중간에서 잘린다. 변수에 담아 넘기면 떼지 않는다.
+fn batch_line(argv: &[String]) -> String {
+    let quote = |a: &String| {
+        let plain = |c: char| c.is_alphanumeric() || "-_./\\:@+~*#$".contains(c);
+        if !a.is_empty() && a.chars().all(plain) { a.clone() } else { format!("\"{}\"", a.replace('"', "\\\"")) }
+    };
+    argv.iter().map(quote).collect::<Vec<_>>().join(" ")
+}
+
+fn is_batch(program: &str) -> bool {
+    let p = program.to_ascii_lowercase();
+    p.ends_with(".bat") || p.ends_with(".cmd")
+}
+
 fn step_command(s: &Step) -> Result<CommandBuilder, String> {
-    let program = s.argv.first().ok_or("실행할 프로그램이 없습니다")?;
-    let mut c = CommandBuilder::new(program);
+    let mut argv = s.argv.clone();
+    let program = argv.first_mut().ok_or("실행할 프로그램이 없습니다")?;
+    let mut c = CommandBuilder::new(&*program);
     for (k, v) in &s.env {
         c.env(k, v);
     }
-    if cfg!(windows)
-        && let Some(p) = c.get_env("PATH").and_then(|path| windows_program(program, path))
-    {
-        c.get_argv_mut()[0] = p.into();
+    if cfg!(windows) {
+        if let Some(p) = c.get_env("PATH").and_then(|path| windows_program(program, path)) {
+            *program = p.to_string_lossy().into_owned();
+        }
+        if is_batch(program) {
+            c.env(COMMAND, batch_line(&argv));
+            argv = ["cmd.exe", "/D", "/C", &format!("%{COMMAND}%")].map(String::from).to_vec();
+        }
+        c.get_argv_mut()[0] = argv[0].clone().into();
     }
-    c.args(&s.argv[1..]);
+    c.args(&argv[1..]);
     let mut parts: Vec<String> = s.classpath.iter().map(|p| p.to_string_lossy().into_owned()).collect();
     for f in &s.classpath_files {
         let read = std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?;
@@ -537,7 +558,7 @@ fn spawn(spec: &JobSpec, step: usize, id: JobId, on_output: OnOutput) -> Result<
         if !spec.command.is_empty() {
             // 인자로 넘기면 따옴표가 `\"`로 바뀌어 cmd가 알아듣지 못한다. 변수로 넘기면 적은 그대로 읽는다.
             c.env(COMMAND, &spec.command);
-            c.args(["/D", "/C", &format!("%{COMMAND}%")]);
+            c.args(["/C", &format!("%{COMMAND}%")]);
         }
         c
     } else {
@@ -581,7 +602,23 @@ fn spawn(spec: &JobSpec, step: usize, id: JobId, on_output: OnOutput) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::windows_program;
+    use super::{batch_line, windows_program};
+
+    #[test]
+    fn batch_arguments_are_quoted_for_cmd() {
+        let line = |a: &[&str]| batch_line(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            line(&[
+                r"C:\my shop\gradlew.bat",
+                "--console=plain",
+                "--init-script",
+                r"C:\Users\hong gil\run.gradle",
+                "a:run"
+            ]),
+            r#""C:\my shop\gradlew.bat" "--console=plain" --init-script "C:\Users\hong gil\run.gradle" a:run"#
+        );
+        assert_eq!(line(&["x.cmd", "a&b", "", "내 가게", "C:\\가게"]), r#"x.cmd "a&b" "" "내 가게" C:\가게"#);
+    }
 
     #[test]
     fn windows_skips_the_unix_script() {

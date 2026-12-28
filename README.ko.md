@@ -1,3 +1,5 @@
+<img src="packaging/icon/beanlens.svg" width="96" align="right" alt="">
+
 # beanlens
 
 [English](README.md)
@@ -18,7 +20,11 @@ AI가 고친 Spring 코드를 **파일이 아니라 Spring 단위로** 확인하
 - **Java와 Kotlin**, Gradle과 Maven, 멀티 모듈. 프로젝트를 빌드하거나 실행하지 않고 읽습니다.
 - **디버깅**: 소스에 중단점을 걸고 한 줄씩 실행합니다. 스택은 컨트롤러 → 서비스 → 저장소만 보이고 프록시와 라이브러리는 접힙니다. 변수를 볼 때 메서드를 부르지 않아서 지연 로딩이 일어나지 않습니다.
 - **실행 구성 가져오기**: IntelliJ(`.idea`, `.run`)와 Eclipse(`.launch`, 작업 공간)의 Spring Boot, Application, Gradle, Maven, JUnit, Remote 구성을 읽습니다. 설정이 없으면 `@SpringBootApplication`을 찾아 바로 실행합니다.
-- **코드 정리**: 에이전트가 고친 줄만 프로젝트의 들여쓰기와 import 순서(`.editorconfig`, IntelliJ, Eclipse 설정)에 맞춥니다. 빌드에 Spotless나 ktlint가 있으면 그것을 실행합니다.
+- **JDK 저절로 고르기**: IntelliJ가 받아 둔 JDK까지 찾아 프로젝트의 자바 버전과 Gradle 버전에 맞는 것으로 실행합니다. `JAVA_HOME`을 잡지 않아도 됩니다.
+- **실패한 까닭**: 실행이 실패하면 출력에서 까닭을 찾아 알려 주고, 컴파일 오류면 그 줄로 바로 갑니다.
+- **서식 맞추기**: 에이전트가 고친 줄이 프로젝트의 들여쓰기나 import 순서(`.editorconfig`, IntelliJ, Eclipse 설정)와 다를 때만 단추가 나옵니다. 누르면 그 줄만 맞춥니다. 빌드에 Spotless나 ktlint가 있으면 그것을 실행할 수도 있습니다.
+- **자동 저장**: IntelliJ처럼 손을 멈추거나, 다른 파일이나 창으로 옮기거나, 실행할 때 저장합니다. 그 사이 에이전트가 고친 파일은 덮어쓰지 않고 묻습니다.
+- **우클릭 메뉴**: 목록의 줄에서 변경 비교, 테스트 실행, 중단점, 요청 보내기, SQL 복사, 변경 되돌리기, 에이전트에 위치 넣기를 바로 합니다.
 - **쓰던 단축키 그대로**: IntelliJ나 Eclipse에서 직접 바꾼 단축키를 설정 메뉴에서 가져옵니다.
 - **API 호출** (선택 기능): API를 골라 코드에서 만든 요청을 보내고 응답을 봅니다. 설정의 추가 기능에서 켭니다.
 - **에이전트 실행**: 동시에 실행할 수를 정하면 나머지는 기다립니다. 작업이 끝나면 떨어져 나간 데몬까지 정리합니다.
@@ -38,7 +44,25 @@ AI가 고친 Spring 코드를 **파일이 아니라 Spring 단위로** 확인하
 
 ## 설치
 
-[Releases](https://github.com/YuuuuuuYu/beanlens/releases)에서 운영체제에 맞는 파일을 받습니다. `git`이 설치되어 있어야 합니다. 지금은 **서명하지 않은** 초기 시험판입니다.
+`git`이 설치되어 있어야 합니다. 아래 한 줄이면 받고, 확인하고, 설치하고, 실행까지 합니다. 갱신할 때도 같은 줄을 다시 실행합니다. 관리자 권한은 필요 없습니다.
+
+**Windows** (PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/YuuuuuuYu/beanlens/main/install.ps1 | iex
+```
+
+**macOS, Linux**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/YuuuuuuYu/beanlens/main/install.sh | sh
+```
+
+이렇게 설치하면 "Windows의 PC 보호" 같은 경고 창을 거치지 않습니다. 그 경고는 **브라우저로 받은** 파일에 붙는 표시 때문에 나오기 때문입니다. 대신 스크립트가 릴리스에 함께 올라간 SHA-256 값과 받은 파일을 견주고, 다르면 설치하지 않습니다. 무엇을 하는지 먼저 보고 싶으면 [install.ps1](install.ps1)과 [install.sh](install.sh)를 읽어 보세요. 지울 때는 Windows는 설정 → 앱, macOS는 앱을 휴지통으로 옮기면 됩니다.
+
+### 직접 받기
+
+[Releases](https://github.com/YuuuuuuYu/beanlens/releases)에서 운영체제에 맞는 파일을 받습니다. 지금은 **서명하지 않은** 초기 시험판이라 처음 실행할 때 경고가 나옵니다. 서명 계획은 [배포와 서명](docs/signing.md)에 적었습니다.
 
 | 운영체제 | 파일 | 받은 뒤 |
 |---|---|---|
@@ -78,10 +102,16 @@ beanlens-app ~/work/my-spring-project
 |---|---|
 | ctrl-1 / 2 / 3 | 소스 / 명령 / 분할 |
 | ctrl-k | 찾기 |
-| ctrl-d | 차이 보기 |
-| ctrl-s | 저장. 그 사이 다른 곳에서 바뀐 파일은 덮어쓰지 않습니다 |
+| ctrl-d | 코드와 변경 비교 바꾸기 |
+| ctrl-s | 바로 저장. 보통은 저절로 저장됩니다. 설정에서 끌 수 있습니다 |
 | ctrl-shift-t | 새 터미널 |
 | ctrl-r | 다시 읽기 |
+
+### 목록
+
+![우클릭 메뉴](docs/images/menu.png)
+
+왼쪽의 그림은 무엇인지(컨트롤러, 서비스, 저장소, 쿼리)를, 오른쪽 표시는 어떻게 바뀌었는지(추가, 변경, 삭제, 영향)를 나타냅니다. 뜻은 목록 위의 ⓘ에서 볼 수 있습니다.
 
 ### 실행과 디버깅
 
@@ -96,15 +126,17 @@ beanlens-app ~/work/my-spring-project
 | 계속 | F9 | F8 |
 | 한 줄 실행 | F8 | F6 |
 | 안으로 / 밖으로 | F7 / shift-F8 | F5 / F7 |
-| 바뀐 줄 정리 | ctrl-alt-L | ctrl-shift-F |
+| 바뀐 줄 서식 맞추기 | ctrl-alt-L | ctrl-shift-F |
+
+JDK는 IntelliJ가 이 프로젝트에 쓰는 것, 빌드 파일에 적힌 버전, `JAVA_HOME` 순서로 고릅니다. 다른 것을 쓰려면 실행 구성 메뉴의 **JDK**에서 고릅니다.
 
 실행은 프로젝트의 Gradle이나 Maven에 맡기고, 빌드 파일은 고치지 않습니다. 구성에 든 환경 변수의 값은 화면에 보여주지 않습니다.
 
 ### API 호출
 
-![중단점에 멈춘 채 응답을 기다리는 화면](docs/images/request.png)
+![코드에서 만든 요청](docs/images/request.png)
 
-설정 → 추가 기능에서 켜면 API 소스 위에 **호출**이 나옵니다. 경로, 쿼리, 본문은 코드에서 만들고, 주소는 `application.yml`과 실행 구성에서 읽습니다. 컴퓨터에 있는 `curl`로 보내며, 누르기 전에는 아무것도 보내지 않습니다.
+목록의 API를 우클릭해 **요청 보내기**를 고르거나, 설정 → 추가 기능에서 켜면 소스 위에 **요청 보내기**가 나옵니다. 경로, 쿼리, 본문은 코드에서 만들고, 주소는 `application.yml`과 실행 구성에서 읽습니다. 컴퓨터에 있는 `curl`로 보내며, 누르기 전에는 아무것도 보내지 않습니다.
 
 ## 명령줄
 
@@ -124,6 +156,7 @@ beanlens tidy --write                # 맞게 고치기
 - [요구사항](docs/requirements.md)
 - [설계](docs/design.md)
 - [설계 검토와 검증 기록](docs/design-review.md)
+- [배포와 서명](docs/signing.md)
 
 ## 라이선스
 

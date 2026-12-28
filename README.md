@@ -1,3 +1,5 @@
+<img src="packaging/icon/beanlens.svg" width="96" align="right" alt="">
+
 # beanlens
 
 [한국어](README.ko.md)
@@ -18,7 +20,11 @@ Instead of a list of changed files, it shows which API goes through which servic
 - **Java and Kotlin**, Gradle and Maven, multi-module. Projects are read without building or running them.
 - **Debugger**: set breakpoints in the source and step through. The stack shows controller → service → repository and folds proxies and libraries. Looking at a variable never calls a method, so it never triggers lazy loading.
 - **Run configurations**: reads Spring Boot, Application, Gradle, Maven, JUnit and Remote configurations from IntelliJ (`.idea`, `.run`) and Eclipse (`.launch`, workspace). Without any, it finds `@SpringBootApplication` and runs that.
-- **Tidy**: brings only the lines an agent changed in line with your project's indentation and import order (`.editorconfig`, IntelliJ, Eclipse settings). If the build has Spotless or ktlint, it runs that.
+- **Finds the right JDK**: looks up installed JDKs, including the ones IntelliJ downloaded, and runs with the one that fits the project's Java and Gradle versions. No `JAVA_HOME` needed.
+- **Says why a run failed**: picks the reason out of the output, and jumps to the line of a compile error.
+- **Format**: a button appears only when lines an agent changed differ from your project's indentation or import order (`.editorconfig`, IntelliJ, Eclipse settings). It fixes just those lines. Spotless or ktlint from the build can be run too.
+- **Saves by itself**: like IntelliJ, when you pause, switch file or window, or run. A file an agent changed in the meantime is never overwritten; you are asked.
+- **Right-click menu**: compare changes, run a test, set a breakpoint, send a request, copy SQL, revert a file, or insert the location into a running agent.
 - **Your own shortcuts**: import the keys you changed in IntelliJ or Eclipse from the settings menu.
 - **API calls** (optional): pick an API, send a request drafted from the code, and read the response. Turn it on under Extras in the settings.
 - **Agent runner**: set how many run at once and the rest wait. When a job ends, its processes are cleaned up, including detached daemons.
@@ -38,7 +44,25 @@ The analysis is static, so it cannot see reflection, `getBean`, or SQL built at 
 
 ## Install
 
-Get the file for your system from [Releases](https://github.com/YuuuuuuYu/beanlens/releases). `git` must be installed. These are early, **unsigned** builds.
+`git` must be installed. One line downloads, checks, installs and opens the app. Run it again to update. No administrator rights needed.
+
+**Windows** (PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/YuuuuuuYu/beanlens/main/install.ps1 | iex
+```
+
+**macOS, Linux**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/YuuuuuuYu/beanlens/main/install.sh | sh
+```
+
+Installed this way, the app opens without a "Windows protected your PC" prompt, because that prompt comes from a mark that **browsers** put on downloads. The script instead compares the download with the SHA-256 list published in the release and stops if they differ. Read [install.ps1](install.ps1) and [install.sh](install.sh) first if you like. To remove it, use Settings → Apps on Windows, or move the app to the Trash on macOS.
+
+### Download it yourself
+
+Get the file for your system from [Releases](https://github.com/YuuuuuuYu/beanlens/releases). These are early, **unsigned** builds, so the first launch shows a warning.
 
 | System | File | Then |
 |---|---|---|
@@ -78,10 +102,16 @@ beanlens-app ~/work/my-spring-project
 |---|---|
 | ctrl-1 / 2 / 3 | source / commands / split |
 | ctrl-k | find |
-| ctrl-d | show diff |
-| ctrl-s | save; never overwrites a file that changed elsewhere in the meantime |
+| ctrl-d | switch between code and compare |
+| ctrl-s | save now; it normally saves by itself, which you can turn off in the settings |
 | ctrl-shift-t | new terminal |
 | ctrl-r | read again |
+
+### The list
+
+![right-click menu](docs/images/menu.png)
+
+Icons on the left say what something is (controller, service, repository, query). Labels on the right say how it changed (added, changed, removed, affected). The ⓘ above the list explains them.
 
 ### Running and debugging
 
@@ -96,15 +126,17 @@ Pick a run configuration at the top and press **Run** or **Debug**. Click left o
 | continue | F9 | F8 |
 | step over | F8 | F6 |
 | step into / out | F7 / shift-F8 | F5 / F7 |
-| tidy changed lines | ctrl-alt-L | ctrl-shift-F |
+| format changed lines | ctrl-alt-L | ctrl-shift-F |
+
+The JDK is chosen in this order: the one IntelliJ uses for the project, the version in the build file, `JAVA_HOME`. Pick another under **JDK** in the run configuration menu.
 
 Your project's own Gradle or Maven does the running, and build files are not modified. Values of environment variables in a configuration are never shown.
 
 ### API calls
 
-![waiting for a response while stopped at a breakpoint](docs/images/request.png)
+![a request drafted from the code](docs/images/request.png)
 
-Turn it on under settings → Extras, and **Call** appears above the source of an API. The path, query and body come from the code; the address comes from `application.yml` and the run configuration. Requests go through the `curl` on your computer, and nothing is sent until you press the button.
+Right-click an API and choose **Send a request**, or turn it on under settings → Extras to get **Send request** above the source. The path, query and body come from the code; the address comes from `application.yml` and the run configuration. Requests go through the `curl` on your computer, and nothing is sent until you press the button.
 
 ## Command line
 
