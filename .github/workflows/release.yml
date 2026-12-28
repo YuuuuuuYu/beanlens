@@ -48,8 +48,6 @@ jobs:
           # 오래된 배포판에서도 실행되게 낮은 버전에서 빌드한다.
           - { name: linux-x64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
     runs-on: ${{ matrix.os }}
-    # 배정되지 않은 macOS 서버 때문에 전체가 실패로 남지 않게 한다. 진짜 실패는 `collect`가 막는다.
-    continue-on-error: ${{ startsWith(matrix.name, 'macos') }}
     defaults:
       run:
         shell: bash
