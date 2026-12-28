@@ -88,7 +88,7 @@ jobs:
       # 기록을 볼 수 없는 곳에서도 까닭을 알 수 있게 실패한 줄을 알림으로 남긴다.
       - run: |
           gradle --version
-          cargo test --locked -p beanlens-debug --test launch -- --test-threads=1 2>&1 | Tee-Object out.txt
+          cargo test --locked -p beanlens-debug --test launch 2>&1 | Tee-Object out.txt
           if ($LASTEXITCODE) {
             # 알림에는 4KB까지만 남는다. 실패한 첫 시험부터 담는다.
             $all = Get-Content out.txt | Where-Object { $_ -match '\S' -and $_ -notmatch 'Compiling|DEBUG|INFO' }

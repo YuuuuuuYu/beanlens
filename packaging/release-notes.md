@@ -3,6 +3,7 @@
 **0.5.0에서 달라진 것**
 
 - **`java.exe`를 시작하지 못한다며 실행이 실패하던 것을 고쳤습니다.** IDE에 적힌 작업 폴더를 `file://`이나 상대 경로까지 알아듣고, 그 폴더가 없으면 모듈 폴더에서 실행합니다.
+- 에이전트가 `gradlew`를 쓰고 끝날 때, 실행해 둔 애플리케이션까지 꺼질 수 있던 것을 고쳤습니다.
 - Gradle이 숨기는 실패 까닭(없는 폴더, 보안 프로그램의 차단, 메모리 부족 등)을 찾아 보여줍니다.
 - **패널 옮기기**: 목록, 실행, 디버그 패널 머리의 점 여섯 개를 끌어 왼쪽, 오른쪽, 위, 아래 어디로든 옮깁니다. 자리와 크기는 다음에 열어도 그대로입니다.
 - **변경 탭을 폴더별로** 봅니다. 파일 아래에 바뀐 메서드와 쿼리, 그것에 닿는 API가 나옵니다. 이전처럼 API별로도 볼 수 있습니다.
@@ -37,6 +38,7 @@ Early preview. Review Spring (Java/Kotlin) changes as API → service → reposi
 **New in 0.5.0**
 
 - **Fixed runs failing because `java.exe` could not be started.** Working folders written as `file://` or relative paths in the IDE now work, and a missing one falls back to the module folder.
+- Fixed a running application being stopped when an agent that had used `gradlew` finished.
 - Shows the reason Gradle hides when Java does not start: a missing folder, security software, not enough memory.
 - **Movable panels**: drag the six dots on the list, runs or debug panel to any side. Places and sizes are kept.
 - **Changes by folder**: each changed file lists its changed methods and queries and the APIs that reach them. Grouping by API is still there.

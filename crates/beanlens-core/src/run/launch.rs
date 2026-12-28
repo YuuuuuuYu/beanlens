@@ -152,6 +152,7 @@ pub fn plan(c: &RunConfig, p: &Project, debug: Option<u16>, work: &Path, l: Lang
             let b = Build { gradle: true, root: gradle_root(&dir), module: dir.clone() };
             let mut argv = b.program();
             let mut env = c.env.clone();
+            own_daemon(&mut argv, tasks);
             if let Some(port) = debug {
                 argv.extend(["--init-script".into(), script(work)?]);
                 env.push(("BEANLENS_DEBUG".into(), agent(port)));
@@ -260,6 +261,14 @@ fn gradle_root(dir: &Path) -> PathBuf {
     dir.ancestors().find(|d| has(d)).map(Path::to_path_buf).unwrap_or_else(|| wrapper_dir(dir, "gradlew"))
 }
 
+/// 다른 작업의 데몬을 물려받지 않게 한다. 에이전트가 남긴 데몬에서 애플리케이션이 뜨면, 에이전트가 끝나
+/// 정리될 때 애플리케이션까지 꺼진다. 데몬은 어차피 작업이 끝날 때 정리하므로 느려지지 않는다.
+fn own_daemon(argv: &mut Vec<String>, tasks: &[String]) {
+    if !tasks.iter().any(|t| t == "--daemon" || t == "--no-daemon") {
+        argv.push("--no-daemon".into());
+    }
+}
+
 fn wrapper_dir(dir: &Path, name: &str) -> PathBuf {
     dir.ancestors().find(|d| d.join(name).is_file()).unwrap_or(dir).to_path_buf()
 }
@@ -333,6 +342,7 @@ fn main_class(
             vm.push("-Dspring.output.ansi.enabled=always".into());
         }
         let mut argv = b.program();
+        own_daemon(&mut argv, &[]);
         argv.extend(["--console=plain".into(), "--init-script".into(), script(work)?, "beanlensRun".into()]);
         let mut env = c.env.clone();
         let path = |p: &Path| p.to_string_lossy().into_owned();
@@ -450,6 +460,7 @@ fn tests(
     let mut argv = b.program();
     let mut env = c.env.clone();
     if b.gradle {
+        own_daemon(&mut argv, &[]);
         // 모듈 폴더를 기준으로 부르면 Gradle 프로젝트 이름을 몰라도 된다.
         argv.extend(["-p".into(), b.module.to_string_lossy().into_owned(), "test".into()]);
         let filters = match select {
