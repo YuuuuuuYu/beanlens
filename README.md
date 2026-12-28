@@ -116,6 +116,8 @@ beanlens-app ~/work/my-spring-project
 
 Icons on the left say what something is (controller, service, repository, query). Labels on the right say how it changed (added, changed, removed, affected). The ⓘ above the list explains them.
 
+![files tab](docs/images/files.png)
+
 In the Files tab, folders alternate between yellow and blue by depth, and a line in the same color runs to the end of each folder.
 
 ### Opening a project for the first time: importing IDE settings

@@ -45,8 +45,8 @@ Copy-Item $out $test
 $cert = New-SelfSignedCertificate -Type Custom -Subject $env:STORE_PUBLISHER -KeyUsage DigitalSignature `
     -CertStoreLocation 'Cert:\CurrentUser\My' -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}')
 $pub = Join-Path $work 'test.cer'
-Export-Certificate $cert -FilePath $pub | Out-Null
-Import-Certificate $pub -CertStoreLocation 'Cert:\LocalMachine\TrustedPeople' | Out-Null
+Export-Certificate -Cert $cert -FilePath $pub | Out-Null
+Import-Certificate -FilePath $pub -CertStoreLocation 'Cert:\LocalMachine\TrustedPeople' | Out-Null
 try {
     Run "$bin\signtool.exe" sign /fd SHA256 /sha1 $cert.Thumbprint $test
     Add-AppxPackage $test
