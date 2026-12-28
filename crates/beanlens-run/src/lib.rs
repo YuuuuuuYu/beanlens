@@ -7,7 +7,7 @@
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -539,9 +539,65 @@ fn step_command(s: &Step) -> Result<CommandBuilder, String> {
         parts.extend(Some(read.trim().to_string()).filter(|t| !t.is_empty()));
     }
     if !parts.is_empty() {
-        c.env("CLASSPATH", parts.join(if cfg!(windows) { ";" } else { ":" }));
+        let mut all = parts.join(if cfg!(windows) { ";" } else { ":" });
+        // Windows의 환경 변수 하나는 32,767자까지다.
+        if let Some(f) = s.classpath_files.first().filter(|_| cfg!(windows) && all.len() > 30_000) {
+            let jar = f.with_extension("jar");
+            classpath_jar(&all.split(';').collect::<Vec<_>>(), &jar).map_err(|e| format!("{}: {e}", jar.display()))?;
+            all = jar.to_string_lossy().into_owned();
+        }
+        c.env("CLASSPATH", all);
     }
     Ok(c)
+}
+
+/// 클래스패스의 목록만 든 jar. JVM은 이 파일 하나로 목록의 것을 모두 읽는다.
+pub fn classpath_jar(parts: &[&str], to: &Path) -> std::io::Result<()> {
+    let mut line = "Class-Path:".to_string();
+    for p in parts.iter().filter(|p| !p.is_empty()) {
+        // 폴더는 `/`로 끝나야 폴더로 읽는다.
+        let dir = if Path::new(p).is_dir() && !p.ends_with(['/', '\\']) { "/" } else { "" };
+        let p = p.replace('\\', "/");
+        line.push_str(if p.starts_with('/') { " file:" } else { " file:/" });
+        for b in p.bytes().chain(dir.bytes()) {
+            if b.is_ascii_alphanumeric() || b"-_.~/:".contains(&b) {
+                line.push(b as char);
+            } else {
+                line.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    // 매니페스트의 한 줄은 72바이트까지고, 이어지는 줄은 빈칸으로 시작한다.
+    let mut text = b"Manifest-Version: 1.0\r\n".to_vec();
+    for (i, part) in line.as_bytes().chunks(70).enumerate() {
+        text.extend_from_slice(if i == 0 { b"" } else { b" " });
+        text.extend_from_slice(part);
+        text.extend_from_slice(b"\r\n");
+    }
+    text.extend_from_slice(b"\r\n");
+    std::fs::write(to, stored_zip("META-INF/MANIFEST.MF", &text))
+}
+
+/// 파일 하나를 누르지 않고 담은 zip
+fn stored_zip(name: &str, data: &[u8]) -> Vec<u8> {
+    let crc = !data.iter().fold(!0u32, |mut c, b| {
+        c ^= *b as u32;
+        (0..8).for_each(|_| c = (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg()));
+        c
+    });
+    let (n, len) = (name.len() as u16, data.len() as u32);
+    // 버전 1.0, 표시 없음, 누르지 않음, 1980-01-01
+    let mut common = vec![10, 0, 0, 0, 0, 0, 0, 0, 0x21, 0];
+    common.extend([crc, len, len].iter().flat_map(|v| v.to_le_bytes()));
+    common.extend([n, 0].iter().flat_map(|v| v.to_le_bytes()));
+    let mut out = [b"PK\x03\x04", &common[..], name.as_bytes(), data].concat();
+    let at = out.len() as u32;
+    let entry = [b"PK\x01\x02\x0a\0", &common[..], &[0; 14], name.as_bytes()].concat();
+    out.extend_from_slice(&entry);
+    out.extend_from_slice(b"PK\x05\x06\0\0\0\0\x01\0\x01\0");
+    out.extend([entry.len() as u32, at].iter().flat_map(|v| v.to_le_bytes()));
+    out.extend_from_slice(&[0, 0]);
+    out
 }
 
 fn spawn(spec: &JobSpec, step: usize, id: JobId, on_output: OnOutput) -> Result<Running, String> {

@@ -18,6 +18,45 @@ if (value('ENCODING')) {
     }
 }
 
+// Windows의 명령은 32,767자를 넘을 수 없다. 예전 Gradle은 줄여 주지 않으므로, 길면 목록만 든 jar로 바꾼다.
+def shorten = { JavaExec t, FileCollection jar ->
+    if (!System.getProperty('os.name').startsWith('Windows')) return
+    t.doFirst {
+        def files = it.classpath.files
+        if (files.sum(0) { f -> f.path.length() + 1 } < 24000) return
+        def m = new java.util.jar.Manifest()
+        m.mainAttributes.putValue('Manifest-Version', '1.0')
+        m.mainAttributes.putValue('Class-Path', files.collect { f -> f.toURI().toString() }.join(' '))
+        jar.singleFile.parentFile.mkdirs()
+        new java.util.jar.JarOutputStream(new FileOutputStream(jar.singleFile), m).close()
+        it.classpath = jar
+    }
+}
+
+// Gradle은 자바를 띄우지 못한 까닭을 숨긴다. 번호를 적어 두면 beanlens가 풀어서 보여준다.
+// 구성 캐시를 쓰는 프로젝트에서는 이런 확인을 걸 수 없다.
+def cached = {
+    def s = gradle.startParameter
+    try {
+        return s.configurationCacheRequested
+    } catch (MissingPropertyException e) {
+        try { return s.configurationCache.get() } catch (Exception x) { return false }
+    }
+}
+if (mainClassName && !cached()) {
+    gradle.taskGraph.afterTask { t, state ->
+        if (t.name != 'beanlensRun' || !state.failure) return
+        def all = []
+        for (def e = state.failure; e != null && !all.contains(e); e = e.cause) all << e
+        def start = all.find { it.message?.contains('occurred starting process') }
+        if (!start) return
+        def last = all.last().message ?: all.last().toString()
+        def code = (last =~ /error=(\d+)/)
+        def n = !t.workingDir.isDirectory() ? '267' : code.find() ? code.group(1) : '0'
+        println "beanlens: start error $n. $last"
+    }
+}
+
 if (mainClassName && moduleDir) {
     def wanted = new File(moduleDir).canonicalFile
     allprojects { p ->
@@ -36,6 +75,7 @@ if (mainClassName && moduleDir) {
                 if (value('JAVA')) t.executable = value('JAVA')
                 t.environment = clean(t.environment)
                 t.standardInput = System.in
+                shorten(t, p.files(new File(t.temporaryDir, 'classpath.jar')))
             }
         }
     }

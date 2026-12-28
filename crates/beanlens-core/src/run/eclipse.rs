@@ -167,7 +167,9 @@ fn config(x: &El, name: &str, ws: &Workspace, shared: bool) -> Option<RunConfig>
     };
     let mut env = map(x, "org.eclipse.debug.core.environmentVariables");
     // Eclipse는 작업 폴더를 비워 두면 그 프로젝트의 폴더에서 실행한다.
-    let mut cwd = workdir.map(|w| PathBuf::from(ws.expand(w, project, &mut notes))).or_else(|| project.cloned());
+    // 상대 경로는 작업 공간에서 센다: `order/work`
+    let folder = |w: String| if Path::new(&w).is_absolute() { Some(w.into()) } else { ws.path(&w) };
+    let mut cwd = workdir.and_then(|w| folder(ws.expand(w, project, &mut notes))).or_else(|| project.cloned());
     let kind = match ty {
         "org.eclipse.jdt.launching.localJavaApplication" | "org.springframework.ide.eclipse.boot.launch" => {
             let boot = ty.contains("springframework");

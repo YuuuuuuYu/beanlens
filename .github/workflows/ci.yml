@@ -58,11 +58,45 @@ jobs:
       - run: cargo test --locked -p beanlens-debug --test boot -- --test-threads=1
         env:
           BEANLENS_E2E: 1
-      - run: cargo test --locked -p beanlens-debug --test gradle --test kotlin --test jvm
+      - run: cargo test --locked -p beanlens-debug --test gradle --test kotlin --test jvm --test launch
         env:
           BEANLENS_NEED_GRADLE: 1
           BEANLENS_NEED_JDK: 1
           BEANLENS_NEED_KOTLIN: 1
+
+  # Windows에서 진짜 Gradle로 자바를 띄운다. 작업 폴더와 명령 길이의 제한이 여기서만 다르다.
+  windows-gradle:
+    strategy:
+      fail-fast: false
+      matrix:
+        gradle: ["8.10", "4.10.3"]
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: |
+          Invoke-WebRequest https://services.gradle.org/distributions/gradle-${{ matrix.gradle }}-bin.zip -OutFile g.zip
+          Expand-Archive g.zip C:\g
+          "C:\g\gradle-${{ matrix.gradle }}\bin" >> $env:GITHUB_PATH
+          "$env:JAVA_HOME_8_X64\bin" >> $env:GITHUB_PATH
+          "JAVA_HOME=$env:JAVA_HOME_8_X64" >> $env:GITHUB_ENV
+      # 기록을 볼 수 없는 곳에서도 까닭을 알 수 있게 실패한 줄을 알림으로 남긴다.
+      - run: |
+          gradle --version
+          cargo test --locked -p beanlens-debug --test launch 2>&1 | Tee-Object out.txt
+          if ($LASTEXITCODE) {
+            $why = (Get-Content out.txt | Select-Object -Last 60) -join '%0A'
+            "::error title=Gradle ${{ matrix.gradle }}::$why"
+            exit 1
+          }
+        env:
+          BEANLENS_NEED_GRADLE: 1
+          BEANLENS_NEED_JDK: 1
 
   # 화면: 의존성이 많아 한 운영체제에서 테스트하고 나머지는 컴파일만 확인한다.
   app:

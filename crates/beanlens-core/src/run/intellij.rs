@@ -62,7 +62,7 @@ impl Vars<'_> {
                 "PROJECT_DIR" | "ProjectFileDir" => out.push_str(&root),
                 "USER_HOME" => out.push_str(&home()),
                 // 모듈 폴더는 실행할 때 정해진다.
-                "MODULE_DIR" | "MODULE_WORKING_DIR" | "ModuleFileDir" => out.push_str(MODULE),
+                "MODULE_DIR" | "MODULE_WORKING_DIR" | "ModuleFileDir" | "ContentRoot" => out.push_str(MODULE),
                 _ => {
                     self.notes.push(RunNote::UnknownVariable(name.to_string()));
                     out.push_str(&format!("${name}$"));
@@ -72,6 +72,15 @@ impl Vars<'_> {
         }
         out.push_str(rest);
         out.replace("%MODULE_WORKING_DIR%", MODULE)
+    }
+
+    /// 작업 폴더. 예전 IntelliJ는 앞에 `file://`을 붙였고, 상대 경로는 프로젝트 폴더에서 센다.
+    fn folder(&mut self, s: &str) -> Option<PathBuf> {
+        let s = self.expand(s.trim());
+        let s = s.strip_prefix("file://").unwrap_or(&s);
+        // `file:///C:/work`
+        let s = s.strip_prefix('/').filter(|d| d.as_bytes().get(1) == Some(&b':')).unwrap_or(s);
+        (!s.is_empty()).then(|| if s.starts_with(MODULE) { s.into() } else { self.root.join(s) })
     }
 
     fn args(&mut self, s: Option<&str>) -> Vec<String> {
@@ -98,7 +107,7 @@ fn config(c: &El, root: &Path) -> Option<RunConfig> {
         .flat_map(|e| e.all("env"))
         .filter_map(|e| Some((e.attr("name")?.to_string(), e.attr("value").unwrap_or("").to_string())))
         .collect();
-    let mut cwd = c.option("WORKING_DIRECTORY").map(|d| PathBuf::from(v.expand(d)));
+    let mut cwd = c.option("WORKING_DIRECTORY").and_then(|d| v.folder(d));
     let kind = match ty {
         "SpringBootApplicationConfigurationType"
         | "Application"
@@ -153,7 +162,7 @@ fn config(c: &El, root: &Path) -> Option<RunConfig> {
             tasks.extend(v.args(s.option("scriptParameters")));
             build_tool_vm(v.args(s.option("vmOptions")), &mut tasks, &mut v.notes);
             env.extend(s.map("env"));
-            cwd = s.option("externalProjectPath").map(|d| PathBuf::from(v.expand(d)));
+            cwd = s.option("externalProjectPath").and_then(|d| v.folder(d));
             RunKind::Gradle { tasks }
         }
         "MavenRunConfiguration" => {
@@ -183,7 +192,7 @@ fn config(c: &El, root: &Path) -> Option<RunConfig> {
                 build_tool_vm(v.args(r.option("vmOptions")), &mut goals, &mut v.notes);
                 env.extend(r.map("environmentProperties"));
             }
-            cwd = p.option("workingDirPath").map(|d| PathBuf::from(v.expand(d)));
+            cwd = p.option("workingDirPath").and_then(|d| v.folder(d));
             RunKind::Maven { goals }
         }
         "Remote" if c.option("SERVER_MODE") != Some("true") && c.option("USE_SOCKET_TRANSPORT") != Some("false") => {

@@ -85,6 +85,12 @@ pub fn why(l: Lang, p: &Project, out: &str) -> Option<Why> {
             true,
         );
     }
+    let no_program = has("The configured executable does not exist").then_some(2);
+    if let Some(n) = no_program.or_else(|| after("beanlens: start error ", digit)?.parse::<u32>().ok())
+        && let Some((text, jdk)) = start_error(l, n)
+    {
+        return say(text.into(), jdk);
+    }
     if has("was already in use") || has("Address already in use") || has("BindException") {
         let port = flat
             .find("wasalreadyinuse")
@@ -154,12 +160,56 @@ pub fn why(l: Lang, p: &Project, out: &str) -> Option<Why> {
     }
 }
 
+/// 운영체제가 자바를 띄우지 못한 까닭. 번호는 Windows의 것이고 `run.gradle`이 적는다.
+fn start_error(l: Lang, code: u32) -> Option<(&'static str, bool)> {
+    Some(match code {
+        2 | 3 => (l.pick("고른 JDK에 java 실행 파일이 없습니다", "The chosen JDK has no java program"), true),
+        5 | 1260 => (
+            l.pick(
+                "Windows나 보안 프로그램이 이 JDK의 실행을 막았습니다. 다른 JDK를 고르거나 보안 프로그램의 차단 목록을 확인하세요",
+                "Windows or security software blocked this JDK. Pick another JDK or check what was blocked",
+            ),
+            true,
+        ),
+        193 | 216 => (
+            l.pick("고른 JDK가 이 컴퓨터용이 아닙니다", "The chosen JDK is not built for this computer"),
+            true,
+        ),
+        206 | 87 => (
+            l.pick(
+                "실행 명령이 Windows의 길이 제한을 넘었습니다. 실행 구성의 VM 옵션과 인자를 줄이세요",
+                "The command is longer than Windows allows. Shorten the VM options or arguments",
+            ),
+            false,
+        ),
+        267 => (
+            l.pick(
+                "실행 구성의 작업 폴더가 없습니다. IDE의 실행 구성에서 작업 폴더(Working directory)를 확인하세요",
+                "The working folder does not exist. Check the working directory of the run configuration in your IDE",
+            ),
+            false,
+        ),
+        740 => (l.pick("이 JDK는 관리자 권한이 있어야 실행됩니다", "This JDK needs administrator rights"), true),
+        8 | 14 | 1455 => (
+            l.pick(
+                "메모리가 모자라 자바를 띄우지 못했습니다. 다른 프로그램을 끄고 다시 실행하세요",
+                "Not enough memory to start Java. Close other programs and try again",
+            ),
+            false,
+        ),
+        _ => return None,
+    })
+}
+
 /// 아는 까닭이 아니면 빌드 도구가 적은 말을 그대로 옮긴다.
 fn tool_says(out: &str) -> Option<String> {
     let text = match out.rsplit_once("* What went wrong:") {
         Some((_, rest)) => {
             let lines = rest.lines().map(str::trim).skip_while(|l| l.is_empty()).take_while(|l| !l.is_empty());
-            lines.take(4).collect::<Vec<_>>().join(" ")
+            let said = lines.take(4).collect::<Vec<_>>().join(" ");
+            // Gradle이 숨긴 까닭을 알면 함께 보여준다.
+            let hidden = out.lines().find_map(|l| l.trim().strip_prefix("beanlens: start error ")?.split_once(". "));
+            hidden.map(|(_, why)| format!("{said}  ({})", why.trim())).unwrap_or(said)
         }
         None => {
             // 첫 줄이 까닭이고, 뒤는 도움말이다.
@@ -235,6 +285,13 @@ mod tests {
         assert!(w("Web server failed to start. Port 8080 was already in use.").unwrap().text.contains("포트 8080"));
         assert!(w("Description:\nFailed to configure a DataSource: 'url'").unwrap().text.contains("DB"));
         assert_eq!(w("Process finished with exit value 1"), None);
+        let gradle = "* What went wrong:\nExecution failed for task ':beanlensRun'.\n> A problem occurred starting process 'command 'C:\\j\\java.exe''\n\n* Try:";
+        let t = w(&format!(
+            "beanlens: start error 267. CreateProcess error=267, 디렉터리 이름이 올\n바르지 않습니다\n{gradle}"
+        ));
+        assert!(t.unwrap().text.contains("작업 폴더가 없습니다"));
+        let t = w(&format!("beanlens: start error 9999. CreateProcess error=9999, 모름\n{gradle}")).unwrap();
+        assert!(t.text.contains("java.exe") && t.text.ends_with("(CreateProcess error=9999, 모름)"), "{t:?}");
         let t = w("FAILURE: Build failed\n\n* What went wrong:\nTask 'x' not found\nin root project.\n\n* Try:\n> Run")
             .unwrap();
         assert_eq!(t.text, "Task 'x' not found in root project.");

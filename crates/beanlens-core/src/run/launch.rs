@@ -121,13 +121,34 @@ fn agent(port: u16) -> String {
     format!("-agentlib:jdwp=transport=dt_socket,server=n,suspend=y,address=127.0.0.1:{port}")
 }
 
+/// 작업 폴더. 없는 폴더에서는 아무것도 뜨지 않는데, Windows의 Gradle은 "java.exe를 시작하지 못했다"고만 한다.
+/// 다른 컴퓨터의 자리나 지운 폴더가 적혀 있으면 `instead`에서 실행하고 그 사실을 알린다.
+fn workdir(asked: Option<PathBuf>, instead: &Path, l: Lang, about: &mut Vec<String>) -> PathBuf {
+    let name = l.pick("작업 폴더", "working folder");
+    match asked {
+        Some(d) if d.is_dir() => {
+            if d != instead {
+                about.push(format!("{name}: {}", d.display()));
+            }
+            d
+        }
+        Some(d) => {
+            let why =
+                l.pick("설정에 적힌 폴더가 없어 여기서 실행합니다", "running here, the configured one is missing");
+            about.push(format!("{name}: {}  ({why}: {})", instead.display(), d.display()));
+            instead.into()
+        }
+        None => instead.into(),
+    }
+}
+
 /// `debug`가 있으면 그 포트로 접속해 오게 한다. `work`는 스크립트와 중간 파일을 둘 폴더.
 pub fn plan(c: &RunConfig, p: &Project, debug: Option<u16>, work: &Path, l: Lang) -> Result<Launch, PlanError> {
     let mut about = vec![];
     let steps = match &c.kind {
         RunKind::Main(m) => main_class(c, m, p, debug, work, l, &mut about)?,
         RunKind::Gradle { tasks } => {
-            let dir = c.cwd.clone().unwrap_or_else(|| p.root.clone());
+            let dir = workdir(c.cwd.clone(), &p.root, l, &mut about);
             let b = Build { gradle: true, root: gradle_root(&dir), module: dir.clone() };
             let mut argv = b.program();
             let mut env = c.env.clone();
@@ -139,7 +160,7 @@ pub fn plan(c: &RunConfig, p: &Project, debug: Option<u16>, work: &Path, l: Lang
             vec![Step { argv, cwd: dir, env, tool: Tool::Gradle, ..Default::default() }]
         }
         RunKind::Maven { goals } => {
-            let dir = c.cwd.clone().unwrap_or_else(|| p.root.clone());
+            let dir = workdir(c.cwd.clone(), &p.root, l, &mut about);
             let b = Build { gradle: false, root: wrapper_dir(&dir, "mvnw"), module: dir.clone() };
             let mut argv = b.program();
             argv.extend(goals.iter().cloned());
@@ -253,14 +274,14 @@ fn script(work: &Path) -> Result<String, PlanError> {
     Ok(f.to_string_lossy().into_owned())
 }
 
-/// 실행마다 다른 이름을 쓴다. 앞선 실행이 남긴 클래스패스를 쓰지 않게 한다.
+/// 실행마다 다른 이름을 쓴다. 앞선 실행이 남긴 클래스패스를 쓰지 않게 한다. 길면 같은 이름의 `.jar`가 생긴다.
 fn classpath_file(work: &Path) -> Result<PathBuf, PlanError> {
     static N: AtomicU32 = AtomicU32::new(0);
     std::fs::create_dir_all(work).map_err(|e| PlanError::Io(e.to_string()))?;
     let f = work.join(format!("classpath-{}-{}.txt", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
     let _ = std::fs::remove_file(&f);
     // 빌드가 실패하면 읽지 않은 파일이 남는다. 하루가 지난 것은 치운다.
-    for old in super::files_in(work, ".txt") {
+    for old in [".txt", ".jar"].iter().flat_map(|x| super::files_in(work, x)) {
         let name = old.file_name().map(|n| n.to_string_lossy().starts_with("classpath-"));
         let age = old.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
         if name == Some(true) && age.is_some_and(|a| a.as_secs() > 24 * 3600) {
@@ -282,11 +303,12 @@ fn main_class(
     let found = locate(p, &m.class).ok_or_else(|| PlanError::MainNotFound(m.class.clone()))?;
     let b = Build::of(&p.root.join(found.module)).ok_or(PlanError::NoBuildFile)?;
     let here = |s: &str| s.replace(MODULE, &b.module.to_string_lossy());
-    let cwd = c.cwd.as_ref().map(|d| PathBuf::from(here(&d.to_string_lossy()))).unwrap_or_else(|| b.module.clone());
+    let cwd = c.cwd.as_ref().map(|d| PathBuf::from(here(&d.to_string_lossy())));
     let mut vm: Vec<String> = m.vm.iter().map(|a| here(a)).collect();
     let args: Vec<String> = m.args.iter().map(|a| here(a)).collect();
 
     about.push(format!("{}: {}", l.pick("main 클래스", "main class"), m.class));
+    let cwd = workdir(cwd, &b.module, l, about);
     for (name, v) in [(l.pick("VM 옵션", "VM options"), &vm), (l.pick("인자", "arguments"), &args)] {
         if !v.is_empty() {
             about.push(format!("{name}: {}", v.iter().map(|a| mask(a)).collect::<Vec<_>>().join(" ")));
@@ -294,6 +316,17 @@ fn main_class(
     }
 
     let java = m.java_home.as_ref().map(|j| j.join("bin").join(if cfg!(windows) { "java.exe" } else { "java" }));
+    let java = java.filter(|j| {
+        let there = j.is_file();
+        if !there {
+            let why = l.pick(
+                "실행 구성에 적힌 JDK가 없어 프로젝트의 JDK로 실행합니다",
+                "The JDK in the configuration is missing, using the project's",
+            );
+            about.push(format!("{why}: {}", j.display()));
+        }
+        there
+    });
     if b.gradle {
         // Gradle을 거치면 출력이 터미널로 보이지 않아 색이 꺼진다.
         if m.boot && !vm.iter().any(|v| v.starts_with("-Dspring.output.ansi.enabled")) {
