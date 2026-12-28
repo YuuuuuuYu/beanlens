@@ -45,7 +45,11 @@
                 $hash, $name = $_ -split '\s+\*?', 2
                 if ($name -eq $asset.name) { $hash }
             }
-            if (-not $want -or (Get-FileHash $zip -Algorithm SHA256).Hash -ne $want) {
+            # Get-FileHash is missing when Windows PowerShell is started from PowerShell 7.
+            $stream = [IO.File]::OpenRead($zip)
+            try { $bytes = [Security.Cryptography.SHA256]::Create().ComputeHash($stream) } finally { $stream.Dispose() }
+            $have = -join ($bytes | ForEach-Object { $_.ToString('x2') })
+            if (-not $want -or $have -ne $want) {
                 throw 'The download does not match its published checksum. Nothing was installed.'
             }
         }
