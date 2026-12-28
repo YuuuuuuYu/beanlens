@@ -1,0 +1,64 @@
+name: Probe
+on:
+  push:
+    branches: ["feat/0.5"]
+    paths: [".github/workflows/probe.yml"]
+jobs:
+  probe:
+    runs-on: windows-latest
+    defaults: { run: { shell: pwsh } }
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          $ErrorActionPreference = 'Continue'
+          $env:JAVA_HOME = $env:JAVA_HOME_8_X64
+          & "$env:JAVA_HOME\bin\java.exe" -version
+          Invoke-WebRequest https://services.gradle.org/distributions/gradle-8.10-bin.zip -OutFile g.zip
+          Expand-Archive g.zip C:\g
+          $gradle = 'C:\g\gradle-8.10\bin\gradle.bat'
+          $script = "$PWD\crates\beanlens-core\src\run\run.gradle"
+          $p = 'C:\w\p'
+          New-Item -ItemType Directory "$p\src\main\java\a" | Out-Null
+          Set-Content "$p\settings.gradle" "rootProject.name='p'"
+          Set-Content "$p\build.gradle" @'
+          plugins { id 'java' }
+          def n = (System.getenv('CP_LEN') ?: '0') as int
+          if (n) {
+              def d = new File('C:\\w\\libs'); d.mkdirs()
+              def have = 0, i = 0
+              def list = []
+              while (have < n) {
+                  def name = 'C:\\w\\libs\\' + ('x' * 120) + String.format('%05d', i++) + '.jar'
+                  def left = n - have
+                  if (left < name.length() + 40) name = 'C:\\w\\libs\\' + ('y' * Math.max(1, left - 15)) + '.jar'
+                  list << name; have += name.length() + 1
+              }
+              dependencies { runtimeOnly files(list) }
+          }
+          '@
+          Set-Content "$p\src\main\java\a\M.java" 'package a; public class M { public static void main(String[] a){ System.out.println("RAN-OK " + new java.io.File("").getAbsolutePath()); } }'
+          $out = @()
+          function Try-It($name, $vars) {
+              $env:BEANLENS_MAIN = 'a.M'; $env:BEANLENS_MODULE = $p
+              foreach ($k in $vars.Keys) { Set-Item "Env:$k" $vars[$k] }
+              Push-Location $p
+              $o = & $gradle --console=plain --stacktrace --info --init-script $script beanlensRun 2>&1 | Out-String
+              Pop-Location
+              foreach ($k in $vars.Keys) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+              $ok = ($o -split "`n" | Where-Object { $_ -match 'RAN-OK' } | Select-Object -First 1)
+              $top = ($o -split "`n" | Where-Object { $_ -match '^> (A problem|Process)' } | Select-Object -First 1)
+              $why = ($o -split "`n" | Where-Object { $_ -match '^\s*Caused by' } | Select-Object -Last 1)
+              if ($why.Length -gt 260) { $why = $why.Substring(0,100) + ' ... ' + $why.Substring($why.Length-150) }
+              $short = $o -match 'Shortening Java classpath'
+              "${name}: ok=[$ok] top=[$top] why=[$why] shortened=$short"
+          }
+          $out += Try-It 'plain' @{}
+          $out += Try-It 'cwd missing' @{ BEANLENS_CWD = 'C:\nowhere\x' }
+          $out += Try-It 'cwd relative' @{ BEANLENS_CWD = 'server' }
+          $out += Try-It 'cwd file url' @{ BEANLENS_CWD = 'file://C:/w/p' }
+          foreach ($n in 20000, 32000, 32400, 32500, 32600, 32650, 32700, 33000, 40000) { $out += Try-It "classpath $n" @{ CP_LEN = "$n" } }
+          $out += Try-It 'args quoted 32500' @{ CP_LEN = '32500'; BEANLENS_ARGS = (@(1..40 | ForEach-Object { "a b" }) -join "`u{1}") }
+          $out | Write-Host
+          "::notice title=probe1::" + (($out[0..6] -join "%0A") -replace "`r", '')
+          "::notice title=probe2::" + (($out[7..20] -join "%0A") -replace "`r", '')
+          exit 0
