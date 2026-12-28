@@ -71,7 +71,12 @@ fn run(l: &Launch) -> String {
     let out: Arc<Mutex<Vec<u8>>> = Default::default();
     let o = out.clone();
     let mut sup = Supervisor::new(Limits::default(), Arc::new(move |_, b| o.lock().unwrap().extend_from_slice(b)));
-    let id = sup.submit(spec(l));
+    let mut spec = spec(l);
+    // Windows에서는 새 프로세스가 레지스트리에 적힌 환경을 받는다. 시험이 정한 Gradle과 자바를 쓰게 한다.
+    for s in &mut spec.steps {
+        s.env.extend(["PATH", "JAVA_HOME"].iter().filter_map(|k| Some((k.to_string(), std::env::var(k).ok()?))));
+    }
+    let id = sup.submit(spec);
     let t = Instant::now();
     let mut answered = false;
     while !matches!(sup.jobs().iter().find(|j| j.id == id).unwrap().state, JobState::Done(_)) {
