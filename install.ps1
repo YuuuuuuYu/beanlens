@@ -45,7 +45,7 @@
                 $hash, $name = $_ -split '\s+\*?', 2
                 if ($name -eq $asset.name) { $hash }
             }
-            # Get-FileHash is missing when Windows PowerShell is started from PowerShell 7.
+            # Get-FileHash and Expand-Archive break when Windows PowerShell is started from PowerShell 7.
             $stream = [IO.File]::OpenRead($zip)
             try { $bytes = [Security.Cryptography.SHA256]::Create().ComputeHash($stream) } finally { $stream.Dispose() }
             $have = -join ($bytes | ForEach-Object { $_.ToString('x2') })
@@ -53,7 +53,8 @@
                 throw 'The download does not match its published checksum. Nothing was installed.'
             }
         }
-        Expand-Archive $zip (Join-Path $tmp 'files')
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::ExtractToDirectory($zip, (Join-Path $tmp 'files'))
         $exe = Get-ChildItem (Join-Path $tmp 'files') -Recurse -Filter 'beanlens-app.exe' | Select-Object -First 1
         if (-not $exe) { throw 'beanlens-app.exe is missing from the archive.' }
         if (Test-Path $dir) {
