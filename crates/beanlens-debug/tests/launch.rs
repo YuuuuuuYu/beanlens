@@ -81,8 +81,8 @@ fn run(l: &Launch) -> String {
     }
     // 마지막 출력이 들어올 틈을 준다.
     std::thread::sleep(Duration::from_millis(300));
-    let text = String::from_utf8_lossy(&out.lock().unwrap()).into_owned();
-    text
+    let all = out.lock().unwrap();
+    String::from_utf8_lossy(&all).into_owned()
 }
 
 #[test]

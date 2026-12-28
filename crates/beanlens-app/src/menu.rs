@@ -344,7 +344,7 @@ pub(super) fn row_menu(
             ));
         }
         // 이 파일을 바로 실행할 수 있으면
-        let run = this.model.as_ref().filter(|_| matches!(row.kind, Kind::File | Kind::Change));
+        let run = this.model.as_ref().filter(|_| matches!(row.kind, Kind::File | Kind::Change | Kind::Part));
         if let Some(c) = run.and_then(|m| run::of_file(&m.project, &m.configs, &g.path)) {
             let test = matches!(c.kind, RunKind::Test { .. });
             let names = if test {
@@ -405,7 +405,7 @@ pub(super) fn row_menu(
         }
         let line = (row.kind != Kind::File && g.line > 1).then_some(g.line);
         menu = file_items(view, menu, &g.path, line, cx);
-    } else if let Some(d) = id.strip_prefix("dir:") {
+    } else if let Some(d) = id.strip_prefix("dir:").or_else(|| id.strip_prefix("cdir:")) {
         menu = git_items(view, menu, d, None, window, cx).separator();
         menu = file_items(view, menu, d.trim_end_matches('/'), None, cx);
     } else if row.mark == Mark::Table && row.kind != Kind::Section {

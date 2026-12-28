@@ -193,6 +193,7 @@ impl Workspace {
             .collect();
         let missing = self.bps.iter().filter(|b| b.places == Some(0)).count();
         let view = cx.entity();
+        let grip = is_stopped.then(|| self.grip(Pane::Debug, cx));
         let bar = h_flex()
             .px_2()
             .h(px(32.))
@@ -202,6 +203,7 @@ impl Workspace {
             .border_t_1()
             .border_color(border)
             .text_size(px(12.))
+            .children(grip)
             .when(self.debug.is_some(), |d| {
                 d.child(
                     step(
@@ -306,6 +308,11 @@ impl Workspace {
     }
 
     /// 멈췄을 때의 스택과 변수
+    /// 중단점에서 멈춰 있나. 그동안 디버그 패널이 나온다
+    pub(super) fn stopped(&self) -> bool {
+        self.debug.as_ref().is_some_and(|d| d.stop.is_some())
+    }
+
     pub(super) fn debug_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let d = self.debug.as_ref()?;
         let stop = d.stop.as_ref()?;
@@ -389,7 +396,8 @@ impl Workspace {
                 .children(stale)
                 .child(
                     div().flex_1().min_h_0().child(
-                        h_resizable("debug-panes")
+                        // 옆에 세워 두면 위아래로 나눈다.
+                        if self.is_tall(Pane::Debug) { v_resizable("debug-tall") } else { h_resizable("debug-panes") }
                             .child(resizable_panel().size(px(240.)).size_range(px(160.)..px(700.)).child(pane(
                                 "frames",
                                 l.pick("호출 순서 (위가 지금)", "Call stack (latest first)"),

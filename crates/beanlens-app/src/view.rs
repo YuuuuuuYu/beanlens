@@ -5,29 +5,11 @@ use gpui_kit::component::input::{GutterColumn, InputHitArea};
 use gpui_kit::component::tooltip::Tooltip;
 use look::{icon, key, status_chip};
 
-const NAV: Pixels = px(420.);
 const ROW: Pixels = px(27.);
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let layout = self.settings.layout;
-        let body = if self.root.is_none() {
-            self.welcome(cx).into_any_element()
-        } else {
-            let mut g = h_resizable(match layout {
-                Layout::Source => "body-source",
-                Layout::Command => "body-command",
-                Layout::Split => "body-split",
-            });
-            if layout != Layout::Command {
-                g = g.child(resizable_panel().size(NAV).size_range(px(240.)..px(760.)).child(self.nav(window, cx)));
-                g = g.child(resizable_panel().size_range(px(240.)..Pixels::MAX).child(self.source(cx)));
-            }
-            if layout != Layout::Source {
-                g = g.child(resizable_panel().size_range(px(280.)..Pixels::MAX).child(self.commands(cx)));
-            }
-            g.into_any_element()
-        };
+        let body = if self.root.is_none() { self.welcome(cx).into_any_element() } else { self.panes(window, cx) };
         v_flex()
             .key_context(self.key_context().as_str())
             .track_focus(&self.focus)
@@ -64,7 +46,15 @@ impl Render for Workspace {
             .on_action(cx.listener(|t, _: &StepOut, _, cx| t.debug_step(debug::OUT, cx)))
             .child(self.top(cx))
             // 창을 옮기거나 닫을 수 있게 제목 줄은 가리지 않는다.
-            .child(div().relative().flex_1().min_h_0().child(body).children(self.sheet_layer(cx)))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(body)
+                    .children(self.drop_layer(cx))
+                    .children(self.sheet_layer(cx)),
+            )
             .child(self.bottom(cx))
     }
 }
@@ -262,13 +252,17 @@ impl Workspace {
                     })
                     .separator();
                 let (look, mb, min, api) = (s.look, s.memory_budget_mb, s.agent_minutes, s.api_call);
-                let (imported, view) = (s.imported.map(|i| i.name), view.clone());
+                let (imported, view, place_view) = (s.imported.map(|i| i.name), view.clone(), view.clone());
                 menu.submenu(l.pick("화면", "Appearance"), window, cx, move |m, _, _| {
                     m.item(looks(l.pick("시스템에 맞춤", "Match system"), look == Look::System, |s| {
                         s.look = Look::System
                     }))
                     .item(looks(l.pick("밝게", "Light"), look == Look::Light, |s| s.look = Look::Light))
                     .item(looks(l.pick("어둡게", "Dark"), look == Look::Dark, |s| s.look = Look::Dark))
+                })
+                .submenu(l.pick("패널 배치", "Panel layout"), window, cx, {
+                    let view = place_view;
+                    move |m, _, cx| arrange::presets(&view, m, cx)
                 })
                 .submenu("Language", window, cx, move |m, _, _| {
                     m.item(langs("한국어", l == Lang::Ko, |s| s.lang = Some("ko".into()))).item(langs(
@@ -357,7 +351,7 @@ impl Workspace {
 
     // ── 목록 ────────────────────────────────────────────────
 
-    fn nav(&self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn nav(&self, cx: &mut Context<Self>) -> AnyElement {
         if let Some(commit) = self.commit_panel(cx) {
             return commit;
         }
@@ -382,8 +376,8 @@ impl Workspace {
             (NavTab::History, l.pick("히스토리", "History"), "history", Tone::Violet),
         ];
         let about: String = match (self.tab, l) {
-            (NavTab::Changes, Lang::Ko) => format!("{base} 뒤에 바뀐 코드를 API별로 묶었습니다"),
-            (NavTab::Changes, Lang::En) => format!("What changed since {base}, grouped by API"),
+            (NavTab::Changes, Lang::Ko) => format!("{base} 뒤에 바뀐 것"),
+            (NavTab::Changes, Lang::En) => format!("Changed since {base}"),
             (NavTab::Structure, Lang::Ko) => "API를 펼치면 서비스와 쿼리까지의 흐름이 나옵니다".into(),
             (NavTab::Structure, Lang::En) => "Expand an API to follow it down to the queries".into(),
             (NavTab::Files, Lang::Ko) => "폴더 그대로의 파일입니다. 우클릭하면 할 수 있는 일이 나옵니다".into(),
@@ -432,10 +426,11 @@ impl Workspace {
             .size_full()
             .bg(cx.theme().sidebar)
             .child(
-                h_flex().px_2().pt_2().child(
+                h_flex().px_2().pt_2().gap_1().items_center().child(self.grip(Pane::List, cx)).child(
                     TabBar::new("nav")
                         .segmented()
-                        .w_full()
+                        .flex_1()
+                        .min_w_0()
                         .selected_index(at)
                         .children(tabs.iter().enumerate().map(|(i, (t, n, p, tone))| {
                             let color = if i == at { tone.color(cx) } else { muted };
@@ -460,6 +455,7 @@ impl Workspace {
                     .text_size(px(12.))
                     .text_color(muted)
                     .child(div().flex_1().min_w_0().truncate().child(about))
+                    .children((self.tab == NavTab::Changes).then(|| self.group_switch(cx)))
                     .child(self.legend(cx)),
             )
             .child(
@@ -476,6 +472,28 @@ impl Workspace {
                     .map(|d| if empty { d.child(div().p_3().text_color(muted).child(message)) } else { d.child(list) }),
             )
             .into_any_element()
+    }
+
+    /// 변경을 폴더별로 볼까, API별로 볼까
+    fn group_switch(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let l = self.lang;
+        let muted = cx.theme().muted_foreground;
+        let by = self.settings.changes_by;
+        let one = |on: ChangesBy, picture: &str, name: &'static str, tone: Tone| {
+            tab(small(picture).text_color(if by == on { tone.color(cx) } else { muted }), name)
+        };
+        TabBar::new("changes-by")
+            .segmented()
+            .xsmall()
+            .flex_none()
+            .selected_index((by == ChangesBy::Api) as usize)
+            .child(one(ChangesBy::Folder, "folder-tree", l.pick("폴더별", "Folders"), Tone::Sand))
+            .child(one(ChangesBy::Api, "route", l.pick("API별", "APIs"), Tone::Blue))
+            .on_click(cx.listener(|t, i: &usize, _, cx| {
+                t.settings.changes_by = [ChangesBy::Folder, ChangesBy::Api][*i];
+                t.settings.save();
+                t.rebuild(cx);
+            }))
     }
 
     /// 그림과 색의 뜻
@@ -590,8 +608,8 @@ impl Workspace {
             .gap_4()
             .child(icon("route").size(px(36.)).text_color(Tone::Blue.color(cx).opacity(0.7)))
             .child(div().text_center().child(l.pick(
-                "왼쪽에서 API나 메서드를 고르면 소스를 보여줍니다",
-                "Pick an API or method on the left to see its source",
+                "목록에서 API나 메서드를 고르면 소스를 보여줍니다",
+                "Pick an API or method in the list to see its source",
             )))
             .child(v_flex().gap_2().children(tips.into_iter().map(|(k, text)| {
                 h_flex()
@@ -644,7 +662,7 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn source(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn source(&self, cx: &mut Context<Self>) -> AnyElement {
         let l = self.lang;
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
@@ -666,7 +684,7 @@ impl Workspace {
         let removed = c.removed;
         let name = c.path.rsplit('/').next().unwrap_or(&c.path).to_string();
         let (picture, tone) = match title.and_then(|t| look::mark(t.mark)) {
-            Some(m) if title.is_some_and(|t| !matches!(t.kind, Kind::File | Kind::Change)) => m,
+            Some(m) if title.is_some_and(|t| !matches!(t.kind, Kind::File | Kind::Change | Kind::Part)) => m,
             _ => look::file(&name),
         };
         // 저절로 저장하므로 단추 대신 상태만 보인다.
@@ -985,24 +1003,11 @@ impl Workspace {
         )
     }
 
-    /// 소스 아래에 디버깅 줄을, 멈췄으면 스택과 변수까지 붙인다.
+    /// 멈추기 전에는 디버깅 줄만 소스 아래에 붙인다. 멈추면 그 줄은 디버그 패널로 간다.
     fn with_debug(&self, source: AnyElement, cx: &mut Context<Self>) -> AnyElement {
-        let (bar, panel) = (self.debug_bar(cx), self.debug_panel(cx));
+        let bar = if self.stopped() { None } else { self.debug_bar(cx) };
         let Some(bar) = bar else { return source };
-        let body = match panel {
-            None => {
-                return v_flex()
-                    .size_full()
-                    .child(div().flex_1().min_h_0().child(source))
-                    .child(bar)
-                    .into_any_element();
-            }
-            Some(p) => v_flex().size_full().child(bar).child(div().flex_1().min_h_0().child(p)),
-        };
-        v_resizable("source-debug")
-            .child(resizable_panel().size_range(px(120.)..Pixels::MAX).child(source))
-            .child(resizable_panel().size(px(260.)).size_range(px(120.)..px(900.)).child(body))
-            .into_any_element()
+        v_flex().size_full().child(div().flex_1().min_h_0().child(source)).child(bar).into_any_element()
     }
 
     // ── 명령 ────────────────────────────────────────────────
@@ -1207,18 +1212,33 @@ impl Workspace {
             .items_center()
             .justify_center()
             .p_4()
-            .child(v_flex().w_full().max_w(px(440.)).gap_3().child(run).child(agent).child(term))
+            .child(if self.is_wide(Pane::Commands) {
+                // 위나 아래에 두면 높이가 모자란다. 옆으로 늘어놓는다.
+                let one = |c: Div| c.flex_1().min_w_0();
+                h_flex()
+                    .w_full()
+                    .max_w(px(1100.))
+                    .gap_3()
+                    .items_stretch()
+                    .child(one(run))
+                    .child(one(agent))
+                    .child(one(term))
+            } else {
+                v_flex().w_full().max_w(px(440.)).gap_3().child(run).child(agent).child(term)
+            })
             .into_any_element()
     }
 
-    fn commands(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn commands(&self, cx: &mut Context<Self>) -> AnyElement {
         let (request_tab, request_pane) = (self.request_tab(cx), self.request_pane(cx));
         let current = self.job.and_then(|id| self.jobs.iter().find(|j| j.id == id)).cloned();
         let failed = current.as_ref().and_then(|j| self.why_banner(j, cx));
         let nothing = current.is_none().then(|| self.commands_empty(cx));
         let banners = if self.settings.layout == Layout::Command { self.banners(cx) } else { vec![] };
+        let wide = self.is_wide(Pane::Commands);
+        let grip = self.grip(Pane::Commands, cx);
         let t = cx.theme();
-        let (muted, border) = (t.muted_foreground, t.border);
+        let (muted, border, back) = (t.muted_foreground, t.border, t.background);
         let l = self.lang;
         let n = self.settings.max_agents;
         let tabs = self
@@ -1298,8 +1318,10 @@ impl Workspace {
                 .px_2()
                 .py_1p5()
                 .gap_1()
+                .items_center()
                 .border_b_1()
                 .border_color(border)
+                .child(grip)
                 .child(
                     h_flex()
                         .id("jobs")
@@ -1339,7 +1361,7 @@ impl Workspace {
         // 소스를 숨기면 안내를 볼 곳이 여기뿐이다.
         panel = panel.children(banners);
         if let Some(pane) = request_pane {
-            return panel.child(div().flex_1().min_h_0().bg(t.background).child(pane));
+            return panel.child(div().flex_1().min_h_0().bg(back).child(pane)).into_any_element();
         }
         if let Some(i) = info {
             panel = panel.child(div().px_3().py_1().text_size(px(12.)).text_color(muted).child(i));
@@ -1360,91 +1382,91 @@ impl Workspace {
         }));
         let kinds =
             [(self.t("에이전트", "Agent"), "bot", Tone::Violet), (self.t("명령", "Command"), "terminal", Tone::Blue)];
-        panel.child(
-            v_flex()
-                .p_2()
-                .gap_1p5()
-                .border_t_1()
-                .border_color(border)
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            TabBar::new("kind")
-                                .segmented()
-                                .small()
-                                .selected_index(if agent { 0 } else { 1 })
-                                .children(kinds.iter().enumerate().map(|(i, (n, p, tone))| {
-                                    let color = if (i == 0) == agent { tone.color(cx) } else { muted };
-                                    tab(small(p).text_color(color), n.to_string())
-                                }))
-                                .on_click(cx.listener(|t, i: &usize, w, cx| {
-                                    t.kind = [JobKind::Agent, JobKind::Command][*i];
-                                    t.placeholders(w, cx);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(div().flex_1().min_w_0().child(Input::new(&self.command).small()))
-                        .child(
-                            Button::new("run")
-                                .primary()
-                                .small()
-                                .icon(small("arrow-right"))
-                                .label(self.t("시작", "Start").to_string())
-                                .on_click(cx.listener(|t, _, w, cx| t.run_command(w, cx))),
+        let entry = if wide { h_flex().gap_4().items_center() } else { v_flex().gap_1p5() };
+        let entry = entry
+            .p_2()
+            .border_t_1()
+            .border_color(border)
+            .child(
+                h_flex()
+                    .when(wide, |d| d.flex_1().min_w_0())
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        TabBar::new("kind")
+                            .segmented()
+                            .small()
+                            .selected_index(if agent { 0 } else { 1 })
+                            .children(kinds.iter().enumerate().map(|(i, (n, p, tone))| {
+                                let color = if (i == 0) == agent { tone.color(cx) } else { muted };
+                                tab(small(p).text_color(color), n.to_string())
+                            }))
+                            .on_click(cx.listener(|t, i: &usize, w, cx| {
+                                t.kind = [JobKind::Agent, JobKind::Command][*i];
+                                t.placeholders(w, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.command).small()))
+                    .child(
+                        Button::new("run")
+                            .primary()
+                            .small()
+                            .icon(small("arrow-right"))
+                            .label(self.t("시작", "Start").to_string())
+                            .on_click(cx.listener(|t, _, w, cx| t.run_command(w, cx))),
+                    ),
+            )
+            .child(h_flex().h(px(20.)).gap_1().items_center().text_size(px(12.)).text_color(muted).map(|d| {
+                if !agent {
+                    return d.child(
+                        div().truncate().child(
+                            self.t(
+                                "프로젝트 폴더에서 바로 실행합니다. 수 제한을 받지 않습니다",
+                                "Runs right away in the project folder, outside the agent limit",
+                            )
+                            .to_string(),
                         ),
-                )
-                .child(h_flex().h(px(20.)).gap_1().items_center().text_size(px(12.)).text_color(muted).map(|d| {
-                    if !agent {
-                        return d.child(
-                            div().truncate().child(
+                    );
+                }
+                d.child(self.t("동시에 실행할 에이전트", "Agents at once").to_string())
+                    .child(
+                        Button::new("fewer")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Minus)
+                            .disabled(n <= 1)
+                            .on_click(cx.listener(move |t, _, _, cx| t.set_agents(n - 1, cx))),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(16.))
+                            .text_center()
+                            .font_semibold()
+                            .text_color(t.foreground)
+                            .child(n.to_string()),
+                    )
+                    .child(
+                        Button::new("more-agents")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .disabled(n >= 32)
+                            .on_click(cx.listener(move |t, _, _, cx| t.set_agents(n + 1, cx))),
+                    )
+                    .when(n > 1, |d| {
+                        d.child(
+                            div().flex_1().min_w_0().truncate().text_color(Tone::Orange.color(cx)).child(
                                 self.t(
-                                    "프로젝트 폴더에서 바로 실행합니다. 수 제한을 받지 않습니다",
-                                    "Runs right away in the project folder, outside the agent limit",
+                                    "같은 파일을 함께 고치면 서로 덮어쓸 수 있습니다",
+                                    "Agents editing the same file can overwrite each other",
                                 )
                                 .to_string(),
                             ),
-                        );
-                    }
-                    d.child(self.t("동시에 실행할 에이전트", "Agents at once").to_string())
-                        .child(
-                            Button::new("fewer")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Minus)
-                                .disabled(n <= 1)
-                                .on_click(cx.listener(move |t, _, _, cx| t.set_agents(n - 1, cx))),
                         )
-                        .child(
-                            div()
-                                .min_w(px(16.))
-                                .text_center()
-                                .font_semibold()
-                                .text_color(t.foreground)
-                                .child(n.to_string()),
-                        )
-                        .child(
-                            Button::new("more-agents")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Plus)
-                                .disabled(n >= 32)
-                                .on_click(cx.listener(move |t, _, _, cx| t.set_agents(n + 1, cx))),
-                        )
-                        .when(n > 1, |d| {
-                            d.child(
-                                div().flex_1().min_w_0().truncate().text_color(Tone::Orange.color(cx)).child(
-                                    self.t(
-                                        "같은 파일을 함께 고치면 서로 덮어쓸 수 있습니다",
-                                        "Agents editing the same file can overwrite each other",
-                                    )
-                                    .to_string(),
-                                ),
-                            )
-                        })
-                })),
-        )
+                    })
+            }));
+        panel.child(entry).into_any_element()
     }
 
     // ── 아래쪽 줄 ───────────────────────────────────────────
@@ -1578,17 +1600,20 @@ fn render_row(l: Lang, ix: usize, depth: usize, folder: bool, open: bool, row: O
     // 흐름 안에서는 깊이마다 세로선을 긋고, 밖에서는 자리만 비운다.
     let rails = r.level.saturating_sub(1);
     // 파일 탭에서는 상위 폴더마다 그 폴더의 색으로 선을 이어, 어디까지가 한 폴더인지 보인다.
-    let on_disk = matches!((r.kind, r.mark), (Kind::Dir, Mark::Folder) | (Kind::File, Mark::File));
-    let trunk = (0..if on_disk { depth } else { 0 }).map(|d| {
+    let on_disk = matches!((r.kind, r.mark), (Kind::Dir, Mark::Folder) | (Kind::File, Mark::File) | (Kind::Part, _));
+    // 파일 안의 바뀐 곳은 파일보다 한 칸 더 들어간다. 파일은 폴더가 아니므로 선을 긋지 않는다.
+    let inside = r.kind == Kind::Part;
+    let trunk = (0..if on_disk { r.level - inside as usize } else { 0 }).map(|d| {
         let c = look::depth(d).color(cx).opacity(0.45);
         h_flex().w(px(14.)).h(ROW).flex_none().pl(px(11.)).child(div().w(px(1.5)).h(ROW).flex_none().bg(c))
     });
-    let blank = div().flex_none().w(px(if on_disk { 0. } else { 14. * depth as f32 }));
-    let guides = (0..rails)
+    let blank = if on_disk { 14. * inside as usize as f32 } else { 14. * depth as f32 };
+    let blank = div().flex_none().w(px(blank));
+    let guides = (0..if on_disk { 0 } else { rails })
         .map(|_| h_flex().w(px(14.)).h(ROW).flex_none().pl(px(6.)).child(div().w(px(1.)).h(ROW).flex_none().bg(line)));
     let (picture, tone) = match r.mark {
         Mark::File => look::file(&r.label),
-        Mark::Folder => (if open { "folder-open" } else { "folder" }, look::depth(depth)),
+        Mark::Folder => (if open { "folder-open" } else { "folder" }, look::depth(r.level)),
         m => look::mark(m).unwrap_or(("box", Tone::Gray)),
     };
     let strong = matches!(r.status, Some(Status::Added | Status::Changed | Status::Removed));
@@ -1608,14 +1633,13 @@ fn render_row(l: Lang, ix: usize, depth: usize, folder: bool, open: bool, row: O
             .h_full()
             .gap_1p5()
             .items_center()
-            .child(h_flex().flex_none().child(edge).child(blank).children(trunk).children(guides))
+            .child(h_flex().flex_none().child(edge).children(trunk).child(blank).children(guides))
             .when(!in_flow || folder, |d| d.child(chevron(folder, open, cx)))
             .children(picture)
             .children(lead)
             .child(
                 div()
-                    .flex_shrink_0()
-                    .max_w(relative(0.75))
+                    .min_w_0()
                     .truncate()
                     .when(strong, |d| d.font_semibold())
                     .when(r.mark == Mark::Folder, |d| d.font_medium().text_color(tone.color(cx)))

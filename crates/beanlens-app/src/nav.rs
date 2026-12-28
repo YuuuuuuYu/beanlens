@@ -30,6 +30,8 @@ pub enum Kind {
     Hint,
     Dir,
     File,
+    /// 바뀐 파일 안의 바뀐 메서드나 쿼리
+    Part,
     /// 히스토리의 커밋
     Commit,
     /// 그 커밋에서 바뀐 파일
@@ -91,7 +93,7 @@ pub struct Node {
     pub open: bool,
     /// 자식을 아직 만들지 않았다
     pub lazy: bool,
-    /// 흐름 안에서의 깊이. 흐름은 접히지 않게 한 줄로 펴서 담는다
+    /// 흐름 안에서의 깊이(흐름은 접히지 않게 한 줄로 펴서 담는다)나, 폴더 안에서의 깊이
     pub level: usize,
 }
 
@@ -106,7 +108,7 @@ impl Node {
                 Kind::Dir => Mark::Folder,
                 Kind::File | Kind::CommitFile => Mark::File,
                 Kind::Commit => Mark::Commit,
-                Kind::Section | Kind::Entry | Kind::Method | Kind::Change => Mark::None,
+                Kind::Section | Kind::Entry | Kind::Method | Kind::Change | Kind::Part => Mark::None,
             },
             sql: None,
             lead: String::new(),
@@ -275,10 +277,8 @@ fn change_node(l: Lang, r: &Review, i: usize, id: &str) -> Node {
     }
 }
 
-/// 변경: 확인할 곳 → 진입점별 흐름 → 진입점을 찾지 못한 변경 → 나머지
-pub fn changes(l: Lang, ix: &Index, r: &Review) -> Vec<Node> {
-    let marks: HashMap<Target, usize> =
-        r.changes.iter().enumerate().filter_map(|(i, c)| c.target.map(|t| (t, i))).collect();
+/// 사람이 한 번 더 볼 곳
+fn hints(l: Lang, r: &Review) -> Option<Node> {
     let hints = r
         .hints
         .iter()
@@ -298,6 +298,86 @@ pub fn changes(l: Lang, ix: &Index, r: &Review) -> Vec<Node> {
             }
         })
         .collect();
+    Node::section("s:hints", Mark::Warning, l.pick("확인할 곳", "To check"), hints)
+}
+
+/// 변경을 폴더별로: 확인할 곳 → 폴더 → 바뀐 파일 → 그 안에서 바뀐 메서드와 쿼리.
+/// 바뀐 파일은 하나도 빠지지 않는다. 메서드에는 그것을 부르는 진입점을 함께 적는다.
+pub fn changed_files(l: Lang, ix: &Index, r: &Review) -> Vec<Node> {
+    let mut reach: HashMap<usize, Vec<String>> = HashMap::new();
+    for i in &r.impacts {
+        for c in &i.reasons {
+            reach.entry(*c).or_default().push(i.label.clone());
+        }
+    }
+    let there: HashSet<&str> = ix.files.iter().map(|f| f.path.as_str()).collect();
+    let mut parts: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (i, c) in r.changes.iter().enumerate() {
+        parts.entry(&c.file).or_default().push(i);
+    }
+    // 많으면 파일까지만 펼쳐 둔다.
+    let few = parts.len() <= 12;
+    let mut leaves: Vec<(String, Node)> = vec![];
+    for (path, mut of) in parts {
+        of.sort_by_key(|i| r.changes[*i].line);
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let class = name.split('.').next().unwrap_or(name);
+        let status = if !r.base_src.contains_key(path) {
+            Status::Added
+        } else if !there.contains(path) {
+            Status::Removed
+        } else {
+            Status::Changed
+        };
+        let id = format!("chg:{path}");
+        let children = of
+            .iter()
+            .map(|i| {
+                let mut x = change_node(l, r, *i, &id);
+                x.kind = Kind::Part;
+                // 파일 이름이 바로 위에 있으므로 클래스 이름은 되풀이하지 않는다.
+                if let Some(short) = x.label.strip_prefix(class).and_then(|s| s.strip_prefix('.')) {
+                    x.label = short.to_string();
+                }
+                if let Some(v) = reach.get(i) {
+                    let more = if v.len() > 1 { format!(" +{}", v.len() - 1) } else { String::new() };
+                    x.note = [format!("→ {}{more}", v[0]), x.note].join("   ").trim_end().to_string();
+                    x.details.push(format!("{}: {}", l.pick("닿는 진입점", "Reached from"), v.join(", ")));
+                }
+                x
+            })
+            .collect();
+        let first = of.iter().map(|i| &r.changes[*i]).find(|c| c.status != Status::Removed);
+        let line = first.map(|c| c.line).unwrap_or(1);
+        let x = Node {
+            status: Some(status),
+            goto: Some(Goto { path: path.into(), line, end_line: line, removed: status == Status::Removed }),
+            open: few,
+            children,
+            ..Node::new(id, Kind::File, name)
+        };
+        leaves.push((path.to_string(), x));
+    }
+    for o in r.others.iter().filter(|o| !leaves.iter().any(|(p, _)| *p == o.path)).collect::<Vec<_>>() {
+        let removed = o.status == FileStatus::Deleted;
+        let x = Node {
+            status: Some(file_status(o.status)),
+            note: text::other_reason(l, o.reason).into(),
+            goto: Some(Goto { path: o.path.clone(), line: 1, end_line: 1, removed }),
+            ..Node::new(format!("chg:{}", o.path), Kind::File, o.path.rsplit('/').next().unwrap_or(&o.path))
+        };
+        leaves.push((o.path.clone(), x));
+    }
+    let n = leaves.len();
+    let files = Node::section("s:files", Mark::Changed, l.pick("바뀐 파일", "Changed files"), folders(leaves, "cdir:"));
+    let files = files.map(|x| Node { note: n.to_string(), ..x });
+    hints(l, r).into_iter().chain(files).collect()
+}
+
+/// 변경을 API별로: 확인할 곳 → 진입점별 흐름 → 진입점을 찾지 못한 변경 → 나머지
+pub fn changes(l: Lang, ix: &Index, r: &Review) -> Vec<Node> {
+    let marks: HashMap<Target, usize> =
+        r.changes.iter().enumerate().filter_map(|(i, c)| c.target.map(|t| (t, i))).collect();
     let multi = r.impacts.iter().any(|i| i.module.is_some());
     let entry = |n: usize| {
         let i = &r.impacts[n];
@@ -339,7 +419,7 @@ pub fn changes(l: Lang, ix: &Index, r: &Review) -> Vec<Node> {
         })
         .collect();
     [
-        Node::section("s:hints", Mark::Warning, l.pick("확인할 곳", "To check"), hints),
+        hints(l, r),
         Node::section(
             "s:changed",
             Mark::Changed,
@@ -463,14 +543,48 @@ fn table_query(l: Lang, ix: &Index, q: usize, id: &str) -> Node {
     }
 }
 
-/// 파일: 읽은 파일만 폴더 구조로. 가운데가 한 갈래인 폴더는 한 줄로 합친다.
-pub fn files(p: &Project, r: Option<&Review>) -> Vec<Node> {
+/// 파일들을 폴더 구조로 담는다. 가운데가 한 갈래인 폴더는 한 줄로 합친다. `id`는 폴더의 번호 앞에 붙는다.
+fn folders(leaves: Vec<(String, Node)>, id: &str) -> Vec<Node> {
     #[derive(Default)]
     struct Dir {
         dirs: BTreeMap<String, Dir>,
-        files: Vec<(String, String)>,
+        files: BTreeMap<String, Node>,
+    }
+    fn build(d: Dir, at_path: &str, level: usize, id: &str) -> Vec<Node> {
+        let mut out = vec![];
+        for (name, mut c) in d.dirs {
+            let mut label = name;
+            while c.files.is_empty() && c.dirs.len() == 1 {
+                let (n, next) = c.dirs.pop_first().expect("하나 있음");
+                label = format!("{label}/{n}");
+                c = next;
+            }
+            let path = format!("{at_path}{label}/");
+            let children = build(c, &path, level + 1, id);
+            let open = id == "cdir:";
+            out.push(Node { children, level, open, ..Node::new(format!("{id}{path}"), Kind::Dir, label) });
+        }
+        out.extend(d.files.into_values().map(|mut f| {
+            f.level = level;
+            f.children.iter_mut().for_each(|c| c.level = level + 1);
+            f
+        }));
+        out
     }
     let mut root = Dir::default();
+    for (path, node) in leaves {
+        let mut d = &mut root;
+        let (dirs, name) = path.rsplit_once('/').unwrap_or(("", &path));
+        for x in dirs.split('/').filter(|x| !x.is_empty()) {
+            d = d.dirs.entry(x.to_string()).or_default();
+        }
+        d.files.insert(name.to_string(), node);
+    }
+    build(root, "", 0, id)
+}
+
+/// 파일: 읽은 파일만 폴더 구조로
+pub fn files(p: &Project, r: Option<&Review>) -> Vec<Node> {
     let mut paths: Vec<&str> = p.files.iter().map(|f| f.path.as_str()).collect();
     let mut status: HashMap<&str, Status> = HashMap::new();
     if let Some(r) = r {
@@ -482,38 +596,12 @@ pub fn files(p: &Project, r: Option<&Review>) -> Vec<Node> {
     }
     paths.sort();
     paths.dedup();
-    for path in paths {
-        let mut d = &mut root;
-        let mut parts: Vec<&str> = path.split('/').collect();
-        let name = parts.pop().unwrap_or(path);
-        for x in parts {
-            d = d.dirs.entry(x.to_string()).or_default();
-        }
-        d.files.push((name.to_string(), path.to_string()));
-    }
-    fn build(d: &Dir, at_path: &str, status: &HashMap<&str, Status>) -> Vec<Node> {
-        let mut out = vec![];
-        for (name, mut c) in &d.dirs {
-            let mut label = name.clone();
-            while c.files.is_empty() && c.dirs.len() == 1 {
-                let (n, next) = c.dirs.iter().next().expect("하나 있음");
-                label = format!("{label}/{n}");
-                c = next;
-            }
-            let path = format!("{at_path}{label}/");
-            let children = build(c, &path, status);
-            out.push(Node { children, ..Node::new(format!("dir:{path}"), Kind::Dir, label) });
-        }
-        for (name, path) in &d.files {
-            out.push(Node {
-                status: status.get(path.as_str()).copied(),
-                goto: Some(Goto { path: path.clone(), line: 1, end_line: 1, removed: false }),
-                ..Node::new(format!("file:{path}"), Kind::File, name.clone())
-            });
-        }
-        out
-    }
-    build(&root, "", &status)
+    let leaf = |path: &str| Node {
+        status: status.get(path).copied(),
+        goto: Some(Goto { path: path.into(), line: 1, end_line: 1, removed: false }),
+        ..Node::new(format!("file:{path}"), Kind::File, path.rsplit('/').next().unwrap_or(path))
+    };
+    folders(paths.into_iter().map(|p| (p.to_string(), leaf(p))).collect(), "dir:")
 }
 
 /// 히스토리 탭을 그리는 데 필요한 것
@@ -677,6 +765,67 @@ mod tests {
         ids.sort();
         ids.dedup();
         assert_eq!(ids.len(), all);
+    }
+
+    #[test]
+    fn changes_by_folder_hold_every_file() {
+        let p = project();
+        let ix = Index::build(&p);
+        let read = |f: &str| std::fs::read_to_string(p.root.join(f)).unwrap();
+        let (a, b) =
+            ("src/main/java/com/shop/order/OrderServiceImpl.java", "src/main/resources/mapper/OrderHistoryMapper.xml");
+        let gone = "src/main/java/com/shop/order/Old.java";
+        let c = |path: &str, status| ChangedFile { path: path.into(), status };
+        let changed = [
+            c(a, FileStatus::Modified),
+            c(b, FileStatus::Modified),
+            c(gone, FileStatus::Deleted),
+            c("docs/memo.txt", FileStatus::Added),
+        ];
+        let base = HashMap::from([
+            (a.to_string(), read(a).replace("\"CREATED\"", "\"OLD\"")),
+            (b.to_string(), read(b).replace("order_history", "order_log")),
+            (gone.to_string(), "package com.shop.order;\nclass Old { void run() { int a = 1; } }\n".to_string()),
+        ]);
+        let r = compare(&ix, "base".into(), &changed, base);
+        let n = changed_files(Lang::Ko, &ix, &r);
+        let files = n.last().unwrap();
+        assert_eq!((files.label.as_str(), files.note.as_str()), ("바뀐 파일", "4"));
+        let mut seen = vec![];
+        files.walk(&mut |x| {
+            if matches!(x.kind, Kind::Dir | Kind::File) {
+                seen.push((x.level, x.label.clone(), x.status));
+            }
+        });
+        let s = |l: usize, n: &str, s| (l, n.to_string(), s);
+        assert_eq!(
+            seen,
+            [
+                s(0, "docs", None),
+                s(1, "memo.txt", Some(Status::Added)),
+                s(0, "src/main", None),
+                s(1, "java/com/shop/order", None),
+                s(2, "Old.java", Some(Status::Removed)),
+                s(2, "OrderServiceImpl.java", Some(Status::Changed)),
+                s(1, "resources/mapper", None),
+                s(2, "OrderHistoryMapper.xml", Some(Status::Changed)),
+            ]
+        );
+        let mut part = None;
+        files.walk(&mut |x| {
+            if x.kind == Kind::Part && x.label == "create" {
+                part = Some(x.clone());
+            }
+        });
+        let part = part.expect("바뀐 메서드");
+        assert!(part.note.starts_with("→ POST /api/v1/orders") && part.level == 3, "{part:?}");
+        let mut ids = vec![];
+        n.iter().for_each(|x| x.walk(&mut |n| ids.push(n.id.clone())));
+        let all = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), all);
+        assert_eq!(filter(n, "memo").len(), 1);
     }
 
     #[test]

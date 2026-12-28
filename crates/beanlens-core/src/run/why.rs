@@ -85,7 +85,9 @@ pub fn why(l: Lang, p: &Project, out: &str) -> Option<Why> {
             true,
         );
     }
+    // 새 Gradle은 스스로 말한다.
     let no_program = has("The configured executable does not exist").then_some(2);
+    let no_program = no_program.or_else(|| (has("Working directory '") && has("' does not exist.")).then_some(267));
     if let Some(n) = no_program.or_else(|| after("beanlens: start error ", digit)?.parse::<u32>().ok())
         && let Some((text, jdk)) = start_error(l, n)
     {

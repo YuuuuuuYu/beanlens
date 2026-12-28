@@ -8,6 +8,7 @@ mod launch;
 mod look;
 mod model;
 mod nav;
+mod panes;
 mod settings;
 mod terminal;
 mod workspace;

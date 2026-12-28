@@ -1,5 +1,6 @@
 //! 사용자 설정. 프로젝트 폴더가 아니라 사용자 폴더에 저장한다.
 
+use crate::panes::Place;
 use beanlens_core::keymap::Imported;
 use beanlens_core::run::ide;
 use beanlens_core::text::Lang;
@@ -25,6 +26,15 @@ pub enum Look {
     Dark,
 }
 
+/// 변경 탭을 무엇으로 묶을까
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChangesBy {
+    #[default]
+    Folder,
+    Api,
+}
+
 /// 단축키
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -40,6 +50,9 @@ pub enum Keys {
 #[serde(default)]
 pub struct Settings {
     pub layout: Layout,
+    /// 패널의 자리와 크기
+    pub panes: Place,
+    pub changes_by: ChangesBy,
     pub look: Look,
     /// `ko`, `en`. 없으면 시스템 언어
     pub lang: Option<String>,
@@ -76,6 +89,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             layout: Layout::default(),
+            panes: Place::default(),
+            changes_by: ChangesBy::default(),
             look: Look::default(),
             lang: None,
             max_agents: 1,
@@ -121,6 +136,7 @@ impl Settings {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         s.max_agents = s.max_agents.clamp(1, 32);
+        s.panes = s.panes.checked();
         s
     }
 

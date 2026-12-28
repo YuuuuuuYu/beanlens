@@ -4,7 +4,8 @@ use crate::code::{self, Code, Loaded, Marks, Saved};
 use crate::look::{self, Tone};
 use crate::model::{self, Changed, Model};
 use crate::nav::{self, Goto, Kind, Mark, Node};
-use crate::settings::{Keys, Layout, Look, Settings};
+use crate::panes::{self, Beside, Landing, Pane, Place, Side};
+use crate::settings::{ChangesBy, Keys, Layout, Look, Settings};
 use crate::terminal::{START, Terminal, TerminalEvent};
 use beanlens_core::charset::{self, Charset};
 use beanlens_core::git;
@@ -241,6 +242,10 @@ pub struct Workspace {
     /// 끝나면 알릴 말
     git_jobs: HashMap<JobId, String>,
     sheet: Option<Sheet>,
+    /// 화면에 그려진 패널들의 자리
+    spots: arrange::Spots,
+    /// 끌고 있는 패널과, 지금 놓으면 갈 곳
+    moving: Option<(Pane, Option<Landing>)>,
     /// 실행할 때 쓸 자바와, 고른 까닭
     java: Option<Java>,
     window: AnyWindowHandle,
@@ -444,6 +449,8 @@ impl Workspace {
             blame_task: None,
             git_jobs: HashMap::new(),
             sheet: None,
+            spots: Default::default(),
+            moving: None,
             java: None,
             window: window.window_handle(),
             keys: settings.keys.unwrap_or_default(),
@@ -648,7 +655,13 @@ impl Workspace {
             Some(m) => {
                 let r = m.review.as_ref().ok();
                 match self.tab {
-                    NavTab::Changes => r.map(|r| nav::changes(l, &m.index, r)).unwrap_or_default(),
+                    NavTab::Changes => {
+                        let by = match self.settings.changes_by {
+                            ChangesBy::Folder => nav::changed_files,
+                            ChangesBy::Api => nav::changes,
+                        };
+                        r.map(|r| by(l, &m.index, r)).unwrap_or_default()
+                    }
                     NavTab::Structure => {
                         let open: HashSet<String> =
                             self.toggled.iter().filter(|(_, o)| **o).map(|(k, _)| k.to_string()).collect();
@@ -1720,6 +1733,8 @@ fn apply_look(look: Look, window: &mut Window, cx: &mut App) {
     });
 }
 
+#[path = "arrange.rs"]
+mod arrange;
 #[path = "debug.rs"]
 mod debug;
 #[path = "debug_view.rs"]
