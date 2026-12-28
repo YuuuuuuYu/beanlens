@@ -108,13 +108,9 @@ pub fn parse_file(path: &str, src: &str) -> FileFacts {
     FileFacts { path: path.to_string(), is_test: is_test(path), data }
 }
 
-/// UTF-8이 아니어도(예: EUC-KR) 분석은 계속한다. 주석과 문자열의 한글만 깨진다.
+/// UTF-8이 아니어도(예: EUC-KR) 읽는다.
 pub fn read_lossy(p: &Path) -> Option<String> {
-    let b = std::fs::read(p).ok()?;
-    Some(match String::from_utf8(b) {
-        Ok(s) => s,
-        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-    })
+    Some(crate::charset::text(std::fs::read(p).ok()?))
 }
 
 /// 심볼릭 링크를 푼 절대 경로. Windows가 앞에 붙이는 `\\?\`는 뗀다. `cmd.exe`와 빌드 도구가 읽지 못한다.
@@ -168,6 +164,11 @@ impl Project {
             }
         }
         self.files.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+
+    /// 모듈의 폴더. 루트 모듈은 이름이 비어 있다.
+    pub fn dir_of(&self, module: &str) -> PathBuf {
+        if module.is_empty() { self.root.clone() } else { self.root.join(module) }
     }
 
     pub fn boot_version(&self) -> Option<String> {

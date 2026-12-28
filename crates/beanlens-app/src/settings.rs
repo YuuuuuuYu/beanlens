@@ -1,6 +1,7 @@
 //! 사용자 설정. 프로젝트 폴더가 아니라 사용자 폴더에 저장한다.
 
 use beanlens_core::keymap::Imported;
+use beanlens_core::run::ide;
 use beanlens_core::text::Lang;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -63,6 +64,12 @@ pub struct Settings {
     pub run: HashMap<PathBuf, String>,
     /// 프로젝트마다 고른 JDK. 없으면 저절로 고른다
     pub jdk: HashMap<PathBuf, PathBuf>,
+    /// 프로젝트마다 IDE에서 가져온 설정
+    pub ide: HashMap<PathBuf, ide::Options>,
+    /// 가져올지 이미 물어본 프로젝트
+    pub asked: Vec<PathBuf>,
+    /// 비교를 좌우로 나란히 보여준다
+    pub split_diff: bool,
 }
 
 impl Default for Settings {
@@ -83,6 +90,9 @@ impl Default for Settings {
             auto_save: true,
             run: HashMap::new(),
             jdk: HashMap::new(),
+            ide: HashMap::new(),
+            asked: vec![],
+            split_diff: false,
         }
     }
 }
@@ -142,6 +152,8 @@ impl Settings {
         // 목록에서 빠진 프로젝트의 선택도 잊는다.
         self.run.retain(|p, _| self.recent.contains(p));
         self.jdk.retain(|p, _| self.recent.contains(p));
+        self.ide.retain(|p, _| self.recent.contains(p));
+        self.asked.retain(|p| self.recent.contains(p));
     }
 }
 

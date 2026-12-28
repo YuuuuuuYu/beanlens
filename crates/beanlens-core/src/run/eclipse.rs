@@ -1,7 +1,9 @@
 //! Eclipse 실행 구성(`*.launch`). 프로젝트에 공유한 파일과 작업 공간에 있는 개인 파일을 읽는다.
 
 use super::xml::{self, El};
-use super::{MainClass, Origin, RunConfig, RunKind, RunNote, TestSelect, files_in, read_small, split_args};
+use super::{
+    MainClass, Origin, RunConfig, RunKind, RunNote, TestSelect, files_in, java, read_small, split_args, workspace,
+};
 use crate::project::Project;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -11,7 +13,7 @@ const LAUNCHING: &str = "org.eclipse.jdt.launching.";
 pub fn read(p: &Project) -> Vec<RunConfig> {
     let dirs = project_dirs(p);
     let ws = Workspace {
-        dir: p.root.ancestors().take(5).find(|a| a.join(".metadata").is_dir()).map(Path::to_path_buf),
+        dir: workspace::of_projects(&dirs, &p.root),
         projects: dirs
             .iter()
             .filter_map(|d| {
@@ -48,7 +50,7 @@ pub fn read(p: &Project) -> Vec<RunConfig> {
     out
 }
 
-fn project_dirs(p: &Project) -> BTreeSet<PathBuf> {
+pub fn project_dirs(p: &Project) -> BTreeSet<PathBuf> {
     let mut dirs = BTreeSet::from([p.root.clone()]);
     for m in p.modules() {
         let mut d = p.root.join(m);
@@ -186,6 +188,10 @@ fn config(x: &El, name: &str, ws: &Workspace, shared: bool) -> Option<RunConfig>
             }
             m.vm.extend(args(l("VM_ARGUMENTS"), &mut notes));
             m.args.extend(args(l("PROGRAM_ARGUMENTS"), &mut notes));
+            // 이 구성에만 따로 고른 JRE
+            if let Some(Some(j)) = l("JRE_CONTAINER").map(|c| java::container(c).flatten()) {
+                notes.push(RunNote::NamedJdk(j));
+            }
             RunKind::Main(m)
         }
         "org.eclipse.jdt.junit.launchconfig" => {

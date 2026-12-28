@@ -31,7 +31,7 @@ fn sources() -> Vec<(&'static str, &'static str)> {
 
 fn open(root: &Path) -> (Project, RunConfigs) {
     let p = Project::open(root).unwrap();
-    let c = find(&p, &Index::build(&p));
+    let c = find(&p, &Index::build(&p), None);
     (p, c)
 }
 
@@ -354,4 +354,176 @@ fn a_tomcat_selection_falls_back_to_something_runnable() {
     let chosen = &c.configs[c.selected.unwrap()];
     assert!(matches!(chosen.kind, RunKind::Main(_)), "{chosen:?}");
     assert!(c.configs.iter().any(|c| c.name == "Tomcat 9"), "목록에는 남아 있어야 한다");
+}
+
+mod imports {
+    use super::*;
+    use beanlens_core::run::ide::{self, GradleOptions, Ide, MavenOptions, Options};
+    use beanlens_core::run::jdk::{self, Jdk, Machine, Reason};
+    use beanlens_core::run::{Tool, find};
+    use std::collections::BTreeMap;
+
+    fn fake_jdk(d: &Path, name: &str, version: &str) -> Jdk {
+        let exe = |n: &str| format!("{name}/bin/{n}{}", if cfg!(windows) { ".exe" } else { "" });
+        write(
+            d,
+            &[
+                (&exe("java"), ""),
+                (&exe("javac"), ""),
+                (&format!("{name}/release"), &format!("JAVA_VERSION=\"{version}\"\n")),
+            ],
+        );
+        Jdk::at(&d.join(name)).unwrap()
+    }
+
+    #[test]
+    fn settings_of_an_intellij_project() {
+        let t = tempfile::tempdir().unwrap();
+        let d = beanlens_core::project::canonical(t.path()).unwrap();
+        let root = d.join("shop");
+        write(&root, &sources());
+        write(
+            &root,
+            &[
+                ("settings.gradle", ""),
+                (
+                    ".idea/misc.xml",
+                    r#"<project><component name="ProjectRootManager" languageLevel="JDK_17" project-jdk-name="ms-17"/></project>"#,
+                ),
+                (
+                    ".idea/gradle.xml",
+                    r#"<project><component name="GradleSettings"><option name="linkedExternalProjectsSettings"><GradleProjectSettings><option name="distributionType" value="LOCAL"/><option name="gradleHome" value="$PROJECT_DIR$/../gradle-8"/><option name="gradleJvm" value="ms-21"/></GradleProjectSettings></option><option name="offlineMode" value="true"/></component></project>"#,
+                ),
+                (
+                    ".idea/encodings.xml",
+                    r#"<project><component name="Encoding"><file url="file://$PROJECT_DIR$/src/main/resources" charset="UTF-8"/><file url="PROJECT" charset="x-windows-949"/></component></project>"#,
+                ),
+                (
+                    ".idea/workspace.xml",
+                    r#"<project><component name="RunManager" selected="Spring Boot.dev"><configuration name="dev" type="SpringBootApplicationConfigurationType"><option name="SPRING_BOOT_MAIN_CLASS" value="com.shop.ShopApplication"/><option name="ACTIVE_PROFILES" value="dev"/></configuration></component></project>"#,
+                ),
+            ],
+        );
+        let tool = if cfg!(windows) { "gradle-8/bin/gradle.bat" } else { "gradle-8/bin/gradle" };
+        write(&d, &[(tool, "")]);
+        let (j17, j21) = (fake_jdk(&d, "a", "17.0.9"), fake_jdk(&d, "b", "21.0.1"));
+        let m = Machine {
+            installed: vec![j17.clone(), j21.clone()],
+            named: BTreeMap::from([("ms-17".to_string(), j17.clone()), ("ms-21".to_string(), j21.clone())]),
+            ..Default::default()
+        };
+        let (p, c) = open(&root);
+        let o = ide::offers(&p, &c, &m);
+        assert_eq!(o.len(), 1, "{o:#?}");
+        let o = &o[0];
+        assert_eq!(
+            (o.ide, o.configs.as_slice(), o.selected.as_deref()),
+            (Ide::IntelliJ, &["dev".to_string()][..], Some("dev"))
+        );
+        // Gradle에 따로 정한 JDK가 먼저다.
+        assert_eq!(o.java.as_ref().unwrap().jdk, Some(j21.clone()));
+        assert_eq!(o.encoding.as_deref(), Some("EUC-KR"));
+        let g = o.gradle.clone().unwrap();
+        assert!(g.offline && g.home.is_some(), "{g:?}");
+
+        // 고른 것이 명령에 들어간다.
+        let chosen = Options { ide: Ide::IntelliJ, configs: true, gradle: Some(g), maven: None, encoding: None };
+        let mut l = launch(&p, &c, "dev", None).unwrap();
+        ide::apply(&mut l, &chosen);
+        let choice = jdk::pick(&c.configs[0], &p, &m, None).unwrap();
+        assert_eq!(choice.why, Reason::Named("ms-21".into()));
+        jdk::apply(&mut l, &choice, Lang::Ko);
+        let s = &l.steps[0];
+        assert_eq!(s.tool, Tool::Gradle);
+        assert!(Path::new(&s.argv[0]).ends_with(tool), "{:?}", s.argv);
+        assert!(s.argv.contains(&"--offline".to_string()));
+        let paths = s.argv.iter().find(|a| a.starts_with("-Porg.gradle.java.installations.paths=")).unwrap();
+        assert!(paths.contains(&j17.home.display().to_string()) && paths.contains(&j21.home.display().to_string()));
+
+        // 실행 구성을 고르지 않으면 소스에서 찾은 것만 남는다.
+        let none = Options { configs: false, ..chosen };
+        let c = find(&p, &Index::build(&p), Some(&none));
+        assert!(!c.configs.is_empty() && c.configs.iter().all(|c| c.origin == Origin::Source));
+    }
+
+    #[test]
+    fn settings_of_an_eclipse_project_outside_its_workspace() {
+        let t = tempfile::tempdir().unwrap();
+        let d = beanlens_core::project::canonical(t.path()).unwrap();
+        let root = d.join("git/order");
+        write(&root, &sources());
+        std::fs::remove_file(root.join("build.gradle")).ok();
+        write(
+            &root,
+            &[
+                ("pom.xml", "<project><artifactId>order</artifactId></project>"),
+                (".project", "<projectDescription><name>order</name></projectDescription>"),
+                (
+                    ".classpath",
+                    r#"<classpath><classpathentry kind="con" path="org.eclipse.jdt.launching.JRE_CONTAINER/org.eclipse.jdt.internal.debug.ui.launcher.StandardVMType/JavaSE-1.8"/></classpath>"#,
+                ),
+                (".settings/org.eclipse.m2e.core.prefs", "activeProfiles=local\neclipse.preferences.version=1\n"),
+                (
+                    ".settings/org.eclipse.core.resources.prefs",
+                    "eclipse.preferences.version=1\nencoding/<project>=EUC-KR\n",
+                ),
+            ],
+        );
+        // 프로젝트 옆에 있는 작업 공간에만 실행 구성이 있다.
+        let uri = root.to_string_lossy().replace('\\', "/");
+        let settings = d.join("maven-settings.xml");
+        std::fs::write(&settings, "<settings/>").unwrap();
+        let settings_pref = settings.to_string_lossy().replace('\\', "\\\\").replace(':', "\\:");
+        write(
+            &d.join("git/workspace"),
+            &[
+                (
+                    ".metadata/.plugins/org.eclipse.core.resources/.projects/order/.location",
+                    &format!("\u{1}URI//file:/{}\u{0}\u{1}", uri.trim_start_matches('/')),
+                ),
+                (
+                    ".metadata/.plugins/org.eclipse.core.runtime/.settings/org.eclipse.m2e.core.prefs",
+                    &format!("eclipse.m2.userSettingsFile={settings_pref}\n"),
+                ),
+                (
+                    ".metadata/.plugins/org.eclipse.debug.core/.launches/order local.launch",
+                    r#"<launchConfiguration type="org.springframework.ide.eclipse.boot.launch"><stringAttribute key="spring.boot.profile" value="local"/><stringAttribute key="org.eclipse.jdt.launching.MAIN_TYPE" value="com.shop.ShopApplication"/><stringAttribute key="org.eclipse.jdt.launching.PROJECT_ATTR" value="order"/><stringAttribute key="org.eclipse.jdt.launching.JRE_CONTAINER" value="org.eclipse.jdt.launching.JRE_CONTAINER/org.eclipse.jdt.internal.debug.ui.launcher.StandardVMType/JavaSE-11"/></launchConfiguration>"#,
+                ),
+            ],
+        );
+        let (j8, j11) = (fake_jdk(&d, "x", "1.8.0_202"), fake_jdk(&d, "y", "11.0.2"));
+        let m = Machine { installed: vec![j8.clone(), j11.clone()], ..Default::default() };
+        let (p, c) = open(&root);
+        let o = ide::offers(&p, &c, &m);
+        assert_eq!(o.len(), 1, "{o:#?}");
+        let o = &o[0];
+        assert_eq!((o.ide, o.configs.as_slice()), (Ide::Eclipse, &["order local".to_string()][..]));
+        let java = o.java.as_ref().unwrap();
+        assert_eq!((java.name.as_str(), java.jdk.as_ref()), ("JavaSE-1.8", Some(&j8)));
+        assert_eq!(o.encoding.as_deref(), Some("EUC-KR"));
+        let want =
+            MavenOptions { settings: Some(settings.clone()), profiles: vec!["local".into()], ..Default::default() };
+        assert_eq!(o.maven, Some(want.clone()));
+
+        let mut one = c.configs.iter().find(|c| c.name == "order local").unwrap().clone();
+        jdk::resolve_named(&mut one, &m);
+        assert!(matches!(&one.kind, RunKind::Main(x) if x.java_home == Some(j11.home.clone())), "{one:#?}");
+        let mut l = plan(&one, &p, None, &p.root.join("work"), Lang::Ko).unwrap();
+        ide::apply(
+            &mut l,
+            &Options { ide: Ide::Eclipse, configs: true, gradle: None, maven: Some(want), encoding: None },
+        );
+        let argv = &l.steps[0].argv;
+        assert!(argv.windows(2).any(|w| w[0] == "-s" && Path::new(&w[1]) == settings), "{argv:?}");
+        assert!(argv.contains(&"-Plocal".to_string()));
+    }
+
+    #[test]
+    fn nothing_is_offered_without_an_ide() {
+        let t = tempfile::tempdir().unwrap();
+        write(t.path(), &sources());
+        let (p, c) = open(t.path());
+        assert_eq!(ide::offers(&p, &c, &Machine::default()), []);
+        let _ = GradleOptions::default();
+    }
 }

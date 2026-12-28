@@ -11,6 +11,15 @@ const SCRIPT: &str = include_str!("run.gradle");
 /// 인자 안에는 나올 수 없는 구분자. 스크립트와 약속한 값이다.
 const SEP: &str = "\u{1}";
 
+/// 이 단계를 맡는 빌드 도구
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tool {
+    #[default]
+    None,
+    Gradle,
+    Maven,
+}
+
 /// 프로그램 하나를 실행하는 단계. 셸을 거치지 않으므로 인자에 특수 문자가 있어도 안전하다.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Step {
@@ -23,6 +32,7 @@ pub struct Step {
     pub classpath_files: Vec<PathBuf>,
     /// 실행 구성이 자바를 직접 정했다. 다른 것으로 바꾸지 않는다
     pub fixed_java: bool,
+    pub tool: Tool,
 }
 
 /// 앞에서부터 차례로 실행한다. 하나라도 실패하면 멈춘다.
@@ -76,6 +86,11 @@ impl Build {
         Some(Self { gradle: use_gradle, root, module })
     }
 
+    pub fn has_wrapper(&self) -> bool {
+        let (unix, win) = if self.gradle { ("gradlew", "gradlew.bat") } else { ("mvnw", "mvnw.cmd") };
+        self.root.join(if cfg!(windows) { win } else { unix }).is_file()
+    }
+
     /// 래퍼가 있으면 래퍼, 없으면 설치된 프로그램
     fn program(&self) -> Vec<String> {
         let (unix, win, installed) =
@@ -121,7 +136,7 @@ pub fn plan(c: &RunConfig, p: &Project, debug: Option<u16>, work: &Path, l: Lang
                 env.push(("BEANLENS_DEBUG".into(), agent(port)));
             }
             argv.extend(tasks.iter().cloned());
-            vec![Step { argv, cwd: dir, env, ..Default::default() }]
+            vec![Step { argv, cwd: dir, env, tool: Tool::Gradle, ..Default::default() }]
         }
         RunKind::Maven { goals } => {
             let dir = c.cwd.clone().unwrap_or_else(|| p.root.clone());
@@ -131,7 +146,7 @@ pub fn plan(c: &RunConfig, p: &Project, debug: Option<u16>, work: &Path, l: Lang
             if let Some(port) = debug {
                 argv.push(maven_debug(goals, port)?);
             }
-            vec![Step { argv, cwd: dir, env: c.env.clone(), ..Default::default() }]
+            vec![Step { argv, cwd: dir, env: c.env.clone(), tool: Tool::Maven, ..Default::default() }]
         }
         RunKind::Test { select, vm } => tests(c, select, vm, p, debug, work)?,
         RunKind::Attach { .. } => return Err(PlanError::IsAttach),
@@ -298,7 +313,7 @@ fn main_class(
         ]);
         env.extend(java.map(|j| ("BEANLENS_JAVA".to_string(), path(&j))));
         env.extend(debug.map(|d| ("BEANLENS_DEBUG".to_string(), agent(d))));
-        return Ok(vec![Step { argv, cwd: b.root.clone(), env, ..Default::default() }]);
+        return Ok(vec![Step { argv, cwd: b.root.clone(), env, tool: Tool::Gradle, ..Default::default() }]);
     }
 
     // Maven: 컴파일하고 클래스패스를 받은 다음 java로 실행한다.
@@ -317,7 +332,7 @@ fn main_class(
         argv.push("dependency:build-classpath".into());
         argv.push(format!("-Dmdep.includeScope={scope}"));
         argv.push(format!("-Dmdep.outputFile={}", out.display()));
-        steps.push(Step { argv, cwd: b.root.clone(), env: c.env.clone(), ..Default::default() });
+        steps.push(Step { argv, cwd: b.root.clone(), env: c.env.clone(), tool: Tool::Maven, ..Default::default() });
         files.push(out);
     }
     let fixed_java = java.is_some();
@@ -332,7 +347,7 @@ fn main_class(
     if found.is_test {
         classpath.insert(0, target.join("test-classes"));
     }
-    steps.push(Step { argv, cwd, env: c.env.clone(), classpath, classpath_files: files, fixed_java });
+    steps.push(Step { argv, cwd, env: c.env.clone(), classpath, classpath_files: files, fixed_java, tool: Tool::None });
     Ok(steps)
 }
 
@@ -438,5 +453,6 @@ fn tests(
         }
         argv.extend(debug.map(|d| format!("-Dmaven.surefire.debug={}", agent(d))));
     }
-    Ok(vec![Step { argv, cwd: b.root.clone(), env, ..Default::default() }])
+    let tool = if b.gradle { Tool::Gradle } else { Tool::Maven };
+    Ok(vec![Step { argv, cwd: b.root.clone(), env, tool, ..Default::default() }])
 }

@@ -4,6 +4,11 @@ use super::xml::{self, El};
 use super::{MainClass, Origin, RunConfig, RunKind, RunNote, TestSelect, files_in, read_small, split_args};
 use std::path::{Path, PathBuf};
 
+/// 경로 변수만 푼 글
+pub fn plain(s: &str, root: &Path) -> String {
+    Vars { root, notes: vec![] }.expand(s)
+}
+
 /// 구성과, IDE에서 골라 둔 구성의 (종류, 이름)
 pub fn read(root: &Path) -> (Vec<RunConfig>, Option<(String, String)>) {
     let mut out: Vec<RunConfig> = vec![];

@@ -161,6 +161,15 @@ fn name_of(p: &Path) -> String {
 
 /// IntelliJ의 설정 폴더. 여러 버전이 있으면 마지막에 쓴 것
 pub fn intellij_dir() -> Option<PathBuf> {
+    intellij_dirs().into_iter().next()
+}
+
+/// 이 컴퓨터의 IntelliJ 설정 폴더. 최근에 쓴 것부터
+pub fn intellij_dirs() -> Vec<PathBuf> {
+    find_intellij_dirs().unwrap_or_default()
+}
+
+fn find_intellij_dirs() -> Option<Vec<PathBuf>> {
     let home = home()?;
     let base = if cfg!(windows) {
         env_dir("APPDATA")?
@@ -178,7 +187,9 @@ pub fn intellij_dir() -> Option<PathBuf> {
     } else {
         all.extend(dirs_in(&home).into_iter().filter(idea).map(|d| d.join("config")));
     }
-    all.into_iter().filter(|d| d.join("options").is_dir()).max_by_key(|d| modified(&d.join("options")))
+    all.retain(|d| d.join("options").is_dir());
+    all.sort_by_key(|d| std::cmp::Reverse(modified(&d.join("options"))));
+    Some(all)
 }
 
 fn modified(p: &Path) -> SystemTime {
@@ -341,7 +352,7 @@ pub fn from_eclipse(workspace: &Path, mac: bool) -> Option<Found> {
 }
 
 /// Java 설정 파일의 `\=`, `\n`, `\uXXXX`
-fn unescape(s: &str) -> String {
+pub(crate) fn unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut it = s.chars();
     while let Some(c) = it.next() {

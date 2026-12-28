@@ -4,8 +4,9 @@
 //! 밖에서는 "JAVA_HOME is not set"으로 끝난다. 여기서는 설치된 JDK를 찾아 프로젝트에 맞는 것을 고른다.
 //! 폴더와 설정 파일만 읽고, 아무것도 실행하거나 바꾸지 않는다.
 
-use super::launch::{Build, Launch, PlanError};
-use super::{RunConfig, RunKind, RunNote, TestSelect, locate, read_small, xml};
+use super::java::{self, major};
+use super::launch::{Build, Launch, PlanError, Tool};
+use super::{RunConfig, RunKind, RunNote, TestSelect, locate, read_small, workspace, xml};
 use crate::keymap;
 use crate::project::Project;
 use crate::text::Lang;
@@ -38,22 +39,13 @@ impl Jdk {
                 let n = n.trim_start_matches(|c: char| !c.is_ascii_digit()).to_string();
                 (!n.is_empty()).then_some(n)
             })?;
-        Some(Self { home: home.to_path_buf(), major: major(&version)?, version })
+        // IntelliJ는 Windows에서도 `/`로 적는다. 그 컴퓨터의 모양으로 바꾼다.
+        Some(Self { home: home.components().collect(), major: major(&version)?, version })
     }
 
     pub fn java(&self) -> PathBuf {
         self.home.join("bin").join(if cfg!(windows) { "java.exe" } else { "java" })
     }
-}
-
-/// `1.8.0_202` → 8, `17.0.9` → 17, `VERSION_1_8` → 8, `VERSION_17` → 17
-fn major(v: &str) -> Option<u32> {
-    let mut n = v.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).map(|s| s.parse::<u32>().ok());
-    match n.next()?? {
-        1 => n.next()?,
-        x => Some(x),
-    }
-    .filter(|m| (5..100).contains(m))
 }
 
 /// 이 컴퓨터의 자바
@@ -66,12 +58,13 @@ pub struct Machine {
     /// 자바가 있기는 한데 버전을 알 수 없다
     pub unknown: bool,
     pub installed: Vec<Jdk>,
-    /// IntelliJ에 등록된 이름
+    /// IDE에 등록된 이름
     pub named: BTreeMap<String, Jdk>,
 }
 
 impl Machine {
-    pub fn read() -> Self {
+    /// `root`는 열어 둔 프로젝트. 가까운 Eclipse 작업 공간까지 본다.
+    pub fn read(root: Option<&Path>) -> Self {
         let mut m = Self::default();
         let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
         match var("JAVA_HOME").map(PathBuf::from) {
@@ -90,8 +83,20 @@ impl Machine {
                 }
             }
         }
-        if let Some(d) = keymap::intellij_dir() {
-            m.named = table(&d.join("options/jdk.table.xml"));
+        // 판올림하면 설정 폴더가 새로 생긴다. 예전 폴더에만 남은 JDK도 있다.
+        for d in keymap::intellij_dirs() {
+            for (k, j) in table(&d.join("options/jdk.table.xml")) {
+                m.named.entry(k).or_insert(j);
+            }
+        }
+        for w in workspace::all(root.unwrap_or(Path::new(""))) {
+            for r in workspace::jres(&w) {
+                let Some(j) = local(&r.home).and_then(Jdk::at) else { continue };
+                if r.default {
+                    m.named.entry(java::DEFAULT_JRE.into()).or_insert_with(|| j.clone());
+                }
+                m.named.entry(r.name).or_insert(j);
+            }
         }
         m.installed = installed();
         for j in m.named.values().chain(&m.current) {
@@ -115,9 +120,146 @@ fn table(file: &Path) -> BTreeMap<String, Jdk> {
         .filter_map(|j| {
             let value = |n: &str| j.all(n).next().and_then(|e| e.attr("value")).map(str::to_string);
             let home = value("homePath")?.replace("$USER_HOME$", &super::intellij::home());
-            Some((value("name")?, Jdk::at(Path::new(&home))?))
+            Some((value("name")?, Jdk::at(local(Path::new(&home))?)?))
         })
         .collect()
+}
+
+/// WSL이나 공유 폴더의 JDK는 여기서 실행할 수 없고, 살펴보기만 해도 오래 걸린다.
+fn local(p: &Path) -> Option<&Path> {
+    let s = p.to_string_lossy();
+    (!s.starts_with("\\\\") && !s.starts_with("//")).then_some(p)
+}
+
+/// `Program Files` 아래에서 JDK만 두는 폴더
+const VENDORS: &[&str] = &[
+    "Java",
+    "Eclipse Adoptium",
+    "Eclipse Foundation",
+    "AdoptOpenJDK",
+    "Amazon Corretto",
+    "Microsoft",
+    "Zulu",
+    "BellSoft",
+    "RedHat",
+    "Semeru",
+    "OpenJDK",
+    "GraalVM",
+];
+
+/// JDK처럼 보이는 폴더 이름
+fn like_jdk(n: &str) -> bool {
+    ["jdk", "java", "jre", "corretto", "temurin", "zulu", "graalvm", "semeru", "liberica", "dragonwell"]
+        .iter()
+        .any(|k| n.contains(k))
+}
+
+/// Windows에서는 압축을 풀어 드라이브 바로 아래나 개발 도구 폴더에 두는 일이 많다.
+#[cfg(windows)]
+fn drives() -> Vec<PathBuf> {
+    let tools = [
+        "dev",
+        "devel",
+        "develop",
+        "development",
+        "devtool",
+        "devtools",
+        "tool",
+        "tools",
+        "util",
+        "utils",
+        "app",
+        "apps",
+        "sdk",
+        "sdks",
+        "program",
+        "programs",
+        "env",
+        "local",
+        "opt",
+        "bin",
+        "java",
+        "jdk",
+        "eclipse",
+        "workspace",
+        "work",
+        "study",
+        "project",
+        "projects",
+    ];
+    let mut out = vec![];
+    for d in ["C:\\", "D:\\", "E:\\", "F:\\"].map(PathBuf::from).iter().filter(|d| d.is_dir()) {
+        out.push(d.clone());
+        out.extend(dirs(d).into_iter().filter(|p| {
+            let n = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            tools.contains(&n.as_str()) || like_jdk(&n)
+        }));
+    }
+    out
+}
+
+/// 설치 프로그램이 레지스트리에 적어 둔 자리
+#[cfg(windows)]
+fn registered() -> Vec<PathBuf> {
+    use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE};
+    fn walk(k: &Key, depth: usize, out: &mut Vec<PathBuf>) {
+        for v in ["JavaHome", "Path", "InstallationPath", "InstallPath"] {
+            out.extend(k.get_string(v).ok().map(PathBuf::from));
+        }
+        if depth > 0 {
+            for n in k.keys().into_iter().flatten().take(64) {
+                k.open(&n).into_iter().for_each(|c| walk(&c, depth - 1, out));
+            }
+        }
+    }
+    let mut out = vec![];
+    for (hive, prefix) in
+        [(LOCAL_MACHINE, "SOFTWARE"), (LOCAL_MACHINE, "SOFTWARE\\WOW6432Node"), (CURRENT_USER, "SOFTWARE")]
+    {
+        for v in [
+            "JavaSoft",
+            "Eclipse Adoptium",
+            "Eclipse Foundation",
+            "AdoptOpenJDK",
+            "Semeru",
+            "Microsoft\\JDK",
+            "Amazon Corretto",
+            "Azul Systems\\Zulu",
+            "BellSoft\\Liberica",
+        ] {
+            hive.open(format!("{prefix}\\{v}")).into_iter().for_each(|k| walk(&k, 4, &mut out));
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn drives() -> Vec<PathBuf> {
+    vec![]
+}
+
+#[cfg(not(windows))]
+fn registered() -> Vec<PathBuf> {
+    vec![]
+}
+
+/// 환경 변수가 가리키는 것: `PATH`의 모든 자바, `JAVA17_HOME`, `JDK_HOME`…
+fn from_env() -> Vec<PathBuf> {
+    let exe = if cfg!(windows) { "java.exe" } else { "java" };
+    let mut out: Vec<PathBuf> = std::env::vars_os()
+        .filter(|(k, _)| {
+            let k = k.to_string_lossy().to_uppercase();
+            (k.contains("JAVA") || k.contains("JDK") || k.contains("JRE")) && !k.contains("OPTIONS")
+        })
+        .map(|(_, v)| PathBuf::from(v))
+        .filter(|p| p.is_absolute())
+        .collect();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for j in std::env::split_paths(&path).map(|d| d.join(exe)).filter(|j| j.is_file()) {
+        let real = crate::project::canonical(&j).unwrap_or(j);
+        out.extend(real.parent().and_then(Path::parent).map(Path::to_path_buf));
+    }
+    out
 }
 
 /// JDK를 흔히 두는 자리들
@@ -137,36 +279,36 @@ fn installed() -> Vec<Jdk> {
     .map(|d| home.join(d))
     .collect();
     if cfg!(windows) {
-        let vendors = [
-            "Java",
-            "Eclipse Adoptium",
-            "AdoptOpenJDK",
-            "Amazon Corretto",
-            "Microsoft",
-            "Zulu",
-            "BellSoft",
-            "RedHat",
-            "Semeru",
-            "OpenJDK",
-            "GraalVM",
-        ];
-        let programs = ["ProgramFiles", "ProgramW6432"].iter().filter_map(|k| var(k));
+        let programs = ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"].iter().filter_map(|k| var(k));
         let own = var("LOCALAPPDATA").map(|d| d.join("Programs"));
-        roots.extend(programs.chain(own).flat_map(|p| vendors.iter().map(move |v| p.join(v)).collect::<Vec<_>>()));
+        roots.extend(programs.chain(own).flat_map(|p| VENDORS.iter().map(move |v| p.join(v)).collect::<Vec<_>>()));
         roots.extend(var("LOCALAPPDATA").map(|d| d.join("mise/installs/java")));
         // scoop은 프로그램마다 `current`를 둔다. 아래에서 한 단계 더 들어가 찾는다.
         roots.push(home.join("scoop/apps"));
+        roots.extend(drives());
     } else {
-        roots
-            .extend(["/Library/Java/JavaVirtualMachines", "/usr/lib/jvm", "/usr/java", "/opt/java"].map(PathBuf::from));
+        roots.extend(
+            ["/Library/Java/JavaVirtualMachines", "/usr/lib/jvm", "/usr/java", "/opt/java", "/opt"].map(PathBuf::from),
+        );
         roots.extend(["/opt/homebrew/opt", "/usr/local/opt", "/home/linuxbrew/.linuxbrew/opt"].map(PathBuf::from));
     }
+    roots.push(home.clone());
     let mut out: Vec<Jdk> = vec![];
+    let mut add = |j: Jdk| {
+        // 같은 곳을 가리키는 바로 가기는 한 번만 센다.
+        let here = real(&j.home);
+        if !out.iter().any(|x| real(&x.home) == here) {
+            out.push(j);
+        }
+    };
+    let own: Vec<PathBuf> = roots.iter().take(7).cloned().collect();
     for d in roots.iter().flat_map(|r| dirs(r)) {
         let name = d.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
         // 도구가 함께 쌓이는 폴더에서는 JDK처럼 보이는 것만 들어간다.
-        let shared = d.parent().is_some_and(|p| p.ends_with("opt") || p.ends_with("scoop/apps"));
-        if shared && !["jdk", "java", "corretto", "temurin", "zulu", "graalvm"].iter().any(|k| name.contains(k)) {
+        let parent = d.parent().map(Path::to_path_buf).unwrap_or_default();
+        let only_java =
+            own.contains(&parent) || parent.file_name().is_some_and(|n| like_jdk(&n.to_string_lossy().to_lowercase()));
+        if !only_java && !like_jdk(&name) && !VENDORS.iter().any(|v| parent.ends_with(v)) && !parent.ends_with("jvm") {
             continue;
         }
         let found =
@@ -174,14 +316,9 @@ fn installed() -> Vec<Jdk> {
                 .iter()
                 .find_map(|h| Jdk::at(h))
                 .or_else(|| dirs(&d).iter().find_map(|x| Jdk::at(x).or_else(|| Jdk::at(&x.join("Contents/Home")))));
-        if let Some(j) = found {
-            // 같은 곳을 가리키는 바로 가기는 한 번만 센다.
-            let here = real(&j.home);
-            if !out.iter().any(|x| real(&x.home) == here) {
-                out.push(j);
-            }
-        }
+        found.into_iter().for_each(&mut add);
     }
+    registered().iter().chain(&from_env()).filter_map(|h| local(h)).filter_map(Jdk::at).for_each(add);
     out
 }
 
@@ -189,7 +326,7 @@ fn real(h: &Path) -> PathBuf {
     std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf())
 }
 
-fn dirs(d: &Path) -> Vec<PathBuf> {
+pub(super) fn dirs(d: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> =
         std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
     v.sort();
@@ -199,48 +336,45 @@ fn dirs(d: &Path) -> Vec<PathBuf> {
 /// 이 프로젝트를 빌드하고 실행하는 데 필요한 자바
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Need {
-    /// 빌드 파일에 적힌 버전
+    /// 어디엔가 적힌 버전
     pub want: Option<u32>,
+    /// 그 버전이 적힌 파일
+    pub from: String,
     pub min: u32,
     /// 이 Gradle이 실행될 수 있는 가장 높은 버전
     pub max: Option<u32>,
-    /// IntelliJ가 이 프로젝트에 쓰는 JDK의 이름
+    /// IDE가 이 프로젝트에 쓰는 JDK의 이름
     pub named: Vec<String>,
+    /// `gradle.properties`의 `org.gradle.java.home`
+    pub home: Option<PathBuf>,
 }
 
 impl Need {
-    fn of(p: &Project, b: &Build) -> Self {
-        let text = |d: &Path, n: &str| std::fs::read_to_string(d.join(n)).unwrap_or_default();
+    fn of(p: &Project, module: &Path, b: Option<&Build>) -> Self {
+        let text = |f: PathBuf| std::fs::read_to_string(f).unwrap_or_default();
         let mut n = Need { min: 8, ..Default::default() };
-        let names: &[&str] = if b.gradle { &["build.gradle", "build.gradle.kts"] } else { &["pom.xml"] };
-        n.want = [&b.module, &b.root]
-            .iter()
-            .flat_map(|d| names.iter().map(|f| text(d, f)))
-            .find_map(|t| if b.gradle { gradle_java(&t) } else { maven_java(&t) });
-        if b.gradle
-            && let Some(v) = gradle_version(&text(&b.root, "gradle/wrapper/gradle-wrapper.properties"))
-        {
-            let (min, max) = gradle_range(v);
-            (n.min, n.max) = (min, Some(max));
+        if let Some(b) = b.filter(|b| b.gradle) {
+            if let Some(v) = gradle_version(&text(b.root.join("gradle/wrapper/gradle-wrapper.properties"))) {
+                let (min, max) = gradle_range(v);
+                (n.min, n.max) = (min, Some(max));
+            }
+            n.home = gradle_home(b);
         }
         // Spring Boot 3부터는 플러그인도 애플리케이션도 17이 있어야 한다.
         let boot = p.boot_version().and_then(|v| v.split('.').next()?.parse::<u32>().ok());
         if boot.is_some_and(|b| b >= 3) {
             n.min = n.min.max(17);
         }
-        let idea = |f: &str| read_small(&p.root.join(".idea").join(f)).as_deref().and_then(xml::parse);
-        if b.gradle
-            && let Some(x) = idea("gradle.xml")
-        {
-            n.named.extend(gradle_jvm(&x));
-        }
-        if let Some(x) = idea("misc.xml") {
-            n.named.extend(
-                x.all("component")
-                    .find_map(|c| c.attr("project-jdk-name"))
-                    .filter(|n| !n.is_empty())
-                    .map(str::to_string),
-            );
+        let root = b.map(|b| b.root.as_path()).unwrap_or(&p.root);
+        let dirs = [module, root, p.root.as_path()];
+        let idea = java::in_intellij(b, module, &p.root);
+        let eclipse = java::in_eclipse(&dirs[..if module == root { 1 } else { 2 }]);
+        n.named = idea.names;
+        n.named.extend(eclipse.names);
+        let written =
+            b.and_then(java::in_build).or_else(|| java::in_tool_files(&dirs)).or(idea.written).or(eclipse.written);
+        if let Some(w) = written {
+            (n.want, n.from) = (Some(w.major), w.from);
         }
         n
     }
@@ -250,30 +384,22 @@ impl Need {
     }
 
     /// 사람에게 보여줄 최소 버전
-    fn least(&self) -> u32 {
+    pub fn least(&self) -> u32 {
         self.want.unwrap_or(0).max(self.min)
     }
 }
 
-/// `<option name="gradleJvm" value="corretto-17"/>`. `#JAVA_HOME` 같은 것은 이름이 아니다.
-fn gradle_jvm(x: &xml::El) -> Option<String> {
-    if let Some(v) = x.option("gradleJvm") {
-        return Some(v.to_string()).filter(|v| !v.starts_with('#'));
-    }
-    x.children.iter().find_map(gradle_jvm)
-}
-
-fn gradle_java(t: &str) -> Option<u32> {
-    let lines = || t.lines().map(str::trim).filter(|l| !l.starts_with("//") && !l.starts_with('*'));
-    ["JavaLanguageVersion.of(", "jvmToolchain(", "options.release", "sourceCompatibility"]
-        .iter()
-        .find_map(|k| lines().find_map(|l| major(l.split_once(k)?.1)))
-}
-
-fn maven_java(t: &str) -> Option<u32> {
-    ["java.version", "maven.compiler.release", "maven.compiler.source", "release"].iter().find_map(|k| {
-        let rest = t.split_once(&format!("<{k}>"))?.1;
-        major(rest.split('<').next()?.trim())
+/// `org.gradle.java.home`은 `JAVA_HOME`보다 앞선다. 다른 컴퓨터의 자리가 커밋되어 있기도 하다.
+fn gradle_home(b: &Build) -> Option<PathBuf> {
+    let user = std::env::var_os("GRADLE_USER_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(super::intellij::home()).join(".gradle"));
+    // 사용자 폴더의 것이 프로젝트의 것을 덮는다.
+    [user, b.root.clone()].iter().find_map(|d| {
+        let t = read_small(&d.join("gradle.properties"))?;
+        let v =
+            t.lines().find_map(|l| l.trim().strip_prefix("org.gradle.java.home")?.trim_start().strip_prefix('='))?;
+        Some(PathBuf::from(keymap::unescape(v.trim())))
     })
 }
 
@@ -313,34 +439,68 @@ fn gradle_range(v: (u32, u32)) -> (u32, u32) {
     (if v.0 >= 9 { 17 } else { 8 }, max)
 }
 
+/// 왜 이 JDK인가
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Reason {
+    /// 사용자가 골랐거나 IDE에서 가져왔다
+    Picked,
+    /// IDE에 이 이름으로 등록된 것
+    Named(String),
+    /// `gradle.properties`에 적힌 폴더
+    GradleHome,
+    /// 이 파일에 적힌 버전
+    Written(String),
+    /// 지금 환경의 것으로 충분하다
+    #[default]
+    Current,
+    /// 실행할 수 있는 것 가운데 가장 가까운 것
+    Nearest,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Choice {
     pub jdk: Option<Jdk>,
+    pub why: Reason,
     /// 지금 환경과 달라 `JAVA_HOME`을 바꿔서 실행한다
     pub change: bool,
     /// 맞는 것이 없어 아쉬운 대로 고른 까닭
     pub warning: Option<Need>,
+    /// `org.gradle.java.home`이 적혀 있어 명령에서 덮어야 한다
+    pub over_gradle_home: bool,
+    /// Gradle 툴체인이 고를 수 있게 알려 줄 다른 JDK들
+    pub others: Vec<PathBuf>,
 }
 
-/// 먼저 볼 것부터: 사용자가 고른 것 → IntelliJ가 이 프로젝트에 쓰는 것 → 빌드 파일에 적힌 버전 → 지금 환경 → 가장 가까운 것
+/// 먼저 볼 것부터: 사용자가 고른 것 → IDE가 이 프로젝트에 쓰는 것 → `gradle.properties` → 적힌 버전 → 지금 환경 → 가장 가까운 것
 pub fn choose(n: &Need, m: &Machine, picked: Option<&Path>) -> Result<Choice, PlanError> {
     let is_current = |j: &Jdk| m.current.as_ref().is_some_and(|c| c.home == j.home);
-    let take = |j: &Jdk| Choice { change: !is_current(j), jdk: Some(j.clone()), warning: None };
+    let take = |j: &Jdk, why: Reason| Choice {
+        change: !is_current(j),
+        over_gradle_home: n.home.as_ref().is_some_and(|h| *h != j.home),
+        others: m.installed.iter().map(|j| j.home.clone()).collect(),
+        jdk: Some(j.clone()),
+        why,
+        warning: None,
+    };
     if let Some(j) = picked.and_then(Jdk::at) {
-        return Ok(take(&j));
+        return Ok(take(&j, Reason::Picked));
     }
-    if let Some(j) = n.named.iter().filter_map(|k| m.named.get(k)).find(|j| n.runs(j)) {
-        return Ok(take(j));
+    let named = n.named.iter().filter_map(|k| Some((k, m.named.get(k)?)));
+    if let Some((k, j)) = named.into_iter().find(|(_, j)| n.runs(j)) {
+        return Ok(take(j, Reason::Named(k.clone())));
+    }
+    if let Some(j) = n.home.as_deref().and_then(Jdk::at).filter(|j| n.runs(j)) {
+        return Ok(take(&j, Reason::GradleHome));
     }
     let exact = |j: &&Jdk| Some(j.major) == n.want && n.runs(j);
     if let Some(j) = m.current.iter().find(exact).or_else(|| m.installed.iter().rev().find(exact)) {
-        return Ok(take(j));
+        return Ok(take(j, Reason::Written(n.from.clone())));
     }
     if let Some(j) = m.current.as_ref().filter(|j| n.runs(j)) {
-        return Ok(take(j));
+        return Ok(take(j, Reason::Current));
     }
     if let Some(j) = m.installed.iter().filter(|j| n.runs(j)).min_by_key(|j| j.major) {
-        return Ok(take(j));
+        return Ok(take(j, Reason::Nearest));
     }
     // 여기부터는 맞는 것이 없다. 짐작이 틀렸을 수 있으니 있는 것으로 해 보되 알린다.
     if m.unknown {
@@ -349,7 +509,7 @@ pub fn choose(n: &Need, m: &Machine, picked: Option<&Path>) -> Result<Choice, Pl
     let near =
         m.current.as_ref().or_else(|| m.installed.iter().max_by_key(|j| (n.max.is_none_or(|x| j.major <= x), j.major)));
     match near {
-        Some(j) => Ok(Choice { warning: Some(n.clone()), ..take(j) }),
+        Some(j) => Ok(Choice { warning: Some(n.clone()), ..take(j, Reason::Nearest) }),
         None => Err(PlanError::NoJdk { least: n.least(), broken: m.broken_home.clone() }),
     }
 }
@@ -359,28 +519,48 @@ pub fn pick(c: &RunConfig, p: &Project, m: &Machine, picked: Option<&Path>) -> R
     if c.env.iter().any(|(k, _)| k == "JAVA_HOME") {
         return Ok(Choice::default());
     }
-    let class = match &c.kind {
+    choose(&need(Some(c), p), m, picked)
+}
+
+/// 이 구성(없으면 프로젝트)이 쓰는 자바
+pub fn need(c: Option<&RunConfig>, p: &Project) -> Need {
+    let class = c.and_then(|c| match &c.kind {
         RunKind::Main(x) => Some(x.class.as_str()),
         RunKind::Test { select: TestSelect::Class(v), .. } => v.first().map(String::as_str),
         RunKind::Test { select: TestSelect::Method { class, .. }, .. } => Some(class.as_str()),
         _ => None,
-    };
+    });
     let dir = match class.and_then(|k| locate(p, k)) {
-        Some(f) => p.root.join(f.module),
-        None => c.cwd.clone().filter(|d| d.is_dir()).unwrap_or_else(|| p.root.clone()),
+        Some(f) => p.dir_of(f.module),
+        None => c.and_then(|c| c.cwd.clone()).filter(|d| d.is_dir()).unwrap_or_else(|| p.root.clone()),
     };
-    let need = Build::of(&dir).map(|b| Need::of(p, &b)).unwrap_or(Need { min: 8, ..Default::default() });
-    choose(&need, m, picked)
+    Need::of(p, &dir, Build::of(&dir).as_ref())
 }
 
-/// 이름만 적힌 JDK를 IntelliJ의 목록에서 찾아 넣는다.
+/// 고른 까닭을 한마디로
+pub fn reason(l: Lang, c: &Choice) -> String {
+    match &c.why {
+        Reason::Picked => l.pick("이 프로젝트에 정해 둔 JDK", "set for this project").into(),
+        Reason::Named(n) => format!("{}: {n}", l.pick("IDE의 프로젝트 설정", "from the IDE project")),
+        Reason::GradleHome => "gradle.properties".into(),
+        Reason::Written(f) => format!("{f}{}", l.pick("에 적힌 버전", " asks for it")),
+        Reason::Current => l.pick("지금 환경의 JDK", "the current JDK").into(),
+        Reason::Nearest => l.pick("설치된 것 가운데 가장 가까운 버전", "the closest one installed").into(),
+    }
+}
+
+/// 이름만 적힌 JDK를 IDE에 등록된 목록에서 찾아 넣는다.
 pub fn resolve_named(c: &mut RunConfig, m: &Machine) {
     let RunKind::Main(x) = &mut c.kind else { return };
-    let hit = c.notes.iter().position(|n| matches!(n, RunNote::NamedJdk(j) if m.named.contains_key(j)));
-    if let Some(i) = hit
-        && let RunNote::NamedJdk(j) = c.notes.remove(i)
-    {
-        x.java_home = Some(m.named[&j].home.clone());
+    let same = |v: u32| m.current.iter().chain(m.installed.iter().rev()).find(|j| j.major == v);
+    let find = |n: &RunNote| match n {
+        // 이 이름으로 등록된 것이 없으면 이름에 든 버전으로 찾는다: `JavaSE-17`, `corretto-17`
+        RunNote::NamedJdk(j) => m.named.get(j).or_else(|| same(major(j)?)).map(|j| j.home.clone()),
+        _ => None,
+    };
+    if let Some((i, home)) = c.notes.iter().enumerate().find_map(|(i, n)| Some((i, find(n)?))) {
+        c.notes.remove(i);
+        x.java_home = Some(home);
     }
 }
 
@@ -398,7 +578,18 @@ pub fn apply(l: &mut Launch, c: &Choice, lang: Lang) {
             }
         }
     }
-    l.about.push(format!("JDK: {}  {}", j.version, j.home.display()));
+    for s in l.steps.iter_mut().filter(|s| s.tool == Tool::Gradle) {
+        if c.over_gradle_home {
+            s.argv.push(format!("-Dorg.gradle.java.home={}", j.home.display()));
+        }
+        // Gradle은 IDE에만 등록된 JDK를 모른다. 툴체인이 다른 버전을 찾으면 여기서 고르게 한다.
+        let all: Vec<String> =
+            c.others.iter().map(|h| h.to_string_lossy().into_owned()).filter(|h| !h.contains(',')).collect();
+        if !all.is_empty() && !mentions_installations(&s.cwd) {
+            s.argv.push(format!("{INSTALLATIONS}{}", all.join(",")));
+        }
+    }
+    l.about.push(format!("JDK: {}  {}  ({})", j.version, j.home.display(), reason(lang, c)));
     if let Some(n) = &c.warning {
         l.about.push(match lang {
             Lang::Ko => {
@@ -407,6 +598,16 @@ pub fn apply(l: &mut Launch, c: &Choice, lang: Lang) {
             Lang::En => format!("This project seems to need JDK {}, which was not found here", range(n, lang)),
         });
     }
+}
+
+/// 이 컴퓨터의 JDK들을 Gradle에 알려 주는 인자
+pub const INSTALLATIONS: &str = "-Porg.gradle.java.installations.paths=";
+
+/// 프로젝트가 직접 정했으면 덮지 않는다.
+fn mentions_installations(dir: &Path) -> bool {
+    let has =
+        |d: &Path| read_small(&d.join("gradle.properties")).is_some_and(|t| t.contains("java.installations.paths"));
+    has(dir) || has(&PathBuf::from(super::intellij::home()).join(".gradle"))
 }
 
 fn range(n: &Need, l: Lang) -> String {
@@ -428,24 +629,11 @@ mod tests {
     }
 
     fn need(want: Option<u32>, min: u32, max: u32) -> Need {
-        Need { want, min, max: Some(max), named: vec!["corretto-17".into()] }
+        Need { want, min, max: Some(max), named: vec!["corretto-17".into()], from: "build.gradle".into(), home: None }
     }
 
     #[test]
-    fn reads_versions() {
-        assert_eq!(major("1.8.0_202"), Some(8));
-        assert_eq!(major("21.0.13.1"), Some(21));
-        assert_eq!(major("latest"), None);
-        assert_eq!(gradle_java("java {\n  toolchain { languageVersion = JavaLanguageVersion.of(21) }\n}"), Some(21));
-        assert_eq!(gradle_java("sourceCompatibility = JavaVersion.VERSION_1_8"), Some(8));
-        assert_eq!(gradle_java("// sourceCompatibility = 8\nsourceCompatibility = '17'"), Some(17));
-        assert_eq!(gradle_java("kotlin { jvmToolchain(17) }"), Some(17));
-        assert_eq!(gradle_java("sourceCompatibility = libs.versions.java.get()"), None);
-        assert_eq!(maven_java("<properties><java.version>17</java.version></properties>"), Some(17));
-        assert_eq!(
-            maven_java("<java.version>${v}</java.version><maven.compiler.source>1.8</maven.compiler.source>"),
-            Some(8)
-        );
+    fn knows_what_gradle_can_run_on() {
         let url = "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.14.3-bin.zip";
         assert_eq!(gradle_version(url), Some((8, 14)));
         assert_eq!(gradle_range((8, 14)), (8, 24));

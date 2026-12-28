@@ -74,7 +74,7 @@ pub fn breakpoint(root: &Path, id: u64, path: &str, name: &str) -> Breakpoint {
 
 pub fn debug(root: &Path, config: &str, bps: Vec<Breakpoint>, limit: Duration) -> Session {
     let p = Project::open(root).unwrap();
-    let configs = run::find(&p, &Index::build(&p));
+    let configs = run::find(&p, &Index::build(&p), None);
     let c = configs.configs.iter().find(|c| c.name == config).unwrap_or_else(|| panic!("{:#?}", configs.configs));
     let (tx, rx) = channel();
     let tx = Mutex::new(tx);

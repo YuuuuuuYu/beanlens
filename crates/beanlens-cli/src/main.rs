@@ -3,7 +3,7 @@ use beanlens_core::git::{self, FileStatus};
 use beanlens_core::index::{BeanKind, EntryKind, Index, Target};
 use beanlens_core::project::{FileData, Project};
 use beanlens_core::review::{ChangeKind, Review, Status, review};
-use beanlens_core::run::{self, RunKind};
+use beanlens_core::run::{self, RunKind, ide, jdk};
 use beanlens_core::text::{self, Lang};
 use beanlens_core::tidy::{self, Failed};
 use std::io::Write;
@@ -25,6 +25,7 @@ beanlens - Spring 프로젝트를 실행하지 않고 읽어서 구조와 변경
                          beanlens flow OrderService.create
   table [이름]       테이블을 쓰는 쿼리와 그 쿼리에 닿는 API
   runs               IntelliJ·Eclipse 실행 구성과, 실행할 때 쓰는 명령
+  java               이 프로젝트가 쓰는 자바와, 이 컴퓨터에서 찾은 JDK, IDE에서 가져올 수 있는 설정
   tidy [파일...]     바뀐 줄의 들여쓰기와 import 순서가 프로젝트 설정에 맞는지 확인
     --write          맞게 고쳐서 저장
     --all            바뀐 줄이 아니라 파일 전체
@@ -51,6 +52,7 @@ Usage: beanlens <command> [args] [-C <project dir>]
                           beanlens flow OrderService.create
   table [name]       queries that use a table and the APIs that reach them
   runs               IntelliJ/Eclipse run configurations and the commands they become
+  java               The Java this project uses, the JDKs found here, and what the IDE settings hold
   tidy [file...]     check indentation and import order of changed lines against project settings
     --write          fix them in place
     --all            whole files instead of changed lines
@@ -105,7 +107,7 @@ fn run(l: Lang, out: &mut String) -> Result<ExitCode, String> {
         out.push_str(l.pick(HELP_KO, HELP_EN));
         return Ok(ExitCode::SUCCESS);
     };
-    if !matches!(cmd.as_str(), "review" | "scan" | "api" | "flow" | "table" | "runs" | "tidy") {
+    if !matches!(cmd.as_str(), "review" | "scan" | "api" | "flow" | "table" | "runs" | "java" | "tidy") {
         return Err(format!("{}: {cmd} (beanlens --help)", l.pick("모르는 명령입니다", "unknown command")));
     }
     let p = Project::open(&dir).map_err(|e| {
@@ -130,6 +132,7 @@ fn run(l: Lang, out: &mut String) -> Result<ExitCode, String> {
         "api" => api(&ix, &arg, out),
         "flow" => show_flow(l, &ix, &arg, out)?,
         "runs" => runs(l, &p, &ix, out),
+        "java" => java(l, &p, &ix, out),
         _ => table(l, &ix, &arg, out),
     }
     Ok(ExitCode::SUCCESS)
@@ -189,7 +192,7 @@ fn tidy_files(
 
 /// 실행하지 않고 보여주기만 한다.
 fn runs(l: Lang, p: &Project, ix: &Index, out: &mut String) {
-    let found = run::find(p, ix);
+    let found = run::find(p, ix, None);
     if found.configs.is_empty() {
         out.push_str(l.pick("실행 구성을 찾지 못했습니다\n", "No run configurations found\n"));
     }
@@ -208,6 +211,61 @@ fn runs(l: Lang, p: &Project, ix: &Index, out: &mut String) {
             }
             Err(e) => out.push_str(&format!("  {}\n", run::error(l, &e))),
         }
+    }
+}
+
+/// 실행할 때 어떤 자바를 왜 쓰는지
+fn java(l: Lang, p: &Project, ix: &Index, out: &mut String) {
+    let found = run::find(p, ix, None);
+    let m = jdk::Machine::read(Some(&p.root));
+    let c = found.selected.and_then(|i| found.configs.get(i));
+    let n = jdk::need(c, p);
+    let mut line = |k: &str, v: String| out.push_str(&format!("{k}: {v}\n"));
+    match n.want {
+        Some(v) => line(l.pick("프로젝트의 자바", "Project Java"), format!("{v}  ({})", n.from)),
+        None => {
+            line(l.pick("프로젝트의 자바", "Project Java"), l.pick("적힌 곳이 없음", "not written anywhere").into())
+        }
+    }
+    line(
+        l.pick("실행할 JDK", "JDK to run with"),
+        match jdk::choose(&n, &m, None) {
+            Ok(c) => match &c.jdk {
+                Some(j) => {
+                    let short =
+                        c.warning.as_ref().map(|n| format!(", {} {}", l.pick("필요한 버전", "needs"), n.least()));
+                    format!(
+                        "{}  {}  ({}{})",
+                        j.version,
+                        j.home.display(),
+                        jdk::reason(l, &c),
+                        short.unwrap_or_default()
+                    )
+                }
+                None => l.pick("지금 환경의 것", "whatever is current").into(),
+            },
+            Err(e) => run::error(l, &e),
+        },
+    );
+    line(l.pick("찾은 JDK", "JDKs found"), m.installed.len().to_string());
+    for j in &m.installed {
+        let names: Vec<&str> = m.named.iter().filter(|(_, x)| x.home == j.home).map(|(k, _)| k.as_str()).collect();
+        out.push_str(&format!("  {:<12} {}  {}\n", j.version, j.home.display(), names.join(", ")));
+    }
+    for o in ide::offers(p, &found, &m) {
+        out.push_str(&format!("{}: {}\n", o.ide.label(), o.from.display()));
+        let mut item = |k: &str, v: Option<String>| v.map(|v| out.push_str(&format!("  {k}: {v}\n"))).unwrap_or(());
+        item(
+            "JDK",
+            o.java.map(|j| match j.jdk {
+                Some(x) => format!("{}  {}", j.name, x.home.display()),
+                None => format!("{}  ({})", j.name, l.pick("이 컴퓨터에 없음", "not on this computer")),
+            }),
+        );
+        item(l.pick("실행 구성", "run configurations"), (!o.configs.is_empty()).then(|| o.configs.join(", ")));
+        item("Gradle", o.gradle.map(|g| format!("{g:?}")));
+        item("Maven", o.maven.map(|m| format!("{m:?}")));
+        item(l.pick("인코딩", "encoding"), o.encoding);
     }
 }
 

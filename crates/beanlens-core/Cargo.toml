@@ -7,12 +7,16 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+encoding_rs = "0.8"
 quick-xml = "0.43"
 serde.workspace = true
 sys-locale = "0.3"
 tree-sitter = "0.27"
 tree-sitter-java = "0.23"
 tree-sitter-kotlin-sg = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"
 
 [dev-dependencies]
 serde_json.workspace = true

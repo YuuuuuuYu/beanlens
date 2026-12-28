@@ -1,9 +1,13 @@
 //! git 명령으로 기준점과 작업 폴더의 차이를 읽는다.
 
+pub mod history;
+pub mod work;
+
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -20,9 +24,30 @@ pub struct ChangedFile {
     pub status: FileStatus,
 }
 
+/// 설치했지만 `PATH`에 없는 때가 있다. 흔한 자리에서 찾는다.
+fn program() -> String {
+    static P: OnceLock<String> = OnceLock::new();
+    P.get_or_init(|| {
+        let exe = if cfg!(windows) { "git.exe" } else { "git" };
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        if std::env::split_paths(&path).any(|d| d.join(exe).is_file()) || !cfg!(windows) {
+            return "git".into();
+        }
+        let var = |k: &str| std::env::var_os(k).map(PathBuf::from);
+        [var("ProgramFiles"), var("ProgramW6432"), var("LOCALAPPDATA").map(|d| d.join("Programs"))]
+            .into_iter()
+            .flatten()
+            .map(|d| d.join("Git").join("cmd").join(exe))
+            .find(|f| f.is_file())
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "git".into())
+    })
+    .clone()
+}
+
 /// 저장소 설정이 다른 프로그램을 실행시키지 않게 막는다.
 fn git(root: &Path) -> Command {
-    let mut c = Command::new("git");
+    let mut c = Command::new(program());
     c.current_dir(root)
         .args(["-c", "core.fsmonitor=false", "-c", "core.quotepath=false", "-c", "core.pager=cat"])
         .args(["-c", if cfg!(windows) { "core.hooksPath=NUL" } else { "core.hooksPath=/dev/null" }])
@@ -135,7 +160,7 @@ pub fn contents(root: &Path, base: &str, paths: &[String]) -> Result<HashMap<Str
         r.read_exact(&mut b).map_err(|e| e.to_string())?;
         b.pop();
         if kind == Some("blob") {
-            out.insert(p.clone(), String::from_utf8_lossy(&b).into_owned());
+            out.insert(p.clone(), crate::charset::text(b));
         }
     }
     drop(stdin);
@@ -166,7 +191,7 @@ pub fn patch(root: &Path, base: &str, path: &str, context: usize) -> Result<Stri
         &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--relative", &u, base, "--", path],
     )?;
     if !d.is_empty() {
-        return Ok(String::from_utf8_lossy(&d).into_owned());
+        return Ok(crate::charset::text(d));
     }
     let tracked = !run(root, &["ls-files", "-z", "--", path])?.is_empty();
     let Some(text) = (!tracked).then(|| crate::project::read_lossy(&root.join(path))).flatten() else {

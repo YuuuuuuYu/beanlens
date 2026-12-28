@@ -1,6 +1,8 @@
 //! 소스 한 파일의 편집 상태.
 
+use beanlens_core::charset::{self, Charset};
 use beanlens_core::git::LineMark;
+use beanlens_core::git::history::Blame;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::diff::DiffState;
 use gpui_kit::component::input::{EditorState, LineDecoration, LineDecorationProvider};
@@ -16,6 +18,7 @@ pub struct Code {
     pub editor: Entity<EditorState>,
     /// 읽었을 때의 내용. 저장 직전에 디스크와 견준다
     pub disk: String,
+    pub charset: Charset,
     pub dirty: bool,
     /// 고치는 사이에 다른 곳에서 파일이 바뀌었다
     pub conflict: bool,
@@ -24,6 +27,8 @@ pub struct Code {
     pub marks: Rc<Marks>,
     pub diff: Option<Entity<DiffState>>,
     pub show_diff: bool,
+    /// 줄마다 마지막 커밋. 디스크에 있는 내용이 기준이다
+    pub blame: Option<Rc<Blame>>,
     pub _watch: Subscription,
 }
 
@@ -95,23 +100,23 @@ pub fn language(path: &str) -> &'static str {
 }
 
 pub enum Loaded {
-    Text(String),
-    /// UTF-8이 아니라서 고치면 원본이 깨진다. 보기만 한다
+    Text(String, Charset),
+    /// 온전히 읽히지 않아서 고치면 원본이 깨진다. 보기만 한다
     Lossy(String),
     Unreadable,
 }
 
-/// 글이 아닌 파일이나 아주 큰 파일은 열지 않는다.
-pub fn load(p: &Path) -> Loaded {
+/// 글이 아닌 파일이나 아주 큰 파일은 열지 않는다. `declared`는 IDE에 적힌 인코딩이다.
+pub fn load(p: &Path, declared: Option<Charset>) -> Loaded {
     match std::fs::metadata(p) {
         Ok(m) if m.is_file() && m.len() <= 4 * 1024 * 1024 => {}
         _ => return Loaded::Unreadable,
     }
     match std::fs::read(p) {
         Ok(b) if b.iter().take(8000).any(|c| *c == 0) => Loaded::Unreadable,
-        Ok(b) => match String::from_utf8(b) {
-            Ok(s) => Loaded::Text(s),
-            Err(e) => Loaded::Lossy(String::from_utf8_lossy(e.as_bytes()).into_owned()),
+        Ok(b) => match charset::decode(&b, declared) {
+            Some((s, c)) => Loaded::Text(s, c),
+            None => Loaded::Lossy(charset::text(b)),
         },
         Err(_) => Loaded::Unreadable,
     }
@@ -122,17 +127,20 @@ pub enum Saved {
     Ok,
     /// 읽은 뒤에 다른 곳에서 바뀌었다. 쓰지 않았다
     Conflict,
+    /// 이 파일의 인코딩에 없는 글자가 있다. 쓰지 않았다
+    Unwritable,
     Failed(String),
 }
 
-/// `expected`와 디스크 내용이 같을 때만 쓴다.
-pub fn save(p: &Path, expected: &str, text: &str) -> Saved {
+/// `expected`와 디스크 내용이 같을 때만 쓴다. 읽을 때의 인코딩으로 쓴다.
+pub fn save(p: &Path, expected: &str, text: &str, c: Charset) -> Saved {
     match std::fs::read(p) {
-        Ok(b) if b != expected.as_bytes() => return Saved::Conflict,
+        Ok(b) if charset::encode(expected, c).as_deref() != Some(&b[..]) => return Saved::Conflict,
         Err(_) => return Saved::Conflict,
         _ => {}
     }
-    match std::fs::write(p, text) {
+    let Some(b) = charset::encode(text, c) else { return Saved::Unwritable };
+    match std::fs::write(p, b) {
         Ok(()) => Saved::Ok,
         Err(e) => Saved::Failed(e.to_string()),
     }
@@ -149,17 +157,18 @@ pub fn restore_newlines(original: &str, text: &str) -> String {
 mod tests {
     // `gpui_kit::test`가 기본 `#[test]`를 가리지 않게 필요한 것만 가져온다.
     use super::{Loaded, Saved, load, restore_newlines, save};
+    use beanlens_core::charset::{UTF_8, find};
 
     #[test]
     fn never_overwrites_someone_elses_change() {
         let f = std::env::temp_dir().join(format!("beanlens-save-{}", std::process::id()));
         std::fs::write(&f, "a").unwrap();
-        assert_eq!(save(&f, "a", "b"), Saved::Ok);
+        assert_eq!(save(&f, "a", "b", UTF_8), Saved::Ok);
         std::fs::write(&f, "agent").unwrap();
-        assert_eq!(save(&f, "b", "mine"), Saved::Conflict);
+        assert_eq!(save(&f, "b", "mine", UTF_8), Saved::Conflict);
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "agent");
         std::fs::remove_file(&f).unwrap();
-        assert_eq!(save(&f, "agent", "x"), Saved::Conflict);
+        assert_eq!(save(&f, "agent", "x", UTF_8), Saved::Conflict);
         assert!(!f.exists());
     }
 
@@ -170,13 +179,22 @@ mod tests {
     }
 
     #[test]
-    fn refuses_binary_and_marks_legacy_encoding() {
+    fn refuses_binary_and_keeps_legacy_encoding() {
         let f = std::env::temp_dir().join(format!("beanlens-load-{}", std::process::id()));
         std::fs::write(&f, [0u8, 1, 2]).unwrap();
-        assert!(matches!(load(&f), Loaded::Unreadable));
+        assert!(matches!(load(&f, None), Loaded::Unreadable));
         // EUC-KR "한글"
         std::fs::write(&f, [0xC7, 0xD1, 0xB1, 0xDB]).unwrap();
-        assert!(matches!(load(&f), Loaded::Lossy(_)));
+        let Loaded::Text(t, c) = load(&f, None) else { panic!("읽어야 한다") };
+        assert_eq!((t.as_str(), c.name()), ("한글", "EUC-KR"));
+        assert_eq!(save(&f, "한글", "글", c), Saved::Ok);
+        assert_eq!(std::fs::read(&f).unwrap(), [0xB1, 0xDB]);
+        assert_eq!(save(&f, "글", "😀", c), Saved::Unwritable);
+        assert_eq!(std::fs::read(&f).unwrap(), [0xB1, 0xDB]);
+        // 어느 것으로도 온전히 읽히지 않으면 보기만 한다. IDE에 적혀 있으면 그것으로 읽는다.
+        std::fs::write(&f, [b'a', 0xE9, b' ']).unwrap();
+        assert!(matches!(load(&f, None), Loaded::Lossy(_)));
+        assert!(matches!(load(&f, find("ISO-8859-1")), Loaded::Text(t, _) if t == "aé "));
         std::fs::remove_file(&f).unwrap();
     }
 }

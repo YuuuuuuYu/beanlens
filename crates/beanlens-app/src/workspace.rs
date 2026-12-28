@@ -6,11 +6,12 @@ use crate::model::{self, Changed, Model};
 use crate::nav::{self, Goto, Kind, Mark, Node};
 use crate::settings::{Keys, Layout, Look, Settings};
 use crate::terminal::{START, Terminal, TerminalEvent};
+use beanlens_core::charset::{self, Charset};
 use beanlens_core::git;
 use beanlens_core::keymap::{self, Act, Preset};
 use beanlens_core::review::Status;
-use beanlens_core::run::RunConfig;
 use beanlens_core::run::why::{Why, not_started, why};
+use beanlens_core::run::{RunConfig, jdk};
 use beanlens_core::style;
 use beanlens_core::text::Lang;
 use beanlens_core::tidy::{self, Failed};
@@ -139,6 +140,7 @@ enum NavTab {
     Changes,
     Structure,
     Files,
+    History,
 }
 
 /// 목록 한 줄을 그리는 데 필요한 것
@@ -151,6 +153,8 @@ struct Row {
     label: SharedString,
     note: SharedString,
     status: Option<Status>,
+    refs: Vec<String>,
+    unpushed: bool,
     unsure: bool,
     lazy: bool,
     level: usize,
@@ -165,6 +169,12 @@ enum Undo {
     Tidy(String, SharedString),
     /// 되돌리기 전의 파일 내용
     Revert(String, Rc<Vec<u8>>),
+}
+
+/// 이 프로젝트를 실행할 자바
+struct Java {
+    need: jdk::Need,
+    choice: Result<jdk::Choice, beanlens_core::run::PlanError>,
 }
 
 type Rows = Rc<RefCell<HashMap<SharedString, Row>>>;
@@ -219,6 +229,21 @@ pub struct Workspace {
     launched: HashMap<JobId, (RunConfig, bool)>,
     /// 실패한 까닭. 찾는 중이거나 모르면 `None`
     why: HashMap<JobId, Option<Why>>,
+    history: vcs::History,
+    /// 커밋하지 않은 파일의 수. 비교 기준이 마지막 커밋이 아닐 때만 따로 센다
+    work_files: usize,
+    /// 다른 커밋과 비교하려고 골라 둔 커밋
+    marked: Option<git::history::Commit>,
+    /// 소스 자리에 보여주는 커밋이나 비교
+    patch: Option<vcs::Patch>,
+    next_patch: usize,
+    blame_task: Option<Task<()>>,
+    /// 끝나면 알릴 말
+    git_jobs: HashMap<JobId, String>,
+    sheet: Option<Sheet>,
+    /// 실행할 때 쓸 자바와, 고른 까닭
+    java: Option<Java>,
+    window: AnyWindowHandle,
     keys: Keys,
     /// 지금 걸려 있는 단축키와 그 이름
     bound: (keymap::Keys, SharedString),
@@ -320,6 +345,14 @@ impl Workspace {
                     TreeEvent::Collapsed(id) => (id, false),
                 };
                 this.toggled.insert(id.clone(), open);
+                if let Some(c) = id.strip_prefix("commit:") {
+                    let c = c.to_string();
+                    let this = cx.weak_entity();
+                    if open {
+                        cx.defer(move |cx| drop(this.update(cx, |this, cx| this.load_commit_files(&c, cx))));
+                    }
+                    return;
+                }
                 let lazy = this.rows.borrow().get(id).is_some_and(|r| r.lazy);
                 if open && lazy {
                     let id = id.clone();
@@ -403,6 +436,16 @@ impl Workspace {
             run_jobs: HashMap::new(),
             launched: HashMap::new(),
             why: HashMap::new(),
+            history: Default::default(),
+            work_files: 0,
+            marked: None,
+            patch: None,
+            next_patch: 0,
+            blame_task: None,
+            git_jobs: HashMap::new(),
+            sheet: None,
+            java: None,
+            window: window.window_handle(),
             keys: settings.keys.unwrap_or_default(),
             bound: Default::default(),
             watcher: None,
@@ -426,7 +469,12 @@ impl Workspace {
     }
 
     fn placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let f = self.t("API, 메서드, 테이블 찾기", "Find an API, method or table").to_string();
+        let f = match self.tab {
+            NavTab::History => self.t("커밋 제목, 만든 사람 찾기", "Find by title or author"),
+            NavTab::Files => self.t("파일 이름 찾기", "Find a file by name"),
+            _ => self.t("API, 메서드, 테이블 찾기", "Find an API, method or table"),
+        }
+        .to_string();
         self.filter.update(cx, |s, cx| s.set_placeholder(f, window, cx));
         let c = match self.kind {
             JobKind::Agent => self.t("에이전트 명령. 예: claude", "Agent command, e.g. claude"),
@@ -453,6 +501,8 @@ impl Workspace {
         self.bps.clear();
         self.run_jobs.clear();
         (self.undo, self.untidy) = (None, 0);
+        self.history = Default::default();
+        (self.patch, self.sheet, self.java, self.marked) = (None, None, None, None);
         self.request = None;
         self.drafts.clear();
         self.keys = self.settings.keys.unwrap_or_else(|| debug::guess_keys(&root));
@@ -524,16 +574,18 @@ impl Workspace {
         }
         let Some(root) = self.root.clone() else { return };
         let p = std::mem::take(&mut self.pending);
-        let before = self
-            .model
-            .as_ref()
-            .filter(|_| !p.all)
-            .map(|m| (m.project.clone(), p.files.iter().cloned().collect::<Vec<_>>()));
+        let m = self.model.as_ref();
+        let before = model::Before {
+            project: m.filter(|_| !p.all).map(|m| (m.project.clone(), p.files.iter().cloned().collect::<Vec<_>>())),
+            git: m.filter(|_| !p.all && !p.git).map(|m| m.git.clone()),
+        };
+        let ide = self.settings.ide.get(&root).cloned();
+        let repo = p.all || p.git;
         let base = self.base.clone();
         self.loading = true;
         cx.notify();
         let asked = (root.clone(), base.clone());
-        let job = cx.background_executor().spawn(async move { model::load(&root, &base, before) });
+        let job = cx.background_executor().spawn(async move { model::load(&root, &base, ide.as_ref(), before) });
         cx.spawn_in(window, async move |this, cx| {
             let r = job.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -553,6 +605,18 @@ impl Workspace {
                                 this.tab = NavTab::Structure;
                             }
                             this.sync_codes(window, cx);
+                            this.find_java(cx);
+                            this.follow_commit_files(cx);
+                            this.follow_patch(cx);
+                            if repo {
+                                // 커밋이 바뀌면 줄마다의 마지막 커밋도 달라진다.
+                                this.codes.iter_mut().for_each(|c| c.blame = None);
+                                this.history_changed(cx);
+                            }
+                            this.load_blame(cx);
+                            if first {
+                                this.look_for_ide(true, window, cx);
+                            }
                         }
                         Err(e) => this.error = Some(e),
                     }
@@ -569,6 +633,7 @@ impl Workspace {
         if self.base != base {
             self.base = base;
             self.tab = NavTab::Changes;
+            self.patch = None;
             self.pending.git = true;
             self.load(window, cx);
         }
@@ -590,6 +655,7 @@ impl Workspace {
                         nav::structure(l, &m.index, &open)
                     }
                     NavTab::Files => nav::files(&m.project, r),
+                    NavTab::History => self.history_nodes(),
                 }
             }
         };
@@ -625,6 +691,8 @@ impl Workspace {
                 label: label.clone(),
                 note: n.note.into(),
                 status: n.status,
+                refs: n.refs,
+                unpushed: n.unpushed,
                 unsure: n.unsure,
                 lazy: n.lazy,
                 level: n.level,
@@ -640,12 +708,16 @@ impl Workspace {
         if let Some(g) = row.goto.clone() {
             self.open_file(&g, window, cx);
             self.title = Some(row);
+        } else if let Some(id) = self.selected.clone() {
+            self.open_history_row(&id, window, cx);
         }
         cx.notify();
     }
 
-    fn set_tab(&mut self, tab: NavTab, cx: &mut Context<Self>) {
+    fn set_tab(&mut self, tab: NavTab, window: &mut Window, cx: &mut Context<Self>) {
         self.tab = tab;
+        self.placeholders(window, cx);
+        self.look_at_history(cx);
         self.rebuild(cx);
     }
 
@@ -653,6 +725,7 @@ impl Workspace {
 
     fn open_file(&mut self, g: &Goto, window: &mut Window, cx: &mut Context<Self>) {
         (self.notice, self.hint, self.undo) = (None, None, None);
+        self.patch = None;
         let Some(m) = self.model.clone() else { return };
         if self.active.is_some_and(|a| self.codes[a].path != g.path) {
             self.autosave(cx);
@@ -668,10 +741,10 @@ impl Workspace {
         let ix = match found {
             Some(i) => i,
             None => {
-                let (text, readonly) = if g.removed {
+                let (text, encoding) = if g.removed {
                     let r = m.review.as_ref().ok();
                     match r.and_then(|r| r.base_src.get(&g.path).cloned()) {
-                        Some(t) => (t, true),
+                        Some(t) => (t, None),
                         None => {
                             self.active = None;
                             self.notice =
@@ -680,9 +753,9 @@ impl Workspace {
                         }
                     }
                 } else {
-                    match code::load(&m.project.root.join(&g.path)) {
-                        Loaded::Text(t) => (t, false),
-                        Loaded::Lossy(t) => (t, true),
+                    match code::load(&m.project.root.join(&g.path), self.charset()) {
+                        Loaded::Text(t, c) => (t, Some(c)),
+                        Loaded::Lossy(t) => (t, None),
                         Loaded::Unreadable => {
                             self.active = None;
                             self.notice = Some(format!(
@@ -694,7 +767,7 @@ impl Workspace {
                         }
                     }
                 };
-                self.codes.push(self.new_code(&g.path, text, readonly, g.removed, window, cx));
+                self.codes.push(self.new_code(&g.path, text, encoding, g.removed, window, cx));
                 self.codes.len() - 1
             }
         };
@@ -712,6 +785,7 @@ impl Workspace {
         });
         self.update_diff(cx);
         self.look_for_untidy(cx);
+        self.load_blame(cx);
         // 커서를 옮기며 가져온 포커스를 목록에 돌려주어 화살표로 계속 훑게 한다.
         let h = self.tree.read(cx).focus_handle(cx);
         h.focus(window, cx);
@@ -722,7 +796,8 @@ impl Workspace {
         &self,
         path: &str,
         text: String,
-        readonly: bool,
+        // 없으면 보기만 한다
+        encoding: Option<Charset>,
         removed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -768,13 +843,15 @@ impl Workspace {
             path: path.into(),
             editor,
             disk: text,
+            charset: encoding.unwrap_or(charset::UTF_8),
             dirty: false,
             conflict: false,
-            readonly,
+            readonly: encoding.is_none(),
             removed,
             marks,
             diff: None,
             show_diff: false,
+            blame: None,
             _watch: watch,
         }
     }
@@ -792,6 +869,7 @@ impl Workspace {
     }
 
     fn update_diff(&mut self, cx: &mut Context<Self>) {
+        let mode = self.diff_mode();
         let Some(c) = self.active.map(|a| &mut self.codes[a]) else { return };
         if !c.show_diff {
             c.diff = None;
@@ -803,7 +881,7 @@ impl Workspace {
         let files = DiffFile::parse(&patch).unwrap_or_default();
         match &c.diff {
             Some(d) => d.update(cx, |d, cx| d.set_files(files, cx)),
-            None => c.diff = Some(cx.new(|cx| DiffState::new(files, cx))),
+            None => c.diff = Some(cx.new(|cx| DiffState::new(files, cx).with_mode(mode))),
         }
         let at = c.marks.unit.borrow().as_ref().map(|u| u.start as usize);
         if let (Some(d), Some(line)) = (&c.diff, at) {
@@ -819,14 +897,21 @@ impl Workspace {
     /// 디스크가 바뀌었을 때 열린 파일을 맞춘다. 고치던 내용은 절대 버리지 않는다.
     fn sync_codes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(m) = self.model.clone() else { return };
+        let declared = self.charset();
         for i in 0..self.codes.len() {
             self.refresh_marks(i);
             let c = &mut self.codes[i];
             if c.removed {
                 continue;
             }
-            let text = match code::load(&m.project.root.join(&c.path)) {
-                Loaded::Text(t) | Loaded::Lossy(t) => t,
+            let text = match code::load(&m.project.root.join(&c.path), declared) {
+                Loaded::Text(t, e) => {
+                    if !c.dirty {
+                        c.charset = e;
+                    }
+                    t
+                }
+                Loaded::Lossy(t) => t,
                 Loaded::Unreadable => {
                     c.conflict = c.dirty;
                     continue;
@@ -840,6 +925,7 @@ impl Workspace {
                 c.conflict = true;
             } else {
                 c.disk = text.clone();
+                c.blame = None;
                 replace_text(&c.editor, &text, window, cx);
             }
         }
@@ -863,13 +949,21 @@ impl Workspace {
             return;
         }
         let text = code::restore_newlines(&c.disk, &c.editor.read(cx).value());
-        match code::save(&root.join(&c.path), &c.disk, &text) {
+        match code::save(&root.join(&c.path), &c.disk, &text, c.charset) {
             Saved::Ok => {
                 c.disk = text;
+                c.blame = None;
                 c.dirty = false;
                 c.conflict = false;
             }
             Saved::Conflict => c.conflict = true,
+            Saved::Unwritable => {
+                let name = c.charset.name();
+                self.notice = Some(match self.lang {
+                    Lang::Ko => format!("저장하지 못했습니다. 이 파일은 {name}인데 {name}에 없는 글자가 있습니다"),
+                    Lang::En => format!("Not saved. This file is {name}, and some characters do not exist in {name}"),
+                });
+            }
             Saved::Failed(e) => self.notice = Some(format!("{}: {e}", self.t("저장하지 못했습니다", "Could not save"))),
         }
         cx.notify();
@@ -901,13 +995,14 @@ impl Workspace {
     /// 충돌 해결: 디스크 내용을 받아들이거나 내 내용으로 덮는다.
     fn resolve(&mut self, mine: bool, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(a), Some(m)) = (self.active, self.model.clone()) else { return };
+        let declared = self.charset();
         let c = &mut self.codes[a];
         let full = m.project.root.join(&c.path);
         c.conflict = false;
         if mine {
             // 지금 디스크에 있는 내용을 본 것으로 치고 다시 저장한다.
-            match code::load(&full) {
-                Loaded::Text(t) => c.disk = t,
+            match code::load(&full, declared) {
+                Loaded::Text(t, e) => (c.disk, c.charset) = (t, e),
                 _ => {
                     let text = c.editor.read(cx).value().to_string();
                     if std::fs::write(&full, &text).is_ok() {
@@ -919,8 +1014,8 @@ impl Workspace {
                 }
             }
             self.save(&Save, window, cx);
-        } else if let Loaded::Text(t) = code::load(&full) {
-            c.disk = t.clone();
+        } else if let Loaded::Text(t, e) = code::load(&full, declared) {
+            (c.disk, c.charset) = (t.clone(), e);
             c.dirty = false;
             replace_text(&c.editor, &t, window, cx);
         }
@@ -1074,13 +1169,14 @@ impl Workspace {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.save_timer = None;
                 let before = std::fs::read(root.join(&path)).ok();
+                let declared = this.charset();
                 match git::restore(&root, &base, &path) {
                     Ok(()) => {
                         // 고치던 내용도 함께 버린다. 디스크의 새 내용을 다시 읽는다.
                         if let Some(c) = this.codes.iter_mut().find(|c| c.path == path && !c.removed) {
                             (c.dirty, c.conflict) = (false, false);
-                            if let Loaded::Text(t) = code::load(&root.join(&path)) {
-                                c.disk = t.clone();
+                            if let Loaded::Text(t, e) = code::load(&root.join(&path), declared) {
+                                (c.disk, c.charset, c.blame) = (t.clone(), e, None);
                                 replace_text(&c.editor, &t, window, cx);
                             }
                         }
@@ -1227,7 +1323,35 @@ impl Workspace {
             self.end_debug(cx);
         }
         self.explain_failures(cx);
+        self.finish_git_jobs(cx);
         cx.notify();
+    }
+
+    /// 이 프로젝트에서 UTF-8이 아닌 파일을 읽을 인코딩
+    fn charset(&self) -> Option<Charset> {
+        charset::find(self.settings.ide.get(self.root.as_ref()?)?.encoding.as_deref()?)
+    }
+
+    /// 실행할 때 쓸 자바를 미리 찾아 아래쪽 줄에 보인다.
+    fn find_java(&mut self, cx: &mut Context<Self>) {
+        let Some(m) = self.model.clone() else { return };
+        let (c, picked) = (self.config().cloned(), self.picked_jdk().map(|p| p.to_path_buf()));
+        let same = m.project.root.clone();
+        let job = cx.background_executor().spawn(async move {
+            let machine = jdk::Machine::read(Some(&m.project.root));
+            let need = jdk::need(c.as_ref(), &m.project);
+            Java { choice: jdk::choose(&need, &machine, picked.as_deref()), need }
+        });
+        cx.spawn(async move |this, cx| {
+            let j = job.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.root.as_ref() == Some(&same) {
+                    this.java = Some(j);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// 실행 구성이 실패로 끝났으면 출력에서 까닭을 찾는다.
@@ -1349,6 +1473,15 @@ impl Workspace {
     fn key_context(&self) -> String {
         let stopped = self.debug.as_ref().is_some_and(|d| d.stop.is_some());
         format!("Workspace {}{}", self.bound.1, if stopped { " Stopped" } else { "" })
+    }
+
+    /// 작업 공간을 바로 찾을 수 있을 때만 단축키를 가져온다. 아니면 Eclipse 기본 단축키를 쓴다.
+    fn import_eclipse_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let here = keymap::eclipse_workspace(self.root.as_deref().unwrap_or(std::path::Path::new("")));
+        match here.and_then(|w| keymap::from_eclipse(&w, cfg!(target_os = "macos"))) {
+            Some(f) => self.use_keymap(f, window, cx),
+            None => self.change_settings(|s| s.keys = Some(Keys::Eclipse), window, cx),
+        }
     }
 
     /// 메뉴에서 골랐을 때만 IDE의 설정 폴더를 읽는다.
@@ -1595,8 +1728,16 @@ mod debug_view;
 mod menu;
 #[path = "request.rs"]
 mod request;
+#[path = "sheets.rs"]
+mod sheets;
+#[path = "vcs.rs"]
+mod vcs;
+#[path = "vcs_view.rs"]
+mod vcs_view;
 #[path = "view.rs"]
 mod view;
+
+use sheets::Sheet;
 
 #[cfg(test)]
 mod tests {
@@ -1715,7 +1856,8 @@ mod tests {
             w.update(cx, |w, cx| {
                 w.settings.auto_save = auto_save;
                 let root = beanlens_core::project::canonical(dir).unwrap();
-                w.model = Some(std::sync::Arc::new(crate::model::load(&root, "HEAD", None).unwrap()));
+                w.model =
+                    Some(std::sync::Arc::new(crate::model::load(&root, "HEAD", None, Default::default()).unwrap()));
                 w.root = Some(root);
                 let g = super::Goto { path: SERVICE.into(), line: 1, end_line: 1, removed: false };
                 w.open_file(&g, window, cx);
@@ -1822,7 +1964,8 @@ mod tests {
             w.update(cx, |w, cx| {
                 w.autosave(cx);
                 let root = w.root.clone().unwrap();
-                w.model = Some(std::sync::Arc::new(crate::model::load(&root, "HEAD", None).unwrap()));
+                w.model =
+                    Some(std::sync::Arc::new(crate::model::load(&root, "HEAD", None, Default::default()).unwrap()));
                 w.revert_file(SERVICE.into(), window, cx);
             })
         });
@@ -1915,6 +2058,8 @@ mod tests {
                         label: label.to_string().into(),
                         note: "".into(),
                         status: None,
+                        refs: vec![],
+                        unpushed: false,
                         unsure: false,
                         lazy: false,
                         level: 0,
@@ -2059,12 +2204,143 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn settings_of_an_ide_are_applied_only_when_chosen(cx: &mut TestAppContext) {
+        let dir = Copy::new("ide");
+        let idea = dir.0.join(".idea");
+        std::fs::create_dir_all(&idea).unwrap();
+        std::fs::write(
+            idea.join("encodings.xml"),
+            r#"<project><component name="Encoding"><file url="PROJECT" charset="MS949"/></component></project>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            idea.join("gradle.xml"),
+            r#"<project><component name="GradleSettings"><option name="offlineMode" value="true"/></component></project>"#,
+        )
+        .unwrap();
+        let (w, cx) = shop_in(&dir.0, true, cx);
+        let root = w.read_with(cx, |w, _| w.root.clone().unwrap());
+        cx.update(|window, cx| w.update(cx, |w, cx| w.look_for_ide(true, window, cx)));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            w.update(cx, |w, cx| {
+                let Some(super::Sheet::Import(s)) = &mut w.sheet else { panic!("물어봐야 한다") };
+                assert_eq!(s.offers.len(), 1);
+                assert!(w.settings.ide.is_empty(), "고르기 전에는 바뀌지 않는다");
+                s.off.extend([super::sheets::Part::Keys, super::sheets::Part::Java]);
+                w.apply_import(window, cx);
+            })
+        });
+        cx.run_until_parked();
+        w.read_with(cx, |w, _| {
+            let o = &w.settings.ide[&root];
+            assert!(o.gradle.as_ref().unwrap().offline && o.encoding.as_deref() == Some("EUC-KR"), "{o:?}");
+            assert!(w.settings.jdk.is_empty() && w.settings.keys.is_none(), "끈 것은 적용하지 않는다");
+            assert_eq!(w.charset().map(|c| c.name()), Some("EUC-KR"));
+            assert!(w.sheet.is_none() && w.hint.is_some());
+        });
+        // 한 번 답했으면 다시 묻지 않지만, 메뉴에서는 열 수 있다.
+        for ask in [true, false] {
+            cx.update(|window, cx| w.update(cx, |w, cx| w.look_for_ide(ask, window, cx)));
+            cx.run_until_parked();
+            assert_eq!(w.read_with(cx, |w, _| w.sheet.is_some()), !ask);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn history_shows_commits_and_what_changed(cx: &mut TestAppContext) {
+        let dir = Copy::new("history");
+        let file = dir.0.join(SERVICE);
+        let before = dir.read();
+        std::fs::write(&file, before.replacen("class OrderServiceImpl", "/* 둘째 */ class OrderServiceImpl", 1))
+            .unwrap();
+        let mut c = std::process::Command::new("git");
+        c.current_dir(&dir.0).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]);
+        assert!(c.args(["commit", "-qam", "둘째 커밋"]).status().unwrap().success());
+        let (w, cx) = shop_in(&dir.0, true, cx);
+        cx.update(|window, cx| w.update(cx, |w, cx| w.set_tab(NavTab::History, window, cx)));
+        cx.run_until_parked();
+        let id = w.read_with(cx, |w, _| {
+            assert_eq!(w.history.commits.iter().map(|c| c.subject.as_str()).collect::<Vec<_>>(), ["둘째 커밋", "init"]);
+            w.history.commits[0].id.clone()
+        });
+        w.update(cx, |w, cx| w.load_commit_files(&id, cx));
+        cx.update(|window, cx| w.update(cx, |w, cx| assert!(w.open_history_row(&format!("commit:{id}"), window, cx))));
+        cx.run_until_parked();
+        w.read_with(cx, |w, cx| {
+            assert_eq!(w.history.files[&id].iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), [SERVICE]);
+            let p = w.patch.as_ref().unwrap();
+            assert_eq!((p.files, p.error.as_ref()), (1, None));
+            assert_eq!(p.state.as_ref().unwrap().read(cx).files()[0].path().as_ref(), SERVICE);
+        });
+        // 지금 코드와의 비교는 아직 추적하지 않는 새 파일까지 보여준다.
+        std::fs::write(dir.0.join("새 파일.txt"), "1\n").unwrap();
+        cx.update(|window, cx| w.update(cx, |w, cx| w.compare("HEAD".into(), None, vec![], window, cx)));
+        cx.run_until_parked();
+        assert_eq!(w.read_with(cx, |w, _| w.patch.as_ref().unwrap().files), 1);
+        // 파일을 열면 비교는 닫히고, 줄마다의 마지막 커밋이 나온다.
+        cx.update(|window, cx| {
+            w.update(cx, |w, cx| {
+                let g = super::Goto { path: SERVICE.into(), line: 1, end_line: 1, removed: false };
+                w.open_file(&g, window, cx);
+            })
+        });
+        cx.run_until_parked();
+        w.read_with(cx, |w, _| {
+            assert!(w.patch.is_none());
+            let line = dir.read().lines().position(|l| l.contains("둘째")).unwrap() as u32;
+            let b = w.codes[w.active.unwrap()].blame.clone().unwrap();
+            assert_eq!(
+                (b.at(line).unwrap().subject.as_str(), b.at(0).unwrap().subject.as_str()),
+                ("둘째 커밋", "init")
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn commit_panel_keeps_choices_while_files_change(cx: &mut TestAppContext) {
+        let dir = Copy::new("commit");
+        std::fs::write(dir.0.join("a.txt"), "1").unwrap();
+        std::fs::write(dir.0.join("b.txt"), "1").unwrap();
+        let (w, cx) = shop_in(&dir.0, true, cx);
+        let files = |w: &Workspace| match &w.sheet {
+            Some(super::Sheet::Commit(s)) => s.files.iter().map(|f| (f.0.clone(), f.2)).collect::<Vec<_>>(),
+            _ => vec![],
+        };
+        cx.update(|window, cx| {
+            w.update(cx, |w, cx| {
+                w.open_commit_sheet(window, cx);
+                let Some(super::Sheet::Commit(s)) = &mut w.sheet else { panic!() };
+                s.files[1].2 = false;
+                // 설명이 없으면 커밋하지 않는다.
+                w.commit(false, window, cx);
+                assert!(w.sheet.is_some() && w.git_jobs.is_empty());
+            })
+        });
+        std::fs::write(dir.0.join("c.txt"), "1").unwrap();
+        w.update(cx, |w, cx| w.follow_commit_files(cx));
+        cx.run_until_parked();
+        let now = w.read_with(cx, |w, _| files(w));
+        assert_eq!(now, [("a.txt".to_string(), true), ("b.txt".into(), false), ("c.txt".into(), true)]);
+        cx.update(|window, cx| {
+            w.update(cx, |w, cx| {
+                w.toggle_amend(window, cx);
+                let Some(super::Sheet::Commit(s)) = &w.sheet else { panic!() };
+                assert_eq!(s.message.read(cx).value().as_ref(), "init");
+                w.toggle_amend(window, cx);
+                let Some(super::Sheet::Commit(s)) = &w.sheet else { panic!() };
+                assert_eq!(s.message.read(cx).value().as_ref(), "");
+            })
+        });
+    }
+
+    #[gpui_kit::test]
     fn unsupported_configurations_say_why(cx: &mut TestAppContext) {
         use beanlens_core::run::{Origin, RunConfig, RunConfigs, RunKind};
         let (w, cx) = shop(cx);
         cx.update(|window, cx| {
             w.update(cx, |w, cx| {
-                let mut m = crate::model::load(&w.root.clone().unwrap(), "HEAD", None).unwrap();
+                let mut m = crate::model::load(&w.root.clone().unwrap(), "HEAD", None, Default::default()).unwrap();
                 let kind = RunKind::Unsupported("Tomcat".into());
                 let c = RunConfig {
                     name: "T".into(),

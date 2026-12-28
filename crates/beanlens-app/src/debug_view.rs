@@ -16,7 +16,7 @@ pub(super) fn jdk_items(view: &Entity<Workspace>, mut menu: PopupMenu, again: Op
     let this = view.read(cx);
     let l = this.lang;
     let picked = this.picked_jdk().map(|p| p.to_path_buf());
-    let machine = jdk::Machine::read();
+    let machine = jdk::Machine::read(this.root.as_deref());
     let auto = this.model.as_ref().zip(this.config()).and_then(|(m, c)| jdk::pick(c, &m.project, &machine, None).ok());
     let auto = match auto.and_then(|c| c.jdk) {
         Some(j) => format!("{} (JDK {})", l.pick("저절로 고르기", "Automatic"), j.version),

@@ -2,6 +2,7 @@
 
 use beanlens_core::flow::{FlowNode, flow, reaching};
 use beanlens_core::git::FileStatus;
+use beanlens_core::git::history::{Commit, FileChange};
 use beanlens_core::index::{BeanKind, EntryKind, Index, Query, Target};
 use beanlens_core::project::Project;
 use beanlens_core::review::{ChangeKind, Review, Status};
@@ -29,6 +30,10 @@ pub enum Kind {
     Hint,
     Dir,
     File,
+    /// 히스토리의 커밋
+    Commit,
+    /// 그 커밋에서 바뀐 파일
+    CommitFile,
 }
 
 /// 무엇인지 한눈에 알아보게 하는 그림과 색을 고르는 기준
@@ -52,6 +57,12 @@ pub enum Mark {
     Unreached,
     Folder,
     File,
+    Commit,
+    /// 두 갈래를 합친 커밋
+    Merge,
+    /// 커밋하지 않은 변경
+    Work,
+    More,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +78,10 @@ pub struct Node {
     /// 옆에 흐리게 붙는 설명
     pub note: String,
     pub status: Option<Status>,
+    /// 이 커밋을 가리키는 브랜치와 태그
+    pub refs: Vec<String>,
+    /// 아직 올리지 않은 커밋
+    pub unpushed: bool,
     /// 확정할 수 없는 연결
     pub unsure: bool,
     pub goto: Option<Goto>,
@@ -89,7 +104,8 @@ impl Node {
                 Kind::Query => Mark::Query,
                 Kind::Hint => Mark::Warning,
                 Kind::Dir => Mark::Folder,
-                Kind::File => Mark::File,
+                Kind::File | Kind::CommitFile => Mark::File,
+                Kind::Commit => Mark::Commit,
                 Kind::Section | Kind::Entry | Kind::Method | Kind::Change => Mark::None,
             },
             sql: None,
@@ -97,6 +113,8 @@ impl Node {
             label: label.into(),
             note: String::new(),
             status: None,
+            refs: vec![],
+            unpushed: false,
             unsure: false,
             goto: None,
             details: vec![],
@@ -498,6 +516,84 @@ pub fn files(p: &Project, r: Option<&Review>) -> Vec<Node> {
     build(&root, "", &status)
 }
 
+/// 히스토리 탭을 그리는 데 필요한 것
+pub struct History<'a> {
+    pub commits: &'a [Commit],
+    /// 펼쳐 본 커밋에서 바뀐 파일
+    pub files: &'a HashMap<String, Vec<FileChange>>,
+    pub unpushed: &'a HashSet<String>,
+    /// 커밋하지 않은 파일의 수
+    pub changes: usize,
+    /// 뒤에 커밋이 더 있다
+    pub more: bool,
+    /// 파일 하나의 히스토리라 커밋을 펼칠 것이 없다
+    pub single: bool,
+    pub now: i64,
+}
+
+pub fn history(l: Lang, h: &History) -> Vec<Node> {
+    let mut out = vec![];
+    if h.changes > 0 && !h.single {
+        out.push(Node {
+            mark: Mark::Work,
+            note: match l {
+                Lang::Ko => format!("파일 {}개", h.changes),
+                Lang::En => format!("{} files", h.changes),
+            },
+            ..Node::new("work:", Kind::Commit, l.pick("커밋하지 않은 변경", "Uncommitted changes"))
+        });
+    }
+    for c in h.commits {
+        let files = h.files.get(&c.id).map(Vec::as_slice).unwrap_or_default();
+        let children = files
+            .iter()
+            .map(|f| {
+                let (dir, name) = f.path.rsplit_once('/').unwrap_or(("", &f.path));
+                Node {
+                    note: match &f.before {
+                        Some(b) => format!("← {b}"),
+                        None => dir.to_string(),
+                    },
+                    status: Some(file_status(f.status)),
+                    ..Node::new(format!("cfile:{}:{}", c.id, f.path), Kind::CommitFile, name)
+                }
+            })
+            .collect();
+        out.push(Node {
+            mark: if c.parents.len() > 1 { Mark::Merge } else { Mark::Commit },
+            note: format!("{}  {}", c.author, ago(l, h.now, c.time, &c.date)),
+            refs: c.refs.clone(),
+            unpushed: h.unpushed.contains(&c.id),
+            lazy: !h.single,
+            children,
+            ..Node::new(format!("commit:{}", c.id), Kind::Commit, c.subject.clone())
+        });
+    }
+    if h.more {
+        out.push(Node {
+            mark: Mark::More,
+            ..Node::new("more:", Kind::Commit, l.pick("이전 커밋 더 보기", "Show older commits"))
+        });
+    }
+    out
+}
+
+/// 얼마나 지났는지. 일주일이 넘으면 날짜를 그대로 쓴다.
+pub fn ago(l: Lang, now: i64, then: i64, date: &str) -> String {
+    let m = (now - then).max(0) / 60;
+    let ko = l == Lang::Ko;
+    let say = |n: i64, ko_unit: &str, en_unit: &str| {
+        if ko { format!("{n}{ko_unit} 전") } else { format!("{n}{en_unit} ago") }
+    };
+    match m {
+        0 => l.pick("방금", "just now").into(),
+        1..60 => say(m, "분", "m"),
+        60..1440 => say(m / 60, "시간", "h"),
+        1440..10080 => say(m / 1440, "일", "d"),
+        _ => date.split(' ').next().unwrap_or(date).to_string(),
+    }
+}
+
 /// 검색어에 맞는 줄과 그 조상만 남긴다. 맞는 줄의 아래는 그대로 둔다.
 pub fn filter(nodes: Vec<Node>, q: &str) -> Vec<Node> {
     let q = q.trim().to_lowercase();
@@ -619,6 +715,47 @@ mod tests {
         assert_eq!(n[0].label, "src/main");
         assert!(n.iter().any(|x| x.label == "build.gradle.kts"));
         assert_eq!(n[0].children[0].label, "java/com/shop");
+    }
+
+    #[test]
+    fn history_rows() {
+        let c = |id: &str, t: i64, parents: usize| Commit {
+            id: id.into(),
+            parents: vec!["p".into(); parents],
+            author: "홍길동".into(),
+            time: t,
+            date: "2026-11-02 10:00".into(),
+            subject: format!("{id} 제목"),
+            ..Default::default()
+        };
+        let commits = [c("a", 9_990, 1), c("b", 10_000 - 3 * 86_400, 2), c("c", -999_999, 0)];
+        let files = HashMap::from([(
+            "a".to_string(),
+            vec![FileChange { status: FileStatus::Added, path: "src/A.java".into(), before: None }],
+        )]);
+        let unpushed = HashSet::from(["a".to_string()]);
+        let h = History {
+            commits: &commits,
+            files: &files,
+            unpushed: &unpushed,
+            changes: 2,
+            more: true,
+            single: false,
+            now: 10_000,
+        };
+        let n = history(Lang::Ko, &h);
+        assert_eq!(
+            n.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+            ["work:", "commit:a", "commit:b", "commit:c", "more:"]
+        );
+        assert_eq!(
+            n.iter().map(|n| n.note.as_str()).collect::<Vec<_>>(),
+            ["파일 2개", "홍길동  방금", "홍길동  3일 전", "홍길동  2026-11-02", ""]
+        );
+        assert_eq!((n[1].children[0].id.as_str(), n[1].children[0].note.as_str()), ("cfile:a:src/A.java", "src"));
+        assert_eq!((n[1].unpushed, n[2].mark), (true, Mark::Merge));
+        let one = history(Lang::Ko, &History { single: true, more: false, ..h });
+        assert!(one.len() == 3 && !one[0].lazy);
     }
 
     #[test]

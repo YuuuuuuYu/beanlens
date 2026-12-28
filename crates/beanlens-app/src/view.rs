@@ -58,7 +58,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|t, _: &StepInto, _, cx| t.debug_step(debug::INTO, cx)))
             .on_action(cx.listener(|t, _: &StepOut, _, cx| t.debug_step(debug::OUT, cx)))
             .child(self.top(cx))
-            .child(div().flex_1().min_h_0().child(body))
+            // 창을 옮기거나 닫을 수 있게 제목 줄은 가리지 않는다.
+            .child(div().relative().flex_1().min_h_0().child(body).children(self.sheet_layer(cx)))
             .child(self.bottom(cx))
     }
 }
@@ -89,6 +90,12 @@ fn tab(picture: gpui_kit::component::Icon, name: impl Into<SharedString>) -> Tab
     Tab::new().aria_label(name.clone()).child(h_flex().gap_1p5().items_center().child(picture).child(name))
 }
 
+/// 커밋 번호면 앞자리만, 브랜치면 그대로
+fn short_id(rev: &str) -> String {
+    let id = rev.len() >= 40 && rev.bytes().all(|b| b.is_ascii_hexdigit());
+    if id { rev[..8].into() } else { rev.into() }
+}
+
 fn small(name: &str) -> gpui_kit::component::Icon {
     icon(name).size(px(13.)).flex_none()
 }
@@ -100,7 +107,6 @@ impl Workspace {
         let l = self.lang;
         let muted = cx.theme().muted_foreground;
         let name = self.root.as_ref().map(|r| name_of(r)).unwrap_or_else(|| "beanlens".into());
-        let branch = self.model.as_ref().and_then(|m| m.branch.clone());
         let layouts = [
             (Layout::Source, l.pick("소스", "Source"), "file-code"),
             (Layout::Command, l.pick("명령", "Commands"), "terminal"),
@@ -148,17 +154,7 @@ impl Workspace {
                     on_title_bar()
                         .gap_2()
                         .child(project)
-                        .when_some(branch, |d, b| {
-                            d.child(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .text_color(muted)
-                                    .text_size(px(12.))
-                                    .child(small("git-branch"))
-                                    .child(div().max_w(px(180.)).truncate().child(b)),
-                            )
-                        })
+                        .children(self.branch_menu(cx))
                         .when(self.root.is_some(), |d| d.child(self.base_picker(cx))),
                 )
                 .child(div().flex_1())
@@ -190,7 +186,7 @@ impl Workspace {
     fn base_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
         let last = self.t("마지막 커밋", "last commit").to_string();
-        let now = if self.base == "HEAD" { last.clone() } else { self.base.clone() };
+        let now = if self.base == "HEAD" { last.clone() } else { short_id(&self.base) };
         let label = format!("{}: {now}", self.t("비교 기준", "Compare with"));
         Button::new("base")
             .outline()
@@ -204,10 +200,14 @@ impl Workspace {
             ))
             .dropdown_menu(move |menu, _, cx| {
                 let this = view.read(cx);
-                let branches = this.model.as_ref().map(|m| m.branches.clone()).unwrap_or_default();
+                let repo = this.repo();
+                let branches = repo.iter().flat_map(|s| s.local.iter().chain(&s.remote)).cloned().collect::<Vec<_>>();
                 let base = this.base.clone();
+                // 히스토리에서 고른 커밋
+                let own = (base != "HEAD" && !branches.contains(&base)).then(|| (base.clone(), short_id(&base)));
                 let mut menu = menu.max_h(px(420.)).scrollable(true);
                 for (rev, name) in std::iter::once(("HEAD".to_string(), last.clone()))
+                    .chain(own)
                     .chain(branches.into_iter().map(|b| (b.clone(), b)))
                 {
                     let view = view.clone();
@@ -247,6 +247,14 @@ impl Workspace {
                     .item(item(l.pick("자동 저장", "Save automatically"), s.auto_save, |s| {
                         s.auto_save = !s.auto_save
                     }))
+                    .when(this.root.is_some(), |m| {
+                        let view = view.clone();
+                        m.item(
+                            PopupMenuItem::new(l.pick("IDE 설정 가져오기…", "Import IDE settings…"))
+                                .icon(icon("import"))
+                                .on_click(move |_, w, cx| view.update(cx, |t, cx| t.look_for_ide(false, w, cx))),
+                        )
+                    })
                     .separator();
                 let (look, mb, min, api) = (s.look, s.memory_budget_mb, s.agent_minutes, s.api_call);
                 let (imported, view) = (s.imported.map(|i| i.name), view.clone());
@@ -344,7 +352,10 @@ impl Workspace {
 
     // ── 목록 ────────────────────────────────────────────────
 
-    fn nav(&self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn nav(&self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(commit) = self.commit_panel(cx) {
+            return commit;
+        }
         let l = self.lang;
         let muted = cx.theme().muted_foreground;
         let review = self.model.as_ref().and_then(|m| m.review.as_ref().ok());
@@ -354,11 +365,16 @@ impl Workspace {
             f.extend(r.others.iter().map(|o| o.path.as_str()));
             f.len()
         });
-        let base = if self.base == "HEAD" { l.pick("마지막 커밋", "the last commit") } else { &self.base };
+        let base = if self.base == "HEAD" {
+            l.pick("마지막 커밋", "the last commit").into()
+        } else {
+            short_id(&self.base)
+        };
         let tabs = [
             (NavTab::Changes, l.pick("변경", "Changes"), "git-compare", Tone::Orange),
             (NavTab::Structure, l.pick("구조", "Structure"), "route", Tone::Blue),
             (NavTab::Files, l.pick("파일", "Files"), "folder", Tone::Teal),
+            (NavTab::History, l.pick("히스토리", "History"), "history", Tone::Violet),
         ];
         let about: String = match (self.tab, l) {
             (NavTab::Changes, Lang::Ko) => format!("{base} 뒤에 바뀐 코드를 API별로 묶었습니다"),
@@ -367,6 +383,8 @@ impl Workspace {
             (NavTab::Structure, Lang::En) => "Expand an API to follow it down to the queries".into(),
             (NavTab::Files, Lang::Ko) => "폴더 그대로의 파일입니다. 우클릭하면 할 수 있는 일이 나옵니다".into(),
             (NavTab::Files, Lang::En) => "Files as they are on disk. Right-click for actions".into(),
+            (NavTab::History, Lang::Ko) => "커밋을 누르면 바뀐 내용이 나옵니다. 우클릭하면 비교할 수 있습니다".into(),
+            (NavTab::History, Lang::En) => "Click a commit to see its changes. Right-click to compare".into(),
         };
         let at = tabs.iter().position(|(t, ..)| *t == self.tab).unwrap_or(0);
         let empty = self.rows.borrow().is_empty();
@@ -381,6 +399,13 @@ impl Workspace {
                 Some(Err(e)) => e.clone(),
                 _ => self.t("기준과 비교해 바뀐 것이 없습니다", "Nothing has changed since the base").into(),
             }
+        } else if self.tab == NavTab::History {
+            match (&self.history.error, self.repo()) {
+                (_, None) => self.t("git 저장소가 아닙니다", "Not a git repository").into(),
+                (Some(e), _) => e.clone(),
+                _ if self.history.loading => self.t("커밋을 읽는 중입니다", "Reading commits").into(),
+                _ => self.t("커밋이 없습니다", "No commits").into(),
+            }
         } else {
             self.t("Spring 진입점을 찾지 못했습니다", "No Spring entry points found").into()
         };
@@ -390,13 +415,14 @@ impl Workspace {
             let row = rows.borrow().get(&entry.item().id).cloned();
             render_row(l, ix, entry.depth(), entry.is_folder(), entry.is_expanded(), row, cx)
         })
-        .context_menu(move |_, entry, menu, _, cx| {
+        .context_menu(move |_, entry, menu, window, cx| {
             let row = all.borrow().get(&entry.item().id).cloned();
             match row {
-                Some(r) => menu::row_menu(&view, menu, entry.item(), &r, cx),
+                Some(r) => menu::row_menu(&view, menu, entry.item(), &r, window, cx),
                 None => menu,
             }
         });
+        let history = (self.tab == NavTab::History).then(|| self.history_bar(cx)).flatten();
         v_flex()
             .size_full()
             .bg(cx.theme().sidebar)
@@ -414,11 +440,12 @@ impl Workspace {
                                 })
                                 .flex_1()
                         }))
-                        .on_click(cx.listener(|t, i: &usize, _, cx| {
-                            t.set_tab([NavTab::Changes, NavTab::Structure, NavTab::Files][*i], cx)
+                        .on_click(cx.listener(|t, i: &usize, w, cx| {
+                            t.set_tab([NavTab::Changes, NavTab::Structure, NavTab::Files, NavTab::History][*i], w, cx)
                         })),
                 ),
             )
+            .children(history)
             .child(
                 h_flex()
                     .px_3()
@@ -443,6 +470,7 @@ impl Workspace {
                     .px_1()
                     .map(|d| if empty { d.child(div().p_3().text_color(muted).child(message)) } else { d.child(list) }),
             )
+            .into_any_element()
     }
 
     /// 그림과 색의 뜻
@@ -488,7 +516,7 @@ impl Workspace {
     // ── 소스 ────────────────────────────────────────────────
 
     /// 안내와 오류. 오류가 먼저다.
-    fn banners(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn banners(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let line = |picture: &str, text: String, tone: Tone, cx: &App| {
             h_flex()
                 .px_3()
@@ -615,7 +643,12 @@ impl Workspace {
         let l = self.lang;
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
+        if let Some(p) = &self.patch {
+            let pane = self.patch_pane(p, cx);
+            return self.with_debug(pane, cx);
+        }
         let banners = self.banners(cx);
+        let blame = self.active.and_then(|a| self.blame_line(&self.codes[a], cx));
         let Some(c) = self.active.map(|a| &self.codes[a]) else {
             let empty = v_flex()
                 .size_full()
@@ -669,6 +702,7 @@ impl Workspace {
                     .text_size(px(12.))
                     .text_color(muted)
                     .child(div().min_w_0().truncate().child(c.path.clone()))
+                    .when(c.charset != beanlens_core::charset::UTF_8, |d| d.child(look::chip(c.charset.name(), Tone::Pink, cx)))
                     .child(div().flex_1())
                     .children(saved.map(|(text, tone)| {
                         h_flex()
@@ -749,7 +783,11 @@ impl Workspace {
                     let m = self.t("기준과 비교해 바뀐 줄이 없습니다", "No changed lines since the base").to_string();
                     div().p_4().text_color(muted).child(m).into_any_element()
                 } else {
-                    let from = if self.base == "HEAD" { l.pick("마지막 커밋", "last commit") } else { &self.base };
+                    let from = if self.base == "HEAD" {
+                        l.pick("마지막 커밋", "last commit").into()
+                    } else {
+                        short_id(&self.base)
+                    };
                     let part = |sign: &'static str, text: String, tone: Tone| {
                         h_flex().gap_1p5().items_center().child(look::chip(sign, tone, cx)).child(text)
                     };
@@ -768,6 +806,7 @@ impl Workspace {
                         .child(part("−", format!("{} ({from})", l.pick("바뀌기 전", "Before")), Tone::Red))
                         .child(part("+", l.pick("지금 코드", "Now").to_string(), Tone::Green))
                         .child(div().flex_1())
+                        .child(self.split_button(cx))
                         .when(can_revert, |d| {
                             let path = c.path.clone();
                             d.child(
@@ -831,8 +870,11 @@ impl Workspace {
             })
             .when(c.readonly && !removed, |d| {
                 d.child(banner(
-                    self.t("UTF-8이 아닌 파일이라 보기만 할 수 있습니다", "This file is not UTF-8, so it is read-only")
-                        .into(),
+                    self.t(
+                        "글자가 깨져 있어 보기만 할 수 있습니다. 고치면 원본이 상합니다",
+                        "Some characters could not be read, so this file is read-only",
+                    )
+                    .into(),
                     cx.theme().info,
                 ))
             })
@@ -884,6 +926,7 @@ impl Workspace {
                 )
             })
             .child(div().flex_1().min_h_0().child(body))
+            .children(blame)
             .into_any_element();
         self.with_debug(source, cx)
     }
@@ -892,8 +935,9 @@ impl Workspace {
     fn more_menu(&self, c: &Code, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (view, l, path) = (cx.entity(), self.lang, c.path.to_string());
         let editable = !c.readonly && !c.removed && debug::source_lang(&c.path).is_some();
+        let lines = c.marks.unit.borrow().clone();
         Button::new("more").ghost().xsmall().icon(IconName::Ellipsis).tooltip(l.pick("더 보기", "More")).dropdown_menu(
-            move |mut menu, _, cx| {
+            move |mut menu, window, cx| {
                 if editable {
                     // 메뉴를 열 때만 빌드 파일을 읽는다.
                     let formatter = view.read(cx).root.as_ref().and_then(|r| tidy::project_formatter(r, &path));
@@ -930,6 +974,7 @@ impl Workspace {
                 }
                 let line =
                     view.read(cx).active.map(|a| view.read(cx).codes[a].editor.read(cx).cursor_position().line + 1);
+                menu = menu::git_items(&view, menu, &path, lines.clone(), window, cx).separator();
                 menu::file_items(&view, menu, &path, line, cx)
             },
         )
@@ -1400,6 +1445,7 @@ impl Workspace {
     // ── 아래쪽 줄 ───────────────────────────────────────────
 
     fn bottom(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let java = self.java_status(cx);
         let t = cx.theme();
         let part = |picture: &str, tone: Tone, text: String| {
             h_flex().gap_1().items_center().child(small(picture).text_color(tone.color(cx))).child(text)
@@ -1438,8 +1484,57 @@ impl Workspace {
             .bg(t.sidebar)
             .text_size(px(12.))
             .text_color(t.muted_foreground)
-            .child(div().flex_1().child(left))
+            .gap_4()
+            .child(left)
+            .children(java)
+            .child(div().flex_1())
             .children(right)
+    }
+
+    /// 실행할 때 쓸 자바. 눌러서 바꾼다.
+    fn java_status(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let j = self.java.as_ref()?;
+        let l = self.lang;
+        let (tone, label, tip) = match &j.choice {
+            Ok(c) => {
+                let v = c.jdk.as_ref().map(|j| j.version.clone()).unwrap_or_else(|| "?".into());
+                let at = c.jdk.as_ref().map(|j| j.home.display().to_string()).unwrap_or_default();
+                let why = jdk::reason(l, c);
+                match &c.warning {
+                    Some(n) => {
+                        let label = match l {
+                            Lang::Ko => format!("JDK {}이 필요한데 {v}만 찾음", n.least()),
+                            Lang::En => format!("Needs JDK {}, found {v}", n.least()),
+                        };
+                        (Tone::Red, label, at)
+                    }
+                    None => (Tone::Orange, format!("JDK {v}   {why}"), at),
+                }
+            }
+            Err(e) => {
+                let label = match l {
+                    Lang::Ko => format!("JDK {} 이상을 찾지 못함", j.need.least()),
+                    Lang::En => format!("JDK {} or later not found", j.need.least()),
+                };
+                (Tone::Red, label, beanlens_core::run::error(l, e))
+            }
+        };
+        let view = cx.entity();
+        Some(
+            Button::new("java")
+                .ghost()
+                .xsmall()
+                .max_w(px(420.))
+                .icon(small("coffee").text_color(tone.color(cx)))
+                .label(label)
+                .when(tone == Tone::Red, |b| b.text_color(tone.color(cx)))
+                .tooltip(format!(
+                    "{}\n{tip}",
+                    l.pick("실행할 때 쓸 자바. 눌러서 바꿉니다", "Java used to run. Click to change")
+                ))
+                .dropdown_menu(move |menu, _, cx| debug_view::jdk_items(&view, menu, None, cx))
+                .into_any_element(),
+        )
     }
 }
 
@@ -1467,6 +1562,9 @@ fn render_row(l: Lang, ix: usize, depth: usize, folder: bool, open: bool, row: O
                 .child(div().text_color(tone.color(cx)).text_size(px(11.)).font_semibold().child(r.note)),
         );
     }
+    if r.kind == Kind::Commit {
+        return item.child(commit_row(l, folder, open, r, cx));
+    }
     let in_flow = matches!(r.kind, Kind::Method | Kind::Query);
     let line = muted.opacity(0.35);
     // 바뀐 줄은 왼쪽 끝에 색 선을 긋는다. 접힌 곳을 훑을 때도 눈에 띈다.
@@ -1474,12 +1572,18 @@ fn render_row(l: Lang, ix: usize, depth: usize, folder: bool, open: bool, row: O
     let edge = div().w(px(3.)).h(px(16.)).flex_none().rounded_full().when_some(edge, |d, c| d.bg(c));
     // 흐름 안에서는 깊이마다 세로선을 긋고, 밖에서는 자리만 비운다.
     let rails = r.level.saturating_sub(1);
-    let blank = div().flex_none().w(px(14. * depth as f32));
+    // 파일 탭에서는 상위 폴더마다 그 폴더의 색으로 선을 이어, 어디까지가 한 폴더인지 보인다.
+    let on_disk = matches!((r.kind, r.mark), (Kind::Dir, Mark::Folder) | (Kind::File, Mark::File));
+    let trunk = (0..if on_disk { depth } else { 0 }).map(|d| {
+        let c = look::depth(d).color(cx).opacity(0.45);
+        h_flex().w(px(14.)).h(ROW).flex_none().pl(px(11.)).child(div().w(px(1.5)).h(ROW).flex_none().bg(c))
+    });
+    let blank = div().flex_none().w(px(if on_disk { 0. } else { 14. * depth as f32 }));
     let guides = (0..rails)
         .map(|_| h_flex().w(px(14.)).h(ROW).flex_none().pl(px(6.)).child(div().w(px(1.)).h(ROW).flex_none().bg(line)));
     let (picture, tone) = match r.mark {
         Mark::File => look::file(&r.label),
-        Mark::Folder if open => ("folder-open", Tone::Orange),
+        Mark::Folder => (if open { "folder-open" } else { "folder" }, look::depth(depth)),
         m => look::mark(m).unwrap_or(("box", Tone::Gray)),
     };
     let strong = matches!(r.status, Some(Status::Added | Status::Changed | Status::Removed));
@@ -1499,7 +1603,7 @@ fn render_row(l: Lang, ix: usize, depth: usize, folder: bool, open: bool, row: O
             .h_full()
             .gap_1p5()
             .items_center()
-            .child(h_flex().flex_none().child(edge).child(blank).children(guides))
+            .child(h_flex().flex_none().child(edge).child(blank).children(trunk).children(guides))
             .when(!in_flow || folder, |d| d.child(chevron(folder, open, cx)))
             .children(picture)
             .children(lead)
@@ -1509,6 +1613,7 @@ fn render_row(l: Lang, ix: usize, depth: usize, folder: bool, open: bool, row: O
                     .max_w(relative(0.75))
                     .truncate()
                     .when(strong, |d| d.font_semibold())
+                    .when(r.mark == Mark::Folder, |d| d.font_medium().text_color(tone.color(cx)))
                     .when(r.status == Some(Status::Removed), |d| d.line_through().text_color(muted))
                     .child(r.label),
             )
@@ -1516,6 +1621,29 @@ fn render_row(l: Lang, ix: usize, depth: usize, folder: bool, open: bool, row: O
             .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(muted).child(r.note))
             .children(r.status.map(|s| status_chip(l, s, cx))),
     )
+}
+
+/// 히스토리의 커밋 한 줄: 브랜치 표, 제목, 만든 사람과 때
+fn commit_row(l: Lang, folder: bool, open: bool, r: Row, cx: &App) -> Div {
+    let muted = cx.theme().muted_foreground;
+    let (picture, mut tone) = look::mark(r.mark).unwrap_or(("git-commit-horizontal", Tone::Blue));
+    if r.unpushed {
+        tone = Tone::Orange;
+    }
+    let plain = matches!(r.mark, Mark::Work | Mark::More);
+    h_flex()
+        .w_full()
+        .h_full()
+        .gap_1p5()
+        .items_center()
+        .child(chevron(folder, open, cx))
+        .child(icon(picture).size(px(14.)).flex_none().text_color(tone.color(cx)))
+        .children(r.refs.iter().take(2).map(|n| {
+            look::chip(n.clone(), if n.contains('/') { Tone::Gray } else { Tone::Green }, cx).max_w(px(110.)).truncate()
+        }))
+        .child(div().flex_1().min_w_0().truncate().when(plain, |d| d.text_color(tone.color(cx))).child(r.label))
+        .when(r.unpushed, |d| d.child(look::chip(l.pick("안 올림", "local"), Tone::Orange, cx)))
+        .child(div().flex_none().max_w(px(150.)).truncate().text_size(px(11.5)).text_color(muted).child(r.note))
 }
 
 fn chevron(folder: bool, open: bool, cx: &App) -> impl IntoElement + use<> {

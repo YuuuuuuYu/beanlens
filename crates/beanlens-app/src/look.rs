@@ -20,6 +20,10 @@ pub enum Tone {
     Red,
     Pink,
     Gray,
+    /// 홀수 번째 깊이의 폴더
+    Sand,
+    /// 짝수 번째 깊이의 폴더
+    Sky,
 }
 
 impl Tone {
@@ -34,6 +38,8 @@ impl Tone {
             Tone::Orange => (0xb05a08, 0xeba75f),
             Tone::Red => (0xc23434, 0xf28d87),
             Tone::Pink => (0xb0367a, 0xee97c7),
+            Tone::Sand => (0x8f6320, 0xd8b67c),
+            Tone::Sky => (0x33689e, 0x8db9e4),
             Tone::Gray => return t.muted_foreground,
         };
         rgb(if t.is_dark() { dark } else { light }).into()
@@ -96,7 +102,17 @@ pub fn mark(m: Mark) -> Option<(&'static str, Tone)> {
         Mark::Unreached => ("link-2-off", Tone::Gray),
         Mark::Folder => ("folder", Tone::Orange),
         Mark::File => ("files", Tone::Gray),
+        Mark::Commit => ("git-commit-horizontal", Tone::Blue),
+        Mark::Merge => ("git-merge", Tone::Violet),
+        Mark::Work => ("circle-dot", Tone::Orange),
+        Mark::More => ("chevrons-up-down", Tone::Gray),
     })
+}
+
+/// 폴더의 깊이(0부터)를 번갈아 두 색으로 나타낸다. 어디까지가 한 폴더인지 눈으로 따라갈 수 있다.
+/// 노랑과 파랑 계열이라 색을 구분하기 어려운 사람에게도 다르게 보인다.
+pub fn depth(d: usize) -> Tone {
+    if d.is_multiple_of(2) { Tone::Sand } else { Tone::Sky }
 }
 
 /// 파일 이름에서 고른 그림

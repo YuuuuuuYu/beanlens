@@ -1,6 +1,7 @@
 //! 왼쪽 목록의 우클릭 메뉴. 그 줄에서 할 수 있는 일만 보여준다.
 
 use super::*;
+use beanlens_core::git::history::{Commit, Scope};
 use beanlens_core::index::EntryKind;
 use beanlens_core::run::{self, RunKind};
 use gpui_kit::component::menu::PopupMenu;
@@ -85,6 +86,142 @@ impl Workspace {
     }
 }
 
+/// 파일이나 폴더의 git: 히스토리와 다른 지점과의 비교
+pub(super) fn git_items(
+    view: &Entity<Workspace>,
+    mut menu: PopupMenu,
+    path: &str,
+    lines: Option<std::ops::Range<u32>>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let this = view.read(cx);
+    let l = this.lang;
+    let Some(s) = this.repo() else { return menu };
+    if let Some(r) = lines {
+        let g =
+            Goto { path: path.into(), line: r.start, end_line: r.end.saturating_sub(1).max(r.start), removed: false };
+        menu = menu.item(item(
+            view,
+            "history",
+            l.pick("이 메서드의 히스토리", "History of this method"),
+            Rc::new(move |t, w, cx| t.lines_history(&g, w, cx)),
+        ));
+    }
+    let p = path.to_string();
+    let name = if path.ends_with('/') {
+        l.pick("이 폴더의 히스토리", "History of this folder")
+    } else {
+        l.pick("이 파일의 히스토리", "History of this file")
+    };
+    menu = menu.item(item(
+        view,
+        "history",
+        name,
+        Rc::new(move |t, w, cx| t.show_history(Scope { path: Some(p.clone()), ..Default::default() }, w, cx)),
+    ));
+    let (view, p) = (view.clone(), path.to_string());
+    let label = l.pick("다른 브랜치와 비교", "Compare with a branch");
+    menu.submenu_with_icon(Some(icon("git-compare")), label, window, cx, move |mut m, _, _| {
+        m = m.max_h(px(420.)).scrollable(true);
+        let last = ("HEAD".to_string(), l.pick("마지막 커밋", "Last commit").to_string());
+        let all =
+            s.local.iter().chain(&s.remote).filter(|b| s.branch.as_ref() != Some(b)).map(|b| (b.clone(), b.clone()));
+        for (rev, name) in std::iter::once(last).chain(all) {
+            let p = p.clone();
+            let act: Act = Rc::new(move |t, w, cx| t.compare(rev.clone(), None, vec![p.clone()], w, cx));
+            m = m.item(item(&view, "git-branch", name, act));
+        }
+        m
+    })
+}
+
+/// 히스토리의 커밋에서 할 수 있는 일
+fn commit_menu(view: &Entity<Workspace>, mut menu: PopupMenu, c: Commit, path: Option<String>, cx: &App) -> PopupMenu {
+    let this = view.read(cx);
+    let l = this.lang;
+    let marked = this.marked.clone();
+    let (a, p) = (c.clone(), path.clone());
+    menu = menu.item(item(
+        view,
+        "git-compare",
+        l.pick("이 커밋에서 바뀐 내용", "Changes in this commit"),
+        Rc::new(move |t, w, cx| t.show_commit(a.clone(), p.clone(), w, cx)),
+    ));
+    let (a, p) = (c.id.clone(), path.clone());
+    menu = menu.item(item(
+        view,
+        "git-compare",
+        l.pick("지금 코드와 비교", "Compare with current code"),
+        Rc::new(move |t, w, cx| t.compare(a.clone(), None, p.clone().into_iter().collect(), w, cx)),
+    ));
+    if let Some(m) = marked.filter(|m| m.id != c.id) {
+        let name = match l {
+            Lang::Ko => format!("골라 둔 커밋({})과 비교", m.short()),
+            Lang::En => format!("Compare with the picked commit ({})", m.short()),
+        };
+        let (b, p) = (c.clone(), path.clone());
+        menu = menu.item(item(
+            view,
+            "git-compare",
+            name,
+            Rc::new(move |t, w, cx| {
+                // 어느 쪽을 먼저 골랐든 오래된 것에서 새것으로 보여준다.
+                let (from, to) = if m.time <= b.time { (&m, &b) } else { (&b, &m) };
+                t.compare(from.id.clone(), Some(to.id.clone()), p.clone().into_iter().collect(), w, cx)
+            }),
+        ));
+    }
+    let a = c.clone();
+    menu = menu
+        .item(item(
+            view,
+            "check",
+            l.pick("비교할 커밋으로 골라 두기", "Pick for comparison"),
+            Rc::new(move |t, _, cx| {
+                t.marked = Some(a.clone());
+                let say = t.t(
+                    "골라 두었습니다. 다른 커밋을 우클릭해 '골라 둔 커밋과 비교'를 누르세요",
+                    "Picked. Right-click another commit and choose 'Compare with the picked commit'",
+                );
+                t.hint = Some(say.into());
+                cx.notify();
+            }),
+        ))
+        .item(item(
+            view,
+            "route",
+            l.pick("이 커밋을 '변경' 탭의 기준으로", "Use as the base of the Changes tab"),
+            Rc::new({
+                let id = c.id.clone();
+                move |t, w, cx| t.set_base(id.clone(), w, cx)
+            }),
+        ))
+        .separator();
+    let (a, b, d) = (c.clone(), c.clone(), c.clone());
+    menu.item(item(
+        view,
+        "git-branch-plus",
+        l.pick("여기서 새 브랜치…", "New branch from here…"),
+        Rc::new(move |t, w, cx| t.open_branch_sheet(Some(a.clone()), w, cx)),
+    ))
+    .item(item(
+        view,
+        "cherry",
+        l.pick("이 브랜치로 가져오기 (cherry-pick)", "Cherry-pick"),
+        Rc::new(move |t, w, cx| t.apply_commit(&b, false, w, cx)),
+    ))
+    .item(item(
+        view,
+        "undo-2",
+        l.pick("되돌리는 커밋 만들기 (revert)", "Revert this commit"),
+        Rc::new(move |t, w, cx| t.apply_commit(&d, true, w, cx)),
+    ))
+    .separator()
+    .item(item(view, "copy", l.pick("커밋 번호 복사", "Copy commit id"), copy(c.id.clone())))
+    .item(item(view, "copy", l.pick("제목 복사", "Copy title"), copy(c.subject.clone())))
+}
+
 /// 파일 하나에 대해 할 수 있는 일. 목록과 소스 위의 메뉴가 함께 쓴다.
 pub(super) fn file_items(
     view: &Entity<Workspace>,
@@ -155,11 +292,29 @@ pub(super) fn row_menu(
     mut menu: PopupMenu,
     tree: &TreeItem,
     row: &Row,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let this = view.read(cx);
     let l = this.lang;
     let id = tree.id.clone();
+    if id.as_ref() == "work:" {
+        return menu.item(item(
+            view,
+            "git-commit-horizontal",
+            l.pick("커밋…", "Commit…"),
+            Rc::new(|t, w, cx| t.open_commit_sheet(w, cx)),
+        ));
+    }
+    if let Some(c) = id.strip_prefix("commit:").and_then(|c| this.commit_of(c)) {
+        let path = c.path.clone().or_else(|| this.history.scope.path.clone().filter(|_| this.history.single()));
+        return commit_menu(view, menu, c, path, cx);
+    }
+    if let Some((c, path)) = id.strip_prefix("cfile:").and_then(|r| r.split_once(':')) {
+        let Some(c) = this.commit_of(c) else { return menu };
+        let menu = commit_menu(view, menu, c, Some(path.to_string()), cx).separator();
+        return git_items(view, menu, path, None, window, cx);
+    }
     if let Some(g) = row.goto.clone() {
         let (at, r, name) = (g.clone(), row.clone(), id.clone());
         let label = if row.kind == Kind::Query {
@@ -244,9 +399,14 @@ pub(super) fn row_menu(
             menu = menu.item(item(view, "copy", l.pick("SQL 복사", "Copy SQL"), copy(q.to_string())));
         }
         menu = menu.separator();
+        if !g.removed {
+            let lines = matches!(row.kind, Kind::Entry | Kind::Method).then_some(g.line..g.end_line + 1);
+            menu = git_items(view, menu, &g.path, lines, window, cx).separator();
+        }
         let line = (row.kind != Kind::File && g.line > 1).then_some(g.line);
         menu = file_items(view, menu, &g.path, line, cx);
     } else if let Some(d) = id.strip_prefix("dir:") {
+        menu = git_items(view, menu, d, None, window, cx).separator();
         menu = file_items(view, menu, d.trim_end_matches('/'), None, cx);
     } else if row.mark == Mark::Table && row.kind != Kind::Section {
         menu =

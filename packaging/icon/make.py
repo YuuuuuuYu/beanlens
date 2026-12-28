@@ -40,6 +40,13 @@ def icns(path):
 ico(HERE / "beanlens.ico", [16, 20, 24, 32, 40, 48, 64, 128, 256])
 icns(HERE / "beanlens.icns")
 (HERE / "beanlens.png").write_bytes(draw(256))
+# Microsoft Store 묶음에 드는 그림
+store = HERE.parent / "windows" / "store" / "Assets"
+store.mkdir(exist_ok=True)
+for name, size in [("StoreLogo", 50), ("Square150x150Logo", 150), ("Square44x44Logo", 44),
+                   ("Square44x44Logo.targetsize-44_altform-unplated", 44),
+                   ("Square44x44Logo.targetsize-256_altform-unplated", 256)]:
+    (store / f"{name}.png").write_bytes(draw(size))
 for f in ("beanlens.ico", "beanlens.icns"):
     im = Image.open(io.BytesIO((HERE / f).read_bytes()))
     print(f, im.size, (HERE / f).stat().st_size)

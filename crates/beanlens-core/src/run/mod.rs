@@ -3,13 +3,16 @@
 //! 읽기만 하고 아무것도 실행하지 않는다. 실행할 명령은 [`plan`]이 만든다.
 
 mod eclipse;
+pub mod ide;
 mod intellij;
+pub mod java;
 pub mod jdk;
 mod launch;
 pub mod why;
+pub(crate) mod workspace;
 pub(crate) mod xml;
 
-pub use launch::{Launch, PlanError, Step, error, note, plan};
+pub use launch::{Launch, PlanError, Step, Tool, error, note, plan};
 
 use crate::facts::SourceFacts;
 use crate::index::Index;
@@ -104,10 +107,22 @@ pub struct RunConfigs {
     pub selected: Option<usize>,
 }
 
-/// 구성을 모두 찾는다. 읽을 수 없는 파일은 건너뛴다.
-pub fn find(p: &Project, ix: &Index) -> RunConfigs {
-    let (mut configs, selected) = intellij::read(&p.root);
-    configs.extend(eclipse::read(p));
+/// 구성을 모두 찾는다. 읽을 수 없는 파일은 건너뛴다. `chosen`이 있으면 그 IDE의 것만 쓴다.
+pub fn find(p: &Project, ix: &Index, chosen: Option<&ide::Options>) -> RunConfigs {
+    let wanted = |o: Origin| chosen.is_none_or(|c| c.configs && c.ide.origin() == o);
+    let (mut configs, mut selected) = (vec![], None);
+    if wanted(Origin::IntelliJ) {
+        for d in intellij_roots(p) {
+            let (c, s) = intellij::read(&d);
+            configs.extend(
+                c.into_iter().filter(|c| !configs.iter().any(|o: &RunConfig| o.name == c.name)).collect::<Vec<_>>(),
+            );
+            selected = selected.or(s);
+        }
+    }
+    if wanted(Origin::Eclipse) {
+        configs.extend(eclipse::read(p));
+    }
     let selected = selected.and_then(|(kind, name)| {
         let hit = |c: &RunConfig| c.origin == Origin::IntelliJ && c.name == name;
         // `Spring Boot.shop`처럼 종류가 앞에 붙는다. 이름이 겹치면 종류까지 본다.
@@ -142,6 +157,23 @@ pub fn find(p: &Project, ix: &Index) -> RunConfigs {
         .or_else(|| configs.iter().position(|c| !matches!(c.kind, RunKind::Unsupported(_))))
         .or(selected);
     RunConfigs { configs, selected }
+}
+
+/// `.idea`가 있는 폴더들. 보통은 프로젝트 폴더 하나지만, 모듈이나 바깥 폴더를 열었을 수도 있다.
+fn intellij_roots(p: &Project) -> Vec<PathBuf> {
+    let mut out = vec![];
+    for m in std::iter::once(String::new()).chain(p.modules()) {
+        if let Some(d) = java::idea_dir(&p.dir_of(&m), &p.root)
+            && !out.contains(&d)
+        {
+            out.push(d);
+        }
+    }
+    // 공유한 구성만 있고 `.idea`는 없는 프로젝트
+    if !out.contains(&p.root) {
+        out.push(p.root.clone());
+    }
+    out
 }
 
 /// `@SpringBootApplication`이 붙은 타입의 main. Kotlin은 파일의 최상위 `main`일 수 있다.

@@ -83,6 +83,24 @@ jobs:
           esac
           ls -l dist
 
+      # Microsoft Store에 올릴 묶음. Store가 서명하므로 여기서는 서명하지 않는다.
+      # 이름과 게시자는 Partner Center가 정해 준 값을 저장소 변수로 넣는다(docs/signing.md).
+      # 시험용 인증서로 서명해 한 번 깔고, 띄우고, 지워 본다.
+      - name: Store package
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          STORE_NAME: ${{ vars.STORE_NAME || 'YuuuuuuYu.beanlens' }}
+          STORE_PUBLISHER: ${{ vars.STORE_PUBLISHER || 'CN=beanlens' }}
+          STORE_PUBLISHER_NAME: ${{ vars.STORE_PUBLISHER_NAME || 'YuuuuuuYu' }}
+        run: packaging/windows/store/pack.ps1
+      - if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: microsoft-store
+          path: store/*.msix
+          if-no-files-found: error
+
       # 만든 파일을 풀어서 명령줄이 동작하고 화면 프로그램이 뜬 채로 있는지 본다.
       # Apple 칩용은 여기서 실행할 수 없어 `check-arm64`에서 본다.
       - name: Smoke test
@@ -203,9 +221,11 @@ jobs:
       TAG: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v5
+      # Store에 올릴 묶음은 서명이 없어 직접 깔 수 없으므로 게시하지 않는다.
       - uses: actions/download-artifact@v4
         with:
           path: dist
+          pattern: "*-*64"
           merge-multiple: true
       # 이 저장소의 이 커밋으로 만든 파일이라는 증명을 남긴다: gh attestation verify <파일> -R <저장소>
       - uses: actions/attest-build-provenance@v3

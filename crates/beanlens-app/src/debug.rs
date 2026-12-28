@@ -4,7 +4,7 @@ use super::*;
 use beanlens_core::facts::Lang as Source;
 use beanlens_core::parse::lines::breakable;
 use beanlens_core::project::FileData;
-use beanlens_core::run::{self, RunConfig, RunKind, jdk};
+use beanlens_core::run::{self, RunConfig, RunKind, ide, jdk};
 use beanlens_debug::{Breakpoint, Command, Debugger, Depth, Event, Frame, Sink, Sources, Stop, Variable};
 use beanlens_run::Step;
 use std::path::Path;
@@ -161,8 +161,8 @@ impl Workspace {
             let open = self.codes.iter().find(|c| c.path == p && !c.removed && c.dirty);
             let text = match open {
                 Some(c) => Some(c.editor.read(cx).value().to_string()),
-                None => match code::load(&root.join(&p)) {
-                    Loaded::Text(t) | Loaded::Lossy(t) => Some(t),
+                None => match code::load(&root.join(&p), self.charset()) {
+                    Loaded::Text(t, _) | Loaded::Lossy(t) => Some(t),
                     Loaded::Unreadable => None,
                 },
             };
@@ -200,6 +200,7 @@ impl Workspace {
             self.settings.run.insert(r, name);
             self.settings.save();
         }
+        self.find_java(cx);
         cx.notify();
     }
 
@@ -232,7 +233,7 @@ impl Workspace {
         let Some(m) = self.model.clone() else { return };
         self.autosave(cx);
         let asked = c.clone();
-        let machine = jdk::Machine::read();
+        let machine = jdk::Machine::read(self.root.as_deref());
         jdk::resolve_named(&mut c, &machine);
         let choice = match jdk::pick(&c, &m.project, &machine, self.picked_jdk()) {
             Ok(j) => j,
@@ -252,6 +253,9 @@ impl Workspace {
             Ok(l) => l,
             Err(e) => return self.fail(run::error(self.lang, &e), cx),
         };
+        if let Some(o) = self.root.as_ref().and_then(|r| self.settings.ide.get(r)) {
+            ide::apply(&mut l, o);
+        }
         jdk::apply(&mut l, &choice, self.lang);
         let steps: Vec<Step> = l
             .steps
@@ -266,7 +270,9 @@ impl Workspace {
             .collect();
         let mut intro = String::new();
         for s in &l.steps {
-            intro.push_str(&format!("$ {}\n", run::command_line(&s.argv)));
+            // 다른 JDK들의 자리는 길기만 하고 읽을 것이 없다.
+            let shown: Vec<String> = s.argv.iter().filter(|a| !a.starts_with(jdk::INSTALLATIONS)).cloned().collect();
+            intro.push_str(&format!("$ {}\n", run::command_line(&shown)));
         }
         l.about.iter().for_each(|a| intro.push_str(&format!("  {a}\n")));
         let cwd = l.steps.first().map(|s| s.cwd.clone()).unwrap_or_else(|| m.project.root.clone());
@@ -299,6 +305,7 @@ impl Workspace {
             };
             self.settings.save();
         }
+        self.find_java(cx);
         cx.notify();
     }
 
@@ -317,6 +324,14 @@ impl Workspace {
                 // macOS의 묶음은 안쪽에 진짜 폴더가 있다.
                 let hit = [p.clone(), p.join("Contents/Home")].iter().find_map(|p| jdk::Jdk::at(p));
                 match hit {
+                    // 가져오기 창에서 골랐으면 아직 적용하지 않는다.
+                    Some(j) if matches!(this.sheet, Some(Sheet::Import(_))) => {
+                        if let Some(Sheet::Import(s)) = &mut this.sheet {
+                            s.jdk = Some(j);
+                            s.off.remove(&sheets::Part::Java);
+                        }
+                        cx.notify();
+                    }
                     Some(j) => this.choose_jdk(Some(j.home), cx),
                     None => this.fail(
                         this.t(
@@ -581,8 +596,8 @@ impl Workspace {
         if let Some(c) = self.codes.iter().find(|c| c.path == path && !c.removed) {
             return Some(c.editor.read(cx).value().to_string());
         }
-        match code::load(&self.root.as_ref()?.join(path)) {
-            Loaded::Text(t) | Loaded::Lossy(t) => Some(t),
+        match code::load(&self.root.as_ref()?.join(path), self.charset()) {
+            Loaded::Text(t, _) | Loaded::Lossy(t) => Some(t),
             Loaded::Unreadable => None,
         }
     }
@@ -616,7 +631,7 @@ fn same_text(a: &str, b: &str) -> bool {
 }
 
 /// 예전 글의 줄이 새 글에서는 몇 번째인가
-fn map_line(old: &str, new: &str, line: u32) -> Option<u32> {
+pub(super) fn map_line(old: &str, new: &str, line: u32) -> Option<u32> {
     let content = old.lines().nth(line as usize - 1)?.trim();
     relocate(new, line, content)
 }

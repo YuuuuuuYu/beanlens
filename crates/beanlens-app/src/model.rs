@@ -1,13 +1,14 @@
 //! 백그라운드에서 만드는 프로젝트 상태.
 
-use beanlens_core::git;
+use beanlens_core::git::{self, work::State};
 use beanlens_core::index::Index;
 use beanlens_core::project::Project;
 use beanlens_core::review::{Review, review};
-use beanlens_core::run::{self, RunConfigs};
+use beanlens_core::run::{self, RunConfigs, ide};
 use notify::{EventKind, RecursiveMode, Watcher};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub struct Model {
@@ -15,15 +16,23 @@ pub struct Model {
     pub index: Index,
     pub review: Result<Review, String>,
     pub configs: RunConfigs,
-    pub branch: Option<String>,
-    pub branches: Vec<String>,
+    /// git 저장소가 아니면 없다
+    pub git: Option<Arc<State>>,
     pub took: Duration,
 }
 
-/// `changed`가 있으면 그 파일만 다시 읽는다.
-pub fn load(root: &Path, base: &str, before: Option<(Project, Vec<String>)>) -> Result<Model, String> {
+/// 다시 읽지 않고 이어서 쓸 것
+#[derive(Default)]
+pub struct Before {
+    /// 있으면 이 파일들만 다시 읽는다
+    pub project: Option<(Project, Vec<String>)>,
+    /// 있으면 저장소의 상태를 다시 묻지 않는다
+    pub git: Option<Option<Arc<State>>>,
+}
+
+pub fn load(root: &Path, base: &str, ide: Option<&ide::Options>, before: Before) -> Result<Model, String> {
     let t = Instant::now();
-    let project = match before {
+    let project = match before.project {
         Some((mut p, changed)) => {
             p.refresh(&changed);
             p
@@ -33,10 +42,9 @@ pub fn load(root: &Path, base: &str, before: Option<(Project, Vec<String>)>) -> 
     let index = Index::build(&project);
     let review = review(&project, &index, base);
     Ok(Model {
-        branch: git::branch(&project.root),
-        branches: git::branches(&project.root),
+        git: before.git.unwrap_or_else(|| git::work::state(&project.root).map(Arc::new)),
         review,
-        configs: run::find(&project, &index),
+        configs: run::find(&project, &index, ide),
         index,
         project,
         took: t.elapsed(),
@@ -82,7 +90,10 @@ pub fn watch(root: &Path, on: impl Fn(Changed) + Send + 'static) -> Option<notif
             if let Some(rest) = g.as_ref().and_then(|g| p.strip_prefix(g).ok()) {
                 // 커밋, 전환, 되돌리기는 HEAD나 refs를 바꾼다. 잠금 파일은 무시한다.
                 let n = rest.to_string_lossy();
-                if n == "HEAD" || (n.starts_with("refs") && !n.ends_with(".lock")) || n == "ORIG_HEAD" {
+                if (n.starts_with("refs") && !n.ends_with(".lock"))
+                    || (n.ends_with("HEAD") && !n.contains(['/', '\\']) && n != "FETCH_HEAD")
+                    || n == "packed-refs"
+                {
                     on(Changed::Git);
                 }
                 continue;

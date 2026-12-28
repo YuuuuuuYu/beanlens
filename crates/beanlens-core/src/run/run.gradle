@@ -9,6 +9,15 @@ def mainClassName = value('MAIN')
 def moduleDir = value('MODULE')
 def debug = value('DEBUG')
 
+// IDE에만 정해 둔 소스 인코딩. 빌드 파일에 적혀 있으면 그것을 따른다.
+if (value('ENCODING')) {
+    allprojects { p ->
+        p.afterEvaluate {
+            p.tasks.withType(JavaCompile) { t -> if (!t.options.encoding) t.options.encoding = value('ENCODING') }
+        }
+    }
+}
+
 if (mainClassName && moduleDir) {
     def wanted = new File(moduleDir).canonicalFile
     allprojects { p ->
