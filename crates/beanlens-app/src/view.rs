@@ -312,7 +312,7 @@ impl Workspace {
             .items_center()
             .justify_center()
             .gap_4()
-            .child(img(crate::assets::LOGO).size(px(88.)))
+            .child(img(crate::assets::LOGO_LARGE).size(px(88.)))
             .child(div().text_size(px(20.)).font_semibold().child("beanlens"))
             .child(
                 div().text_color(muted).child(

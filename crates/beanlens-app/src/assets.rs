@@ -74,13 +74,21 @@ const OWN: &[(&str, &[u8])] = own![
     "zap"
 ];
 
-/// 색이 있는 로고
-pub const LOGO: &str = "beanlens/app-icon.svg";
+/// 색이 있는 로고. 그림은 적힌 크기로 그려 메모리에 두므로, 쓰는 크기만큼만 작게 연다.
+pub const LOGO: &str = "beanlens/logo-24.svg";
+pub const LOGO_LARGE: &str = "beanlens/logo-96.svg";
+
+fn logo(size: u32) -> Cow<'static, [u8]> {
+    let s = include_str!("../../../packaging/icon/beanlens.svg");
+    Cow::Owned(s.replacen("<svg ", &format!("<svg width=\"{size}\" height=\"{size}\" "), 1).into_bytes())
+}
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if path == LOGO {
-            return Ok(Some(Cow::Borrowed(include_bytes!("../../../packaging/icon/beanlens.svg"))));
+        match path {
+            LOGO => return Ok(Some(logo(24))),
+            LOGO_LARGE => return Ok(Some(logo(96))),
+            _ => {}
         }
         match OWN.iter().find(|(n, _)| *n == path) {
             Some((_, b)) => Ok(Some(Cow::Borrowed(b))),
