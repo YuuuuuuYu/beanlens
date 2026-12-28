@@ -4,6 +4,7 @@ on:
     branches: [tmp/windows-check]
 permissions:
   contents: write
+  actions: read
 jobs:
   look:
     runs-on: windows-latest
