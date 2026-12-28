@@ -93,8 +93,14 @@ pub fn log(root: &Path, scope: &Scope, count: usize) -> Result<Vec<Commit>, Stri
     let rev = scope.rev.as_deref().unwrap_or("HEAD");
     a.extend(["--end-of-options", rev]);
     if range.is_none() {
-        // 저장소의 일부만 열었으면 그 폴더의 커밋만 보여준다.
-        a.extend(["--", scope.path.as_deref().unwrap_or(".")]);
+        a.push("--");
+        // 저장소의 일부만 열었으면 그 폴더의 커밋만 보여준다. 전체를 열었을 때 `.`을 넘기면 합친 커밋이 빠진다.
+        let part = || text(root, &["rev-parse", "--show-prefix"]).is_ok_and(|p| !p.is_empty());
+        match &scope.path {
+            Some(p) => a.push(p),
+            None if part() => a.push("."),
+            None => {}
+        }
     }
     let out = run(root, &a).map_err(|e| {
         if e.contains("does not have any commits")

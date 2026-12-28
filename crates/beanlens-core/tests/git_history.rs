@@ -87,6 +87,18 @@ fn log_follows_files_and_lines() {
     assert_eq!(subjects(&history::log(&r.1, &x, 10).unwrap()), ["처음 | 넣음"]);
     let y = Scope { lines: Some((5, 7)), ..file };
     assert_eq!(subjects(&history::log(&r.1, &y, 10).unwrap()), ["y를 고침", "처음 | 넣음"]);
+    // 합친 커밋도 빠지지 않는다.
+    git(&r.1, &["switch", "-q", "-c", "side", "HEAD~1"]);
+    r.put("side.txt", "1\n");
+    r.commit("곁가지");
+    git(&r.1, &["switch", "-q", "main"]);
+    git(&r.1, &["merge", "-q", "--no-ff", "-m", "합침", "side"]);
+    let merged = history::log(&r.1, &Scope::default(), 1).unwrap();
+    assert_eq!((merged[0].subject.as_str(), merged[0].parents.len()), ("합침", 2));
+    // 합친 커밋의 변경은 첫 부모와 견준 것이다.
+    let files = history::files(&r.1, &merged[0].before(), Some(&merged[0].id)).unwrap();
+    assert_eq!(files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["side.txt"]);
+    git(&r.1, &["reset", "-q", "--hard", &last]);
     // 폴더만 열어도 그 폴더의 커밋만 나온다.
     assert_eq!(history::log(&r.1.join("a"), &Scope::default(), 10).unwrap().len(), 3);
     // 옵션처럼 보이는 이름은 거절된다.

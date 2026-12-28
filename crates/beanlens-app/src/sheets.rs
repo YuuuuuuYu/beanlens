@@ -141,7 +141,9 @@ impl Workspace {
         if s.on(Part::Keys) {
             did.push(l.pick("단축키", "shortcuts").into());
             match o.ide {
-                Ide::IntelliJ => self.import_intellij(window, cx),
+                Ide::IntelliJ if keymap::intellij_dir().is_some() => self.import_intellij(window, cx),
+                // 이 컴퓨터에 IntelliJ가 없으면 기본 단축키를 쓴다.
+                Ide::IntelliJ => self.change_settings(|s| s.keys = Some(Keys::IntelliJ), window, cx),
                 Ide::Eclipse => self.import_eclipse_keys(window, cx),
             }
             self.notice = None;

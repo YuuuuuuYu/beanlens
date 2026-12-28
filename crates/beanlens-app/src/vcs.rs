@@ -297,9 +297,14 @@ impl Workspace {
             if to.is_none()
                 && let Ok((text, _)) = &mut diff
             {
+                // 새 파일마다 git을 부르므로 수를 제한한다.
+                let mut left = 200;
                 for c in git::changed(&root, "HEAD").unwrap_or_default() {
-                    let new = c.status == git::FileStatus::Added && !text.contains(&format!("+++ b/{}\n", c.path));
+                    let new = left > 0
+                        && c.status == git::FileStatus::Added
+                        && !text.contains(&format!("+++ b/{}\n", c.path));
                     if new && (only.is_empty() || only.contains(&c.path.as_str())) {
+                        left -= 1;
                         text.push_str(&git::patch(&root, "HEAD", &c.path, 4).unwrap_or_default());
                     }
                 }
