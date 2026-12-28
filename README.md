@@ -8,13 +8,13 @@ A lightweight tool for reviewing AI-written Spring code **by Spring unit, not by
 
 Instead of a list of changed files, it shows which API goes through which service and repository to which table, and which of those steps changed.
 
-![beanlens window](docs/images/split.png)
+![beanlens window](docs/images/flow.png)
 
 > Early version. What works and what does not is listed below.
 
 ## What it does
 
-- **Change review**: compares with the last commit or a branch and shows changed APIs, transactions, queries, entities and config in their flow. Every changed file is listed, even when it cannot be classified.
+- **Change review**: compares with the last commit or a branch and shows changed APIs, transactions, queries, entities and config in their flow. Browse them by folder or by API. Every changed file is listed, even when it cannot be classified.
 - **JPA and MyBatis in one flow**: Spring Data, `@Query`, QueryDSL, MyBatis XML, annotations and string statement ids, legacy iBATIS, and JdbcTemplate.
 - **Things to check**: writes inside read-only transactions, `@Transactional` that has no effect on calls within the same class, `${}` substitution, updates and deletes without WHERE, and more.
 - **Java and Kotlin**, Gradle and Maven, multi-module. Projects are read without building or running them.
@@ -30,7 +30,7 @@ Instead of a list of changed files, it shows which API goes through which servic
 - **Your own shortcuts**: import the keys you changed in IntelliJ or Eclipse from the settings menu.
 - **API calls** (optional): pick an API, send a request drafted from the code, and read the response. Turn it on under Extras in the settings.
 - **Agent runner**: set how many run at once and the rest wait. When a job ends, its processes are cleaned up, including detached daemons.
-- **Three layouts**: source, commands, split.
+- **Movable panels**: put the list, runs and debug panels on any side. Shortcuts switch between source only, commands only and both.
 
 ## What it does not do yet
 
@@ -151,9 +151,19 @@ beanlens-app ~/work/my-spring-project
 
 Icons on the left say what something is (controller, service, repository, query). Labels on the right say how it changed (added, changed, removed, affected). The ⓘ above the list explains them.
 
+![changes by folder](docs/images/split.png)
+
+The Changes tab groups by **Folders** or by **APIs**. By folder, each file lists its changed methods and queries, with the API that reaches them after the arrow. By API, the flow from controller to table shows where the changes are.
+
 ![files tab](docs/images/files.png)
 
-In the Files tab, folders alternate between yellow and blue by depth, and a line in the same color runs to the end of each folder.
+Folders alternate between yellow and blue by depth, and a line in the same color runs to the end of each folder.
+
+### Moving panels
+
+![moving a panel](docs/images/panels.png)
+
+Drag the six dots (⠿) at the head of the list, runs or debug panel, and the place it will land is painted. Drop at the edge of the window to take that whole side, or over another panel to sit beside, above or below it. Clicking the dots opens a menu with the same choices. Places and sizes are kept, and Settings → **Panel layout** brings back the default.
 
 ### Opening a project for the first time: importing IDE settings
 
@@ -202,6 +212,8 @@ Pick a run configuration at the top and press **Run** or **Debug**. Click left o
 | step over | F8 | F6 |
 | step into / out | F7 / shift-F8 | F5 / F7 |
 | format changed lines | ctrl-alt-L | ctrl-shift-F |
+
+The working folder is the one in the run configuration. If it does not exist, the module folder is used and the first lines of the terminal say so.
 
 The JDK is chosen in this order: the one your IDE uses for the project, the version in the build file, `JAVA_HOME`. The bottom line shows which one and why; click it to change.
 

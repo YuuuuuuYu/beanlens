@@ -174,13 +174,14 @@ impl Workspace {
         };
         let is_stopped = stopped.is_some();
         let context = self.key_context();
-        // 누를 수 있을 때는 이름까지 보인다.
+        // 누를 수 있을 때는 이름까지 보인다. 옆에 좁게 세워 두면 그림만으로도 벅차다.
+        let roomy = is_stopped && !self.is_tall(Pane::Debug);
         let step = |id: &'static str, name: &'static str, short: &'static str, tip: &str, action: &dyn Action| {
             Button::new(id)
                 .ghost()
                 .xsmall()
                 .icon(icon(name).when(is_stopped, |i| i.text_color(go)))
-                .when(is_stopped, |b| b.label(short))
+                .when(roomy, |b| b.label(short))
                 .disabled(!is_stopped)
                 .tooltip_with_action(tip.to_string(), action, Some(&context))
         };

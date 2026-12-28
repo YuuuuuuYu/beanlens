@@ -1,12 +1,11 @@
 초기 시험판입니다. Spring(Java/Kotlin) 코드의 변경을 파일이 아니라 API → 서비스 → 저장소 → 테이블 흐름으로 보여주고, IntelliJ·Eclipse 실행 구성을 가져와 실행하고 디버깅합니다.
 
-**0.4.0에서 달라진 것**
+**0.5.0에서 달라진 것**
 
-- **IDE 설정 가져오기**: IntelliJ나 Eclipse로 연 적이 있는 프로젝트면 자바, 실행 구성, Gradle·Maven 설정, 인코딩, 단축키를 보여 주고 고른 것만 적용합니다.
-- **자바를 못 찾던 경우를 고쳤습니다.** Eclipse에 등록된 JRE, `C:\dev`나 `D:\`처럼 직접 풀어 둔 JDK, 변수나 다른 파일에 적힌 자바 버전까지 찾습니다. 무엇을 왜 골랐는지 아래쪽 줄에 나옵니다.
-- **git**: 커밋·파일·폴더·메서드의 히스토리, 커밋과 브랜치 비교(나란히 보기), 줄마다 마지막 커밋, 골라서 커밋, 올리기와 받기, 브랜치 전환, stash
-- 파일 탭의 폴더를 깊이의 홀짝에 따라 다른 색으로 보여줍니다.
-- EUC-KR(MS949) 소스를 읽고, 고쳐도 같은 인코딩으로 저장합니다.
+- **`java.exe`를 시작하지 못한다며 실행이 실패하던 것을 고쳤습니다.** IDE에 적힌 작업 폴더를 `file://`이나 상대 경로까지 알아듣고, 그 폴더가 없으면 모듈 폴더에서 실행합니다.
+- Gradle이 숨기는 실패 까닭(없는 폴더, 보안 프로그램의 차단, 메모리 부족 등)을 찾아 보여줍니다.
+- **패널 옮기기**: 목록, 실행, 디버그 패널 머리의 점 여섯 개를 끌어 왼쪽, 오른쪽, 위, 아래 어디로든 옮깁니다. 자리와 크기는 다음에 열어도 그대로입니다.
+- **변경 탭을 폴더별로** 봅니다. 파일 아래에 바뀐 메서드와 쿼리, 그것에 닿는 API가 나옵니다. 이전처럼 API별로도 볼 수 있습니다.
 
 **설치** (경고 창을 거치지 않습니다)
 
@@ -35,13 +34,12 @@ Linux는 64비트 x86, glibc 2.35 이상(Ubuntu 22.04부터)과 Vulkan 드라이
 
 Early preview. Review Spring (Java/Kotlin) changes as API → service → repository → table flows instead of file lists, and run and debug with your IntelliJ or Eclipse run configurations.
 
-**New in 0.4.0**
+**New in 0.5.0**
 
-- **Imports IDE settings**: if the project was used in IntelliJ or Eclipse, it lists the Java, run configurations, Gradle and Maven settings, encoding and shortcuts found there, and applies only what you pick.
-- **Finds Java where it was missed before**: JREs registered in Eclipse, JDKs unpacked into folders such as `C:\dev` or `D:\`, and versions written as variables or in other files. The bottom line shows which one is used and why.
-- **Git**: history of commits, files, folders and methods, comparing commits and branches (side by side), the last commit of each line, committing selected files, push and pull, switching branches, stash.
-- Folders in the Files tab alternate colors by depth.
-- Reads EUC-KR (MS949) sources and saves them back in the same encoding.
+- **Fixed runs failing because `java.exe` could not be started.** Working folders written as `file://` or relative paths in the IDE now work, and a missing one falls back to the module folder.
+- Shows the reason Gradle hides when Java does not start: a missing folder, security software, not enough memory.
+- **Movable panels**: drag the six dots on the list, runs or debug panel to any side. Places and sizes are kept.
+- **Changes by folder**: each changed file lists its changed methods and queries and the APIs that reach them. Grouping by API is still there.
 
 **Install** (without warning prompts)
 

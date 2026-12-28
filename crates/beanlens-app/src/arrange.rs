@@ -4,12 +4,19 @@ use super::*;
 use gpui_kit::component::menu::PopupMenu;
 use look::icon;
 use std::cell::Cell;
+use std::time::Instant;
 
 /// 화면에 그려진 자리. 창 왼쪽 위에서 센다
 #[derive(Clone, Default)]
 pub(super) struct Spots {
     body: Rc<Cell<Bounds<Pixels>>>,
     panes: Rc<RefCell<HashMap<Pane, Bounds<Pixels>>>>,
+}
+
+pub(super) struct GripMenu {
+    pane: Pane,
+    menu: Entity<PopupMenu>,
+    _closed: Subscription,
 }
 
 /// 끌고 있는 패널
@@ -114,6 +121,11 @@ impl Workspace {
         v
     }
 
+    #[cfg(test)]
+    pub(super) fn spot(&self, p: Pane) -> Option<Bounds<Pixels>> {
+        self.spots.panes.borrow().get(&p).copied()
+    }
+
     /// 옆으로 넓은 자리인가. 위나 아래에 두면 그렇다
     pub(super) fn is_wide(&self, p: Pane) -> bool {
         self.spots.panes.borrow().get(&p).is_some_and(|b| b.size.width > b.size.height * 1.5)
@@ -166,6 +178,11 @@ impl Workspace {
         let loose = inside.iter().position(|(_, v)| v.contains(&Pane::Source)).unwrap_or(inside.len().checked_sub(1)?);
         // 모양이 바뀌면 이름도 바뀌어, 앞 배치의 크기를 물려받지 않는다.
         let id = format!("split-{path:?}-{axis:?}-{inside:?}");
+        let size_of = |i: usize| parts[i].size.unwrap_or_else(|| parts[i].what.first_size(axis, room));
+        // 막 옮겨 크기를 맞추지 않은 패널이 있으면, 소스가 너무 좁아지지 않게 모두 조금씩 줄인다.
+        let sized = inside.iter().enumerate().filter(|(n, _)| *n != loose).map(|(_, (i, _))| *i);
+        let (total, new) = sized.fold((0., false), |(t, new), i| (t + size_of(i), new || parts[i].size.is_none()));
+        let squeeze = if new && total > room * 0.65 { room * 0.65 / total } else { 1. };
         let mut group = if axis == Axis::Horizontal { h_resizable(id) } else { v_resizable(id) };
         for (n, (i, _)) in inside.iter().enumerate() {
             let part = &parts[*i];
@@ -173,8 +190,7 @@ impl Workspace {
             let child = self.panes_in(&part.what, &below(*i), shown, window, cx)?;
             let mut panel = resizable_panel().size_range(px(least)..Pixels::MAX).child(child);
             if n != loose {
-                let size = part.size.unwrap_or_else(|| part.what.first_size(axis, room));
-                panel = panel.size(px(size.min(room * 0.6).max(least)));
+                panel = panel.size(px((size_of(*i) * squeeze).min(room * 0.6).max(least)));
             }
             group = group.child(panel);
         }
@@ -254,8 +270,24 @@ impl Workspace {
             });
             cx.new(|_| Held { name: name(l, p).into(), picture: picture(p) })
         });
-        grip.dropdown_menu(move |menu, _, cx| {
-            let now = view.read(cx).settings.panes.edge_of(p);
+        let open = self.grip_menu.as_ref().filter(|m| m.pane == p).map(|m| m.menu.clone());
+        div()
+            .flex_none()
+            .child(grip.selected(open.is_some()).on_click(cx.listener(move |t, _, w, cx| t.open_grip_menu(p, w, cx))))
+            .children(open.map(|m| {
+                let at = anchored().snap_to_window_with_margin(px(8.)).child(div().pt_1().occlude().child(m));
+                deferred(at).with_priority(1)
+            }))
+    }
+
+    /// 자리를 고르는 메뉴. 부품의 드롭다운은 누르는 순간 열려서 끌기와 겹치므로, 눌렀다 뗐을 때 직접 연다.
+    fn open_grip_menu(&mut self, p: Pane, window: &mut Window, cx: &mut Context<Self>) {
+        // 열린 메뉴 밖을 눌러 닫은 것이 바로 이 손잡이였다.
+        if self.grip_closed.is_some_and(|t| t.elapsed() < Duration::from_millis(300)) {
+            return;
+        }
+        let (l, view, now) = (self.lang, cx.entity(), self.settings.panes.edge_of(p));
+        let menu = PopupMenu::build(window, cx, |menu, _, _| {
             let mut menu = menu.label(match l {
                 Lang::Ko => format!("{} 패널을 화면의", name(l, p)),
                 Lang::En => format!("Move {} to the", name(l, p)),
@@ -281,7 +313,15 @@ impl Workspace {
                     .icon(icon("undo-2"))
                     .on_click(move |_, _, cx| view.update(cx, |t, cx| t.place(Place::default(), cx))),
             )
-        })
+        });
+        menu.focus_handle(cx).focus(window, cx);
+        let closed = cx.subscribe(&menu, |t, _, _: &DismissEvent, cx| {
+            t.grip_menu = None;
+            t.grip_closed = Some(Instant::now());
+            cx.notify();
+        });
+        self.grip_menu = Some(GripMenu { pane: p, menu, _closed: closed });
+        cx.notify();
     }
 
     /// 끄는 동안 놓을 자리를 칠해 보여준다.

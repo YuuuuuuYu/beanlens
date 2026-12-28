@@ -438,7 +438,7 @@ impl Workspace {
                                 .when_some(changed.filter(|n| *t == NavTab::Changes && *n > 0), |d, n| {
                                     d.suffix(div().pr_2().child(look::chip(n.to_string(), Tone::Orange, cx)))
                                 })
-                                .flex_1()
+                                .flex_auto()
                         }))
                         .on_click(cx.listener(|t, i: &usize, w, cx| {
                             t.set_tab([NavTab::Changes, NavTab::Structure, NavTab::Files, NavTab::History][*i], w, cx)

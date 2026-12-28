@@ -246,6 +246,8 @@ pub struct Workspace {
     spots: arrange::Spots,
     /// 끌고 있는 패널과, 지금 놓으면 갈 곳
     moving: Option<(Pane, Option<Landing>)>,
+    grip_menu: Option<arrange::GripMenu>,
+    grip_closed: Option<std::time::Instant>,
     /// 실행할 때 쓸 자바와, 고른 까닭
     java: Option<Java>,
     window: AnyWindowHandle,
@@ -451,6 +453,8 @@ impl Workspace {
             sheet: None,
             spots: Default::default(),
             moving: None,
+            grip_menu: None,
+            grip_closed: None,
             java: None,
             window: window.window_handle(),
             keys: settings.keys.unwrap_or_default(),
@@ -1795,6 +1799,45 @@ mod tests {
         cx.simulate_input("주문 order");
         assert_eq!(w.read_with(cx, |w, cx| w.filter.read(cx).value().to_string()), "주문 order");
         w.update(cx, |w, _| w.sup.shutdown());
+    }
+
+    #[gpui_kit::test]
+    fn panels_go_where_they_are_put(cx: &mut TestAppContext) {
+        use crate::panes::{Beside, Pane, Place, Side};
+        let (w, cx) = open(cx);
+        let at = |cx: &mut VisualTestContext, p: Pane| {
+            cx.run_until_parked();
+            w.read_with(cx, |w, _| w.spot(p)).unwrap_or_else(|| panic!("{p:?}가 보이지 않는다"))
+        };
+        let put = |cx: &mut VisualTestContext, p, beside, side| {
+            w.update(cx, |w, cx| w.move_pane(p, beside, side, cx));
+        };
+        let (list, source, runs) = (at(cx, Pane::List), at(cx, Pane::Source), at(cx, Pane::Commands));
+        assert!(list.right() <= source.left() && source.right() <= runs.left(), "{list:?} {source:?} {runs:?}");
+
+        put(cx, Pane::Commands, Beside::Edge, Side::Bottom);
+        let (list, source, runs) = (at(cx, Pane::List), at(cx, Pane::Source), at(cx, Pane::Commands));
+        assert!(runs.top() >= list.bottom() && runs.left() == list.left() && runs.right() == source.right());
+
+        put(cx, Pane::Commands, Beside::Pane(Pane::Source), Side::Bottom);
+        let (list, source, runs) = (at(cx, Pane::List), at(cx, Pane::Source), at(cx, Pane::Commands));
+        assert!(runs.top() >= source.bottom() && runs.left() == source.left() && list.bottom() == runs.bottom());
+
+        put(cx, Pane::List, Beside::Edge, Side::Right);
+        assert!(at(cx, Pane::List).left() >= at(cx, Pane::Source).right());
+        put(cx, Pane::List, Beside::Edge, Side::Top);
+        assert!(at(cx, Pane::List).bottom() <= at(cx, Pane::Source).top());
+
+        // 한쪽만 보일 때도 배치는 남는다.
+        let before = w.read_with(cx, |w, _| w.settings.panes.clone());
+        cx.update(|window, cx| w.update(cx, |w, cx| w.set_layout(Layout::Command, window, cx)));
+        at(cx, Pane::Commands);
+        assert!(w.read_with(cx, |w, _| w.spot(Pane::List)).is_none());
+        cx.update(|window, cx| w.update(cx, |w, cx| w.set_layout(Layout::Split, window, cx)));
+        at(cx, Pane::List);
+        w.read_with(cx, |w, _| {
+            assert!(w.settings.panes.same_shape(&before) && !w.settings.panes.same_shape(&Place::default()))
+        });
     }
 
     #[gpui_kit::test]

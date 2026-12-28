@@ -193,12 +193,21 @@ impl Place {
         if beside == Beside::Pane(p) {
             return;
         }
+        // 왼쪽에서 오른쪽으로처럼 같은 방향으로 옮기면 맞춰 둔 크기를 그대로 쓴다.
+        let size = self.size_of(p).filter(|(axis, _)| *axis == side.axis()).map(|(_, s)| s);
+        let new = Part { what: Place::Pane(p), size };
         let Some(mut rest) = without(std::mem::take(self), p) else { return };
         match beside {
-            Beside::Edge => rest = Place::new(side.axis(), order(side, p.into(), rest.into())),
-            Beside::Pane(at) => insert(&mut rest, p, at, side),
+            Beside::Edge => rest = Place::new(side.axis(), order(side, new, rest.into())),
+            Beside::Pane(at) => insert(&mut rest, new, at, side),
         }
         *self = tidy(rest);
+    }
+
+    fn size_of(&self, p: Pane) -> Option<(Axis, f32)> {
+        let (axis, v) = self.split()?;
+        let x = v.iter().find(|x| x.what.has(p))?;
+        if x.what == Place::Pane(p) { Some((axis, x.size?)) } else { x.what.size_of(p) }
     }
 
     /// 나눈 칸의 크기를 적어 둔다. `path`는 위에서부터 몇 번째 칸인지다.
@@ -225,13 +234,13 @@ fn without(at: Place, p: Pane) -> Option<Place> {
     (!v.is_empty()).then(|| Place::new(axis, v))
 }
 
-fn insert(place: &mut Place, p: Pane, at: Pane, side: Side) {
+fn insert(place: &mut Place, new: Part, at: Pane, side: Side) {
     if *place == Place::Pane(at) {
-        *place = Place::new(side.axis(), order(side, p.into(), at.into()));
+        *place = Place::new(side.axis(), order(side, new, at.into()));
         return;
     }
     if let Some(x) = place.parts_mut().iter_mut().find(|x| x.what.has(at)) {
-        insert(&mut x.what, p, at, side);
+        insert(&mut x.what, new, at, side);
     }
 }
 
@@ -365,6 +374,10 @@ mod tests {
         assert!(x.same_shape(&Place::default()) && !x.same_shape(&Place::mirrored()));
         x.put(Commands, Beside::Edge, Side::Left);
         assert_eq!(x.split().unwrap().1[1].size, Some(300.), "옮기지 않은 패널의 크기는 그대로다: {s}");
+        x.put(List, Beside::Edge, Side::Right);
+        assert_eq!(x.split().unwrap().1[2].size, Some(300.), "같은 방향이면 옮긴 패널의 크기도 그대로다");
+        x.put(List, Beside::Edge, Side::Top);
+        assert_eq!(x.split().unwrap().1[0].size, None);
         let twice = Place::Row(vec![List.into(), List.into(), Source.into(), Debug.into()]);
         assert_eq!(twice.checked(), Place::default());
         assert_eq!(Place::Pane(Source).checked(), Place::default());

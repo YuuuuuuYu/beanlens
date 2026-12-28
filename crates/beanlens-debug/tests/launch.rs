@@ -73,8 +73,14 @@ fn run(l: &Launch) -> String {
     let mut sup = Supervisor::new(Limits::default(), Arc::new(move |_, b| o.lock().unwrap().extend_from_slice(b)));
     let id = sup.submit(spec(l));
     let t = Instant::now();
+    let mut answered = false;
     while !matches!(sup.jobs().iter().find(|j| j.id == id).unwrap().state, JobState::Done(_)) {
         sup.tick();
+        // Windows의 터미널은 커서가 어디 있는지 묻고 답을 기다린다. 화면에서는 터미널 부품이 답한다.
+        if !answered && out.lock().unwrap().windows(4).any(|w| w == b"\x1b[6n") {
+            sup.write(id, b"\x1b[1;1R");
+            answered = true;
+        }
         let text = || String::from_utf8_lossy(&out.lock().unwrap()).into_owned();
         assert!(t.elapsed() < Duration::from_secs(300), "{}", text());
         std::thread::sleep(Duration::from_millis(50));
