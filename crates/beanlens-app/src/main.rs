@@ -26,6 +26,13 @@ Without a directory, the current one is opened if it holds a Gradle or Maven pro
 Language: BEANLENS_LANG=ko or en
 ";
 
+/// Windows와 macOS는 실행 파일과 묶음에 든 아이콘을 쓴다.
+#[cfg(target_os = "linux")]
+fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
+    let png = include_bytes!("../../../packaging/icon/beanlens.png");
+    Some(std::sync::Arc::new(image::load_from_memory(png).ok()?.into_rgba8()))
+}
+
 fn main() {
     // 스레드를 만들기 전에 환경을 고친다.
     #[cfg(unix)]
@@ -61,6 +68,8 @@ fn main() {
             window_bounds: Some(WindowBounds::centered(None, size(px(1440.), px(900.)), cx)),
             window_min_size: Some(size(px(760.), px(480.))),
             app_id: Some("beanlens".into()),
+            #[cfg(target_os = "linux")]
+            icon: window_icon(),
             ..TitleBar::window_options()
         };
         open_window(options, cx, move |window, cx| {

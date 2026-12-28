@@ -5,7 +5,7 @@ on:
   push:
     tags: ["v*"]
     branches: ["feat/**"]
-    paths: [".github/workflows/release.yml", "packaging/**"]
+    paths: [".github/workflows/release.yml", "packaging/**", "install.*"]
 
 permissions:
   contents: read
@@ -59,7 +59,7 @@ jobs:
               mkdir -p "$app/MacOS" "$app/Resources"
               cp "$bin/beanlens-app" "$bin/beanlens" "$app/MacOS/"
               sed "s/@VERSION@/$version/g" packaging/macos/Info.plist > "$app/Info.plist"
-              cp LICENSE THIRD-PARTY-LICENSES.txt "$app/Resources/"
+              cp LICENSE THIRD-PARTY-LICENSES.txt packaging/icon/beanlens.icns "$app/Resources/"
               # 서명 없는 묶음은 "손상됨"으로 막힌다. 임시(ad-hoc) 서명을 한다.
               codesign --force --sign - "$app/MacOS/beanlens"
               codesign --force --sign - stage/beanlens.app
@@ -77,7 +77,7 @@ jobs:
               ;;
             Linux)
               mkdir "stage/$name"
-              cp "$bin/beanlens-app" "$bin/beanlens" LICENSE THIRD-PARTY-LICENSES.txt "stage/$name/"
+              cp "$bin/beanlens-app" "$bin/beanlens" LICENSE THIRD-PARTY-LICENSES.txt packaging/icon/beanlens.png "stage/$name/"
               tar -C stage -czf "dist/$name.tar.gz" "$name"
               ;;
           esac
@@ -117,6 +117,45 @@ jobs:
             cat app.log; echo "app exited early with $code"; exit 1
           fi
 
+      # 제목 줄의 단추가 Windows에서만 눌리지 않은 적이 있다. 진짜 마우스로 눌러 확인한다.
+      - name: Click test
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: packaging/windows/click-test.ps1 -App (Get-ChildItem smoke -Recurse -Filter beanlens-app.exe | Select-Object -First 1).FullName
+
+      # 설치 스크립트로 깔고, 다시 깔고(갱신), Windows에서는 지우기까지 해 본다.
+      - name: Install script
+        if: ${{ !matrix.foreign && runner.os != 'Windows' }}
+        env:
+          BEANLENS_NO_LAUNCH: 1
+        run: |
+          set -euo pipefail
+          export BEANLENS_FILE=$(ls "$PWD"/dist/*.dmg "$PWD"/dist/*.tar.gz 2>/dev/null | head -1)
+          sh install.sh && sh install.sh
+          case "${{ runner.os }}" in
+            macOS) bin=$(ls -d /Applications/beanlens.app ~/Applications/beanlens.app 2>/dev/null | head -1)/Contents/MacOS ;;
+            Linux) bin=~/.local/bin; test -f ~/.local/share/applications/beanlens.desktop ;;
+          esac
+          "$bin/beanlens" --version
+      - name: Install script (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          BEANLENS_NO_LAUNCH: 1
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:BEANLENS_ZIP = (Get-ChildItem dist/*.zip).FullName
+          Get-Content -Raw install.ps1 | Invoke-Expression
+          Get-Content -Raw install.ps1 | Invoke-Expression
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\beanlens'
+          $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'beanlens.lnk'
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\beanlens'
+          if (-not (Test-Path $menu)) { throw 'no shortcut' }
+          & (Join-Path $dir 'beanlens.exe') --version
+          Get-ItemProperty $key | Format-List DisplayName, DisplayVersion, UninstallString
+          powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $dir 'uninstall.ps1')
+          foreach ($p in $dir, $menu, $key) { if (Test-Path $p) { throw "left behind: $p" } }
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
@@ -154,6 +193,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ github.ref_name }}
@@ -163,6 +204,11 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      # 이 저장소의 이 커밋으로 만든 파일이라는 증명을 남긴다: gh attestation verify <파일> -R <저장소>
+      - uses: actions/attest-build-provenance@v3
+        continue-on-error: true
+        with:
+          subject-path: dist/beanlens-*
       - name: Publish prerelease
         run: |
           set -euo pipefail

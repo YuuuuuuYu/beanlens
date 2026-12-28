@@ -6,6 +6,7 @@
   <key>CFBundleDisplayName</key><string>beanlens</string>
   <key>CFBundleIdentifier</key><string>io.github.yuuuuuuyu.beanlens</string>
   <key>CFBundleExecutable</key><string>beanlens-app</string>
+  <key>CFBundleIconFile</key><string>beanlens</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>@VERSION@</string>
   <key>CFBundleShortVersionString</key><string>@VERSION@</string>

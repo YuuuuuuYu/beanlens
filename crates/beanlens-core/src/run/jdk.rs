@@ -95,8 +95,10 @@ impl Machine {
         }
         m.installed = installed();
         for j in m.named.values().chain(&m.current) {
-            if !m.installed.iter().any(|x| x.home == j.home) {
-                m.installed.push(j.clone());
+            match m.installed.iter_mut().find(|x| real(&x.home) == real(&j.home)) {
+                // 같은 곳이면 지금 쓰는 이름으로 적는다.
+                Some(x) => x.home = j.home.clone(),
+                None => m.installed.push(j.clone()),
             }
         }
         m.installed.sort_by(|a, b| (a.major, &a.version, &a.home).cmp(&(b.major, &b.version, &b.home)));
@@ -174,7 +176,6 @@ fn installed() -> Vec<Jdk> {
                 .or_else(|| dirs(&d).iter().find_map(|x| Jdk::at(x).or_else(|| Jdk::at(&x.join("Contents/Home")))));
         if let Some(j) = found {
             // 같은 곳을 가리키는 바로 가기는 한 번만 센다.
-            let real = |h: &Path| std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf());
             let here = real(&j.home);
             if !out.iter().any(|x| real(&x.home) == here) {
                 out.push(j);
@@ -182,6 +183,10 @@ fn installed() -> Vec<Jdk> {
         }
     }
     out
+}
+
+fn real(h: &Path) -> PathBuf {
+    std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf())
 }
 
 fn dirs(d: &Path) -> Vec<PathBuf> {

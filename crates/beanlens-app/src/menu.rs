@@ -66,7 +66,7 @@ impl Workspace {
     }
 
     /// 메서드 본문의 첫 줄에 중단점을 건다. 이미 있으면 그대로 둔다.
-    fn stop_at(&mut self, g: &Goto, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn stop_at(&mut self, g: &Goto, window: &mut Window, cx: &mut Context<Self>) {
         self.open_file(g, window, cx);
         let n = self.bps.len();
         // 애너테이션과 선언을 지나 처음으로 멈출 수 있는 줄
@@ -208,27 +208,25 @@ pub(super) fn row_menu(
                 ));
             }
         }
-        if row.kind == Kind::Entry && !g.removed {
-            if row.mark == Mark::Entry(EntryKind::Http) {
-                let (at, r) = (g.clone(), row.clone());
-                menu = menu
-                    .item(item(
-                        view,
-                        "send",
-                        l.pick("요청 보내기", "Send a request"),
-                        Rc::new(move |t, w, cx| {
-                            // 처음 쓰면 이 기능을 켠다.
-                            if !t.settings.api_call {
-                                t.settings.api_call = true;
-                                t.settings.save();
-                            }
-                            t.open_file(&at, w, cx);
-                            t.title = Some(r.clone());
-                            t.open_request(w, cx);
-                        }),
-                    ))
-                    .item(item(view, "copy", l.pick("주소 복사", "Copy URL path"), copy(row.label.to_string())));
-            }
+        if row.kind == Kind::Entry && !g.removed && row.mark == Mark::Entry(EntryKind::Http) {
+            let (at, r) = (g.clone(), row.clone());
+            menu = menu
+                .item(item(
+                    view,
+                    "send",
+                    l.pick("요청 보내기", "Send a request"),
+                    Rc::new(move |t, w, cx| {
+                        // 처음 쓰면 이 기능을 켠다.
+                        if !t.settings.api_call {
+                            t.settings.api_call = true;
+                            t.settings.save();
+                        }
+                        t.open_file(&at, w, cx);
+                        t.title = Some(r.clone());
+                        t.open_request(w, cx);
+                    }),
+                ))
+                .item(item(view, "copy", l.pick("주소 복사", "Copy URL path"), copy(row.label.to_string())));
         }
         if matches!(row.kind, Kind::Entry | Kind::Method) && !g.removed && debug::source_lang(&g.path).is_some() {
             let at = g.clone();
@@ -250,15 +248,9 @@ pub(super) fn row_menu(
         menu = file_items(view, menu, &g.path, line, cx);
     } else if let Some(d) = id.strip_prefix("dir:") {
         menu = file_items(view, menu, d.trim_end_matches('/'), None, cx);
-    } else if row.mark == Mark::Table {
-        if row.kind != Kind::Section {
-            menu = menu.item(item(
-                view,
-                "copy",
-                l.pick("테이블 이름 복사", "Copy table name"),
-                copy(row.label.to_string()),
-            ));
-        }
+    } else if row.mark == Mark::Table && row.kind != Kind::Section {
+        menu =
+            menu.item(item(view, "copy", l.pick("테이블 이름 복사", "Copy table name"), copy(row.label.to_string())));
     }
     if matches!(row.kind, Kind::Section | Kind::Dir) && !tree.children.is_empty() {
         let mut ids = vec![];

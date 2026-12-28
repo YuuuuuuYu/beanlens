@@ -48,7 +48,6 @@ const OWN: &[(&str, &[u8])] = own![
     "layers",
     "link-2-off",
     "list-tree",
-    "logo",
     "mail",
     "package",
     "panel-left",
@@ -75,8 +74,14 @@ const OWN: &[(&str, &[u8])] = own![
     "zap"
 ];
 
+/// 색이 있는 로고
+pub const LOGO: &str = "beanlens/app-icon.svg";
+
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == LOGO {
+            return Ok(Some(Cow::Borrowed(include_bytes!("../../../packaging/icon/beanlens.svg"))));
+        }
         match OWN.iter().find(|(n, _)| *n == path) {
             Some((_, b)) => Ok(Some(Cow::Borrowed(b))),
             None => gpui_kit::assets::Assets.load(path),

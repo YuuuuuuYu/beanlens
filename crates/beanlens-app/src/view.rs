@@ -108,7 +108,7 @@ impl Workspace {
         ];
         let at = layouts.iter().position(|(x, ..)| *x == self.settings.layout).unwrap_or(2);
         let view = cx.entity();
-        let logo = svg().path("beanlens/logo.svg").size(px(16.)).flex_none().text_color(cx.theme().primary);
+        let logo = img(crate::assets::LOGO).size(px(18.)).flex_none();
         let project = Button::new("project")
             .ghost()
             .small()
@@ -312,7 +312,7 @@ impl Workspace {
             .items_center()
             .justify_center()
             .gap_4()
-            .child(svg().path("beanlens/logo.svg").size(px(72.)).text_color(cx.theme().primary))
+            .child(img(crate::assets::LOGO).size(px(88.)))
             .child(div().text_size(px(20.)).font_semibold().child("beanlens"))
             .child(
                 div().text_color(muted).child(

@@ -1555,6 +1555,8 @@ fn apply_look(look: Look, window: &mut Window, cx: &mut App) {
             c.list_active = rgb(0x243a32).into();
             c.list_active_border = rgb(0x5fb795).into();
             c.list_hover = rgb(0x222725).into();
+            c.tab_bar_segmented = rgb(0x202523).into();
+            c.tab_active = rgb(0x39413d).into();
         } else {
             c.background = rgb(0xffffff).into();
             c.foreground = rgb(0x1d2421).into();
@@ -1572,6 +1574,8 @@ fn apply_look(look: Look, window: &mut Window, cx: &mut App) {
             c.list_active = rgb(0xdcebe4).into();
             c.list_active_border = rgb(0x1f6b50).into();
             c.list_hover = rgb(0xebefed).into();
+            c.tab_bar_segmented = rgb(0xe6ebe8).into();
+            c.tab_active = rgb(0xffffff).into();
         }
         // 줄 번호 자리도 소스와 같은 바탕을 쓴다.
         let bg = t.colors.background;
@@ -1660,11 +1664,57 @@ mod tests {
     const SERVICE: &str = "src/main/java/com/shop/order/OrderServiceImpl.java";
 
     fn shop(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext) {
+        shop_in(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../beanlens-core/tests/fixtures/shop"), false, cx)
+    }
+
+    /// 고쳐도 되는 사본. git 저장소로 만들어 둔다.
+    struct Copy(std::path::PathBuf);
+
+    impl Copy {
+        fn new(name: &str) -> Self {
+            let to = std::env::temp_dir().join(format!("beanlens-app-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&to);
+            fn copy(a: &Path, b: &Path) {
+                std::fs::create_dir_all(b).unwrap();
+                for e in std::fs::read_dir(a).unwrap().flatten() {
+                    let (p, to) = (e.path(), b.join(e.file_name()));
+                    if p.is_dir() {
+                        copy(&p, &to);
+                    } else {
+                        std::fs::copy(&p, &to).unwrap();
+                    }
+                }
+            }
+            copy(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../beanlens-core/tests/fixtures/shop"), &to);
+            for a in [&["init", "-q"][..], &["add", "-A"], &["commit", "-qm", "init"]] {
+                let mut c = std::process::Command::new("git");
+                c.current_dir(&to).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]);
+                assert!(c.args(a).status().unwrap().success());
+            }
+            Self(to)
+        }
+
+        fn read(&self) -> String {
+            std::fs::read_to_string(self.0.join(SERVICE)).unwrap()
+        }
+    }
+
+    impl Drop for Copy {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn shop_in<'a>(
+        dir: &Path,
+        auto_save: bool,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
         let (w, cx) = open(cx);
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../beanlens-core/tests/fixtures/shop");
         cx.update(|window, cx| {
             w.update(cx, |w, cx| {
-                let root = beanlens_core::project::canonical(&dir).unwrap();
+                w.settings.auto_save = auto_save;
+                let root = beanlens_core::project::canonical(dir).unwrap();
                 w.model = Some(std::sync::Arc::new(crate::model::load(&root, "HEAD", None).unwrap()));
                 w.root = Some(root);
                 let g = super::Goto { path: SERVICE.into(), line: 1, end_line: 1, removed: false };
@@ -1673,6 +1723,131 @@ mod tests {
         });
         cx.run_until_parked();
         (w, cx)
+    }
+
+    fn put(w: &Entity<Workspace>, text: &str, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            w.update(cx, |w, cx| {
+                let a = w.active.unwrap();
+                // `set_value`는 사용자가 고친 것으로 치지 않는다.
+                w.codes[a].editor.update(cx, |e, cx| e.replace_all(text.to_string(), window, cx))
+            })
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn edits_are_saved_after_a_pause_but_never_over_someone_elses(cx: &mut TestAppContext) {
+        let dir = Copy::new("autosave");
+        let (w, cx) = shop_in(&dir.0, true, cx);
+        let first = dir.read();
+        let mine = format!("// 1\n{first}");
+        put(&w, &mine, cx);
+        assert_eq!(dir.read(), first, "고치는 중에는 쓰지 않는다");
+        cx.executor().advance_clock(super::SAVE_AFTER / 2);
+        let mine = format!("// 2\n{mine}");
+        put(&w, &mine, cx);
+        cx.executor().advance_clock(super::SAVE_AFTER * 2 / 3);
+        cx.run_until_parked();
+        assert_eq!(dir.read(), first, "계속 고치면 시간을 다시 센다");
+        cx.executor().advance_clock(super::SAVE_AFTER);
+        cx.run_until_parked();
+        assert_eq!(dir.read(), mine);
+        assert!(w.read_with(cx, |w, _| w.unsaved().is_empty()));
+
+        // 다른 파일로 옮기면 기다리지 않고 저장한다.
+        let mine = format!("// 3\n{mine}");
+        put(&w, &mine, cx);
+        let other = super::Goto {
+            path: "src/main/java/com/shop/order/Order.java".into(),
+            line: 1,
+            end_line: 1,
+            removed: false,
+        };
+        cx.update(|window, cx| w.update(cx, |w, cx| w.open_file(&other, window, cx)));
+        assert_eq!(dir.read(), mine);
+
+        // 그 사이 에이전트가 고쳤으면 덮어쓰지 않고 알린다.
+        let back = super::Goto { path: SERVICE.into(), ..other };
+        cx.update(|window, cx| w.update(cx, |w, cx| w.open_file(&back, window, cx)));
+        put(&w, &format!("// 4\n{mine}"), cx);
+        std::fs::write(dir.0.join(SERVICE), "agent").unwrap();
+        cx.executor().advance_clock(super::SAVE_AFTER * 2);
+        cx.run_until_parked();
+        assert_eq!(dir.read(), "agent");
+        assert!(w.read_with(cx, |w, _| w.codes[w.active.unwrap()].conflict));
+    }
+
+    #[gpui_kit::test]
+    fn turning_autosave_off_keeps_edits_in_the_editor(cx: &mut TestAppContext) {
+        let dir = Copy::new("manual");
+        let (w, cx) = shop_in(&dir.0, false, cx);
+        let first = dir.read();
+        put(&w, "x", cx);
+        cx.executor().advance_clock(super::SAVE_AFTER * 3);
+        cx.run_until_parked();
+        assert_eq!(dir.read(), first);
+        cx.update(|window, cx| w.update(cx, |w, cx| w.save(&super::Save, window, cx)));
+        assert_eq!(dir.read(), "x");
+    }
+
+    #[gpui_kit::test]
+    fn formatting_and_reverting_can_be_taken_back(cx: &mut TestAppContext) {
+        let dir = Copy::new("revert");
+        let (w, cx) = shop_in(&dir.0, true, cx);
+        let first = dir.read();
+        let line = first.lines().find(|l| l.contains("public Order create(")).unwrap();
+        let bad = first.replacen(line, &format!("  {line}"), 1);
+        put(&w, &bad, cx);
+        cx.update(|window, cx| {
+            w.update(cx, |w, cx| {
+                w.look_for_untidy(cx);
+                w.save(&super::Save, window, cx);
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(w.read_with(cx, |w, _| w.untidy), 1, "서식이 다른 줄이 있을 때만 단추가 나온다");
+        let value = |cx: &mut VisualTestContext| {
+            w.read_with(cx, |w, cx| w.codes[w.active.unwrap()].editor.read(cx).value().to_string())
+        };
+        cx.update(|window, cx| w.update(cx, |w, cx| w.tidy(false, window, cx)));
+        cx.run_until_parked();
+        assert_eq!((value(cx), w.read_with(cx, |w, _| w.untidy)), (first.clone(), 0));
+        cx.update(|window, cx| w.update(cx, |w, cx| w.undo_last(window, cx)));
+        cx.run_until_parked();
+        assert_eq!(value(cx), bad);
+
+        // 파일을 기준으로 되돌리고, 그것을 다시 물린다.
+        cx.update(|window, cx| {
+            w.update(cx, |w, cx| {
+                w.autosave(cx);
+                let root = w.root.clone().unwrap();
+                w.model = Some(std::sync::Arc::new(crate::model::load(&root, "HEAD", None).unwrap()));
+                w.revert_file(SERVICE.into(), window, cx);
+            })
+        });
+        assert_eq!(dir.read(), bad, "답하기 전에는 그대로다");
+        let answer = w.read_with(cx, |w, _| w.t("되돌리기", "Revert").to_string());
+        cx.simulate_prompt_answer(&answer);
+        cx.run_until_parked();
+        assert_eq!((dir.read(), value(cx)), (first.clone(), first.clone()));
+        cx.update(|window, cx| w.update(cx, |w, cx| w.undo_last(window, cx)));
+        cx.run_until_parked();
+        assert_eq!(dir.read(), bad);
+    }
+
+    #[gpui_kit::test]
+    fn stopping_at_a_method_keeps_an_existing_breakpoint(cx: &mut TestAppContext) {
+        let (w, cx) = shop(cx);
+        let text = w.read_with(cx, |w, cx| w.codes[0].editor.read(cx).value().to_string());
+        let line = line_of(&text, "public Order create(");
+        let g = super::Goto { path: SERVICE.into(), line: line - 1, end_line: line + 7, removed: false };
+        let lines =
+            |cx: &mut VisualTestContext| w.read_with(cx, |w, _| w.bps.iter().map(|b| b.line).collect::<Vec<_>>());
+        for _ in 0..2 {
+            cx.update(|window, cx| w.update(cx, |w, cx| w.stop_at(&g, window, cx)));
+            assert_eq!(lines(cx), [line + 1]);
+        }
     }
 
     fn line_of(text: &str, part: &str) -> u32 {

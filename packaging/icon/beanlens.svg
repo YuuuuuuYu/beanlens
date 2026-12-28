@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2f8f6d"/><stop offset="1" stop-color="#12473a"/></linearGradient>
+    <linearGradient id="glass" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f4fbf6"/><stop offset="1" stop-color="#cfe9db"/></linearGradient>
+    <linearGradient id="bean" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#c8793a"/><stop offset="1" stop-color="#8a4619"/></linearGradient>
+  </defs>
+  <rect x="64" y="64" width="896" height="896" rx="208" fill="url(#bg)"/>
+  <path d="M650 650 796 796" stroke="#f2c46d" stroke-width="104" stroke-linecap="round"/>
+  <circle cx="452" cy="452" r="258" fill="url(#glass)" stroke="#ffffff" stroke-width="52"/>
+  <g transform="rotate(38 452 452)">
+    <ellipse cx="452" cy="452" rx="118" ry="172" fill="url(#bean)"/>
+    <path d="M452 284C404 350 500 420 452 468 412 508 440 570 452 620" fill="none" stroke="#f7e3cc" stroke-width="26" stroke-linecap="round"/>
+  </g>
+  <path d="M286 420A176 176 0 0 1 372 300" fill="none" stroke="#ffffff" stroke-width="26" stroke-linecap="round" opacity=".85"/>
+</svg>
