@@ -61,7 +61,7 @@ irm https://raw.githubusercontent.com/YuuuuuuYu/beanlens/main/install.ps1 | iex
 curl -fsSL https://raw.githubusercontent.com/YuuuuuuYu/beanlens/main/install.sh | sh
 ```
 
-이렇게 설치하면 "Windows의 PC 보호" 같은 경고 창을 거치지 않습니다. 그 경고는 **브라우저로 받은** 파일에 붙는 표시 때문에 나오기 때문입니다. 대신 스크립트가 릴리스에 함께 올라간 SHA-256 값과 받은 파일을 견주고, 다르면 설치하지 않습니다. 무엇을 하는지 먼저 보고 싶으면 [install.ps1](install.ps1)과 [install.sh](install.sh)를 읽어 보세요. 지울 때는 Windows는 설정 → 앱, macOS는 앱을 휴지통으로 옮기면 됩니다.
+이렇게 설치하면 "Windows의 PC 보호" 같은 경고 창을 거치지 않습니다. 그 경고는 **브라우저로 받은** 파일에 붙는 표시 때문에 나오기 때문입니다. 대신 스크립트가 릴리스에 함께 올라간 SHA-256 값과 받은 파일을 견주고, 다르면 설치하지 않습니다. 무엇을 하는지 먼저 보고 싶으면 [install.ps1](install.ps1)과 [install.sh](install.sh)를 읽어 보세요. 지울 때는 Windows는 설정 → 앱, macOS는 앱을 휴지통으로 옮기면 됩니다. Linux는 [아래](#linux)를 보세요.
 
 ### 직접 받기
 
@@ -77,6 +77,41 @@ curl -fsSL https://raw.githubusercontent.com/YuuuuuuYu/beanlens/main/install.sh 
 macOS는 공증을 받지 않은 앱이라 처음 실행을 막습니다. 한 번 열어 본 뒤 시스템 설정 → 개인정보 보호 및 보안에서 **그래도 열기**를 누릅니다. Windows에서는 zip을 **풀기 전에** 우클릭 → 속성 → **차단 해제**를 켜면 경고가 나오지 않습니다. 이미 풀었으면 경고 창에서 **추가 정보 → 실행**을 한 번 누릅니다.
 
 명령줄 도구 `beanlens`는 zip과 tar.gz에 함께 있고, macOS에서는 `beanlens.app/Contents/MacOS/beanlens`에 있습니다.
+
+### Linux
+
+64비트 x86만 배포하고, **glibc 2.35 이상**이 필요합니다. Ubuntu 22.04, Debian 12, Fedora 36부터입니다. RHEL 9 계열(glibc 2.34)에서는 명령줄 도구만 실행되고 화면 프로그램은 실행되지 않습니다.
+
+화면 프로그램에는 xcb, xkbcommon, Wayland, EGL과 **Vulkan 드라이버**가 필요합니다. 데스크톱으로 설치한 배포판에는 대부분 들어 있습니다. Ubuntu와 Debian에서는 이렇게 설치합니다.
+
+```sh
+sudo apt install git curl libxcb1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libegl1 libvulkan1 mesa-vulkan-drivers
+```
+
+NVIDIA 전용 드라이버를 쓰면 Vulkan은 그 드라이버에 들어 있습니다. 그다음 위의 한 줄로 설치합니다.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/YuuuuuuYu/beanlens/main/install.sh | sh
+```
+
+| 무엇 | 어디 |
+|---|---|
+| 프로그램 | `~/.local/opt/beanlens` |
+| `beanlens`, `beanlens-app` 명령 | `~/.local/bin` |
+| 앱 메뉴 항목 | `~/.local/share/applications/beanlens.desktop` |
+| 설정 | `~/.config/beanlens` |
+
+`beanlens` 명령을 찾지 못하면 `~/.profile`에 `export PATH="$HOME/.local/bin:$PATH"`를 넣고 다시 로그인합니다. 창이 뜨지 않으면 터미널에서 `beanlens-app`을 실행해 나오는 메시지를 확인합니다.
+
+지울 때는 이렇게 합니다. 설정까지 지우려면 `~/.config/beanlens`도 지웁니다.
+
+```sh
+rm -rf ~/.local/opt/beanlens
+rm -f ~/.local/bin/beanlens ~/.local/bin/beanlens-app
+rm -f ~/.local/share/applications/beanlens.desktop ~/.local/share/icons/hicolor/256x256/apps/beanlens.png
+```
+
+화면은 Ubuntu의 가상 X11 화면에서 소프트웨어 렌더링으로 확인했고, 실제 GPU와 Wayland에서는 아직 확인하지 못했습니다.
 
 ### 소스에서 빌드
 

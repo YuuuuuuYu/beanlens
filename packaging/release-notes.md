@@ -10,9 +10,19 @@
 
 **설치** (경고 창을 거치지 않습니다)
 
+**Windows**
+
 ```powershell
 irm https://raw.githubusercontent.com/YuuuuuuYu/beanlens/main/install.ps1 | iex
 ```
+
+**macOS, Linux**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/YuuuuuuYu/beanlens/main/install.sh | sh
+```
+
+Linux는 64비트 x86, glibc 2.35 이상(Ubuntu 22.04부터)과 Vulkan 드라이버가 필요합니다.
 
 **알아 둘 것**
 
@@ -35,9 +45,19 @@ Early preview. Review Spring (Java/Kotlin) changes as API → service → reposi
 
 **Install** (without warning prompts)
 
+**Windows**
+
 ```powershell
 irm https://raw.githubusercontent.com/YuuuuuuYu/beanlens/main/install.ps1 | iex
 ```
+
+**macOS, Linux**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/YuuuuuuYu/beanlens/main/install.sh | sh
+```
+
+Linux needs 64-bit x86, glibc 2.35 or newer (Ubuntu 22.04 and later) and a Vulkan driver.
 
 **Good to know**
 

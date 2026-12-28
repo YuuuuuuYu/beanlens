@@ -61,7 +61,7 @@ irm https://raw.githubusercontent.com/YuuuuuuYu/beanlens/main/install.ps1 | iex
 curl -fsSL https://raw.githubusercontent.com/YuuuuuuYu/beanlens/main/install.sh | sh
 ```
 
-Installed this way, the app opens without a "Windows protected your PC" prompt, because that prompt comes from a mark that **browsers** put on downloads. The script instead compares the download with the SHA-256 list published in the release and stops if they differ. Read [install.ps1](install.ps1) and [install.sh](install.sh) first if you like. To remove it, use Settings → Apps on Windows, or move the app to the Trash on macOS.
+Installed this way, the app opens without a "Windows protected your PC" prompt, because that prompt comes from a mark that **browsers** put on downloads. The script instead compares the download with the SHA-256 list published in the release and stops if they differ. Read [install.ps1](install.ps1) and [install.sh](install.sh) first if you like. To remove it, use Settings → Apps on Windows, or move the app to the Trash on macOS. For Linux, see [below](#linux).
 
 ### Download it yourself
 
@@ -77,6 +77,41 @@ Get the file for your system from [Releases](https://github.com/YuuuuuuYu/beanle
 macOS blocks the first launch because the app is not notarized: open it once, then choose **Open Anyway** in System Settings → Privacy & Security. On Windows, right-click the zip **before unpacking it**, open Properties and tick **Unblock**, and no warning appears. If you already unpacked it, choose **More info → Run anyway** once.
 
 The command line tool `beanlens` is in the zip and tar.gz; on macOS it is at `beanlens.app/Contents/MacOS/beanlens`.
+
+### Linux
+
+64-bit x86 only, with **glibc 2.35 or newer**: Ubuntu 22.04, Debian 12, Fedora 36 or later. On RHEL 9 and its rebuilds (glibc 2.34) the command line tool runs but the desktop app does not.
+
+The app needs xcb, xkbcommon, Wayland, EGL and a **Vulkan driver**. Most desktop installs have them. On Ubuntu and Debian:
+
+```sh
+sudo apt install git curl libxcb1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libegl1 libvulkan1 mesa-vulkan-drivers
+```
+
+With the NVIDIA proprietary driver, Vulkan comes with that driver. Then install with the one line above:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/YuuuuuuYu/beanlens/main/install.sh | sh
+```
+
+| What | Where |
+|---|---|
+| the app | `~/.local/opt/beanlens` |
+| the `beanlens` and `beanlens-app` commands | `~/.local/bin` |
+| application menu entry | `~/.local/share/applications/beanlens.desktop` |
+| your settings | `~/.config/beanlens` |
+
+If the `beanlens` command is not found, add `export PATH="$HOME/.local/bin:$PATH"` to `~/.profile` and log in again. If the window does not open, run `beanlens-app` in a terminal to see the message.
+
+To remove it (delete `~/.config/beanlens` too if you do not want to keep your settings):
+
+```sh
+rm -rf ~/.local/opt/beanlens
+rm -f ~/.local/bin/beanlens ~/.local/bin/beanlens-app
+rm -f ~/.local/share/applications/beanlens.desktop ~/.local/share/icons/hicolor/256x256/apps/beanlens.png
+```
+
+The window has been checked on Ubuntu under a virtual X11 display with software rendering, not yet on a real GPU or under Wayland.
 
 ### Build from source
 
