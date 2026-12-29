@@ -1428,6 +1428,7 @@ fn render_row(l: Lang, ix: usize, depth: usize, folder: bool, open: bool, row: O
     let t = cx.theme();
     let item = ListItem::new(ix).h(ROW).py_0().px_1().text_size(px(13.));
     let Some(r) = row else { return item };
+    let item = item.accessibility_label(r.label.clone());
     let muted = t.muted_foreground;
     if r.kind == Kind::Section {
         let (picture, tone) = look::mark(r.mark).unwrap_or(("box", Tone::Gray));

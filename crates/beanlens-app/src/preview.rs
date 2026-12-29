@@ -714,7 +714,12 @@ impl Workspace {
         let scale = p.scale();
         let percent = if scale < 0.1 { format!("{:.1}%", scale * 100.) } else { format!("{:.0}%", scale * 100.) };
         let button = |id: &'static str, picture: &str, tip: &str| {
-            Button::new(id).ghost().xsmall().icon(icon(picture).size(px(13.))).tooltip(tip.to_string())
+            Button::new(id)
+                .accessibility_label(tip.to_string())
+                .ghost()
+                .xsmall()
+                .icon(icon(picture).size(px(13.)))
+                .tooltip(tip.to_string())
         };
         let act = |f: fn(&mut Picture)| {
             cx.listener(move |t: &mut Self, _: &ClickEvent, _, cx| {
@@ -861,9 +866,11 @@ impl Workspace {
         let n = c.marks.lines.borrow().len();
         let diff = l.pick("변경 비교", "Compare");
         let keys = self.key_context();
-        let choice = |id: &'static str, on: bool, picture: &str, tone: Tone| {
+        let choice = |id: &'static str, name: &'static str, on: bool, picture: &str, tone: Tone| {
             h_flex()
                 .id(id)
+                .role(Role::Button)
+                .aria_label(name)
                 .px_1p5()
                 .h(px(20.))
                 .gap_1()
@@ -885,7 +892,7 @@ impl Workspace {
                 .rounded(px(6.))
                 .bg(cx.theme().tab_bar_segmented)
                 .children(all.into_iter().map(|(v, picture, name)| {
-                    choice(picture, !c.show_diff && c.view == v, picture, Tone::Blue)
+                    choice(picture, name, !c.show_diff && c.view == v, picture, Tone::Blue)
                         .cursor_pointer()
                         .tooltip(move |w, cx| Tooltip::new(name).build(w, cx))
                         .on_click(cx.listener(move |t, _, _, cx| t.set_view(v, cx)))
@@ -893,7 +900,7 @@ impl Workspace {
                 // 바뀐 것이 없으면 비교할 것도 없다.
                 .when(n > 0 || c.show_diff, |d| {
                     d.child(
-                        choice("git-compare", c.show_diff, "git-compare", Tone::Orange)
+                        choice("git-compare", diff, c.show_diff, "git-compare", Tone::Orange)
                             .cursor_pointer()
                             .when(n > 0, |d| {
                                 d.child(

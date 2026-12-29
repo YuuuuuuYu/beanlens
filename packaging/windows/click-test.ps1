@@ -1,5 +1,5 @@
 # Uses the app with a real mouse, the way a person would: open a project that was used in
-# IntelliJ, apply its settings, press Run, and look at the history.
+# IntelliJ, apply its settings, press Run, look at a document and a picture, and at the history.
 # The project is a stand-in: its gradlew.bat only leaves a note about how it was called.
 param([Parameter(Mandatory)][string]$App)
 $ErrorActionPreference = 'Stop'
@@ -31,6 +31,11 @@ public class ShopApplication { public static void main(String[] a) {} }
 '@
 Set-Content (Join-Path $root '.idea\misc.xml') '<project version="4"><component name="ProjectRootManager" version="2" languageLevel="JDK_17" project-jdk-name="work jdk" project-jdk-type="JavaSDK" /></project>'
 Set-Content (Join-Path $root '.idea\gradle.xml') '<project version="4"><component name="GradleSettings"><option name="offlineMode" value="true" /></component></project>'
+Set-Content (Join-Path $root 'README.md') "# Shop`r`n`r`n![dot](dot.png)"
+Add-Type -AssemblyName System.Drawing
+$dot = New-Object Drawing.Bitmap 40, 20
+$dot.Save((Join-Path $root 'dot.png'), [Drawing.Imaging.ImageFormat]::Png)
+$dot.Dispose()
 $git = { git -C $root -c user.name=t -c user.email=t@t @args; if ($LASTEXITCODE) { throw "git $args" } }
 & $git init -q
 & $git add -A
@@ -91,7 +96,7 @@ function Click-Button([string]$name) {
     Start-Sleep -Milliseconds 800
 }
 try {
-    Click-Button 'Apply selected'
+    Click-Button 'Apply'
     $s = Get-Content -Raw $settings | ConvertFrom-Json
     if (@($s.jdk.PSObject.Properties.Value) -notcontains 'C:/dev/my jdk' -and @($s.jdk.PSObject.Properties.Value) -notcontains $jdk) { throw "the JDK was not kept: $($s.jdk | ConvertTo-Json)" }
 
@@ -124,12 +129,23 @@ try {
     $panes = (Get-Content -Raw $settings | ConvertFrom-Json).panes
     if (@($panes.column)[-1].what.pane -ne 'commands') { throw "the panel did not move from $x,$y to $tx,$ty in ${all}: $($panes | ConvertTo-Json -Depth 8 -Compress)" }
 
+    # Documents open as a preview, and the choice of view is kept.
+    Click-Button 'Files'
+    Click-Button 'README.md'
+    Click-Button 'Code and preview'
+    $view = (Get-Content -Raw $settings | ConvertFrom-Json).view
+    if ($view -ne 'split') { throw "the preview did not change to a split view: $view" }
+    # The zoom buttons are there only once the picture has been read.
+    Click-Button 'dot.png'
+    Click-Button 'Zoom in'
+    Find-Button '150%' | Out-Null
+
     Click-Button 'History'
     # ran.txt is new, so there is one file to commit.
     Click-Button 'Commit 1'
     Find-Button 'Commit' | Out-Null
     Find-Button 'Cancel' | Out-Null
-    Write-Host '::notice title=Click test::IntelliJ settings, Run, moving a panel, and the commit panel worked with a real mouse'
+    Write-Host '::notice title=Click test::IntelliJ settings, Run, moving a panel, previews, and the commit panel worked with a real mouse'
 } finally {
     Stop-Process $p -Force -ErrorAction SilentlyContinue
     Remove-Item (Join-Path $env:APPDATA 'JetBrains\IntelliJIdea2026.1') -Recurse -Force -ErrorAction SilentlyContinue
