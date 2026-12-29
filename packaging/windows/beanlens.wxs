@@ -10,7 +10,6 @@
     <Icon Id="beanlens.ico" SourceFile="$(Icon)" />
     <Property Id="ARPPRODUCTICON" Value="beanlens.ico" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/YuuuuuuYu/beanlens" />
-    <Property Id="ARPNOMODIFY" Value="1" />
     <!-- 설치 스크립트가 같은 폴더에 깐 파일도 덮어쓴다. -->
     <Property Id="REINSTALLMODE" Value="amus" />
     <!-- 갱신할 때 처음에 고른 폴더를 이어서 쓴다. -->
