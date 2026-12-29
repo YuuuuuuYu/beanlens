@@ -20,7 +20,7 @@ function Msiexec([string]$how, [string]$file) {
     }
 }
 function Entries {
-    @(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' |
+    @(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
         Where-Object { $_.DisplayName -eq 'beanlens' })
 }
 function Installed([string]$version, [bool]$byMsi = $true, [string]$at = $dir) {
