@@ -4,6 +4,13 @@ param([Parameter(Mandatory)][string]$Msi, [Parameter(Mandatory)][string]$Newer, 
 $ErrorActionPreference = 'Stop'
 trap { Write-Host "::error title=MSI test::$_%0A$($_.ScriptStackTrace -replace '\r?\n', '%0A')"; exit 1 }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class Win {
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr w, uint m, IntPtr a, IntPtr b);
+}
+'@
 $Msi, $Newer, $Zip = ($Msi, $Newer, $Zip | ForEach-Object { (Resolve-Path $_).Path })
 $env:BEANLENS_ZIP = $Zip
 $env:BEANLENS_NO_LAUNCH = 1
@@ -42,6 +49,12 @@ function Close-App { Get-Process beanlens-app -ErrorAction SilentlyContinue | St
 
 $version = (Get-Item (Get-ChildItem smoke -Recurse -Filter beanlens-app.exe | Select-Object -First 1).FullName).VersionInfo.ProductVersion
 Close-App
+# Bit 8 of the word count (property 15) says that no administrator rights are needed.
+$com = New-Object -ComObject WindowsInstaller.Installer
+$info = $com.GetType().InvokeMember('SummaryInformation', 'GetProperty', $null, $com, @($Msi, 0))
+$words = $info.GetType().InvokeMember('Property', 'GetProperty', $null, $info, @(15))
+if (-not ($words -band 8)) { throw "the installer asks for administrator rights (word count $words)" }
+[Runtime.InteropServices.Marshal]::FinalReleaseComObject($info) | Out-Null
 Invoke-Expression $script; Installed $version $false
 Msiexec /i $Msi; Installed $version                    # takes over from the script
 Msiexec /i $Msi; Installed $version                    # the same version again
@@ -67,7 +80,7 @@ function Press([string]$name) {
                 Where-Object { ($_.Current.Name -replace '&') -eq $name -and $_.Current.IsEnabled -and $_.Current.ClassName -eq 'Button' } | Select-Object -First 1
             if ($b) {
                 Write-Host "$name"
-                $b.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+                [Win]::PostMessage([IntPtr]$b.Current.NativeWindowHandle, 0xF5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null   # BM_CLICK
                 Start-Sleep 1
                 return
             }
