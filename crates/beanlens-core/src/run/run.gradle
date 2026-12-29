@@ -97,6 +97,21 @@ if (mainClassName && moduleDir) {
         }
     }
 }
+// 톰캣에 올릴 웹 애플리케이션을 펼쳐 놓는다.
+if (value('WAR') && moduleDir) {
+    def wanted = new File(moduleDir).canonicalFile
+    allprojects { p ->
+        if (p.projectDir.canonicalFile != wanted) return
+        p.afterEvaluate {
+            def war = p.tasks.findByName('war')
+            if (war == null) return
+            p.tasks.create('beanlensWar', Sync) { t ->
+                t.with(war)
+                t.into(new File(value('WAR')))
+            }
+        }
+    }
+}
 if (value('TEST_JVM')) {
     allprojects { p -> p.tasks.withType(Test).all { t -> t.jvmArgs list('TEST_JVM') } }
 }

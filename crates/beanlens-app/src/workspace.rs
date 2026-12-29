@@ -12,7 +12,7 @@ use beanlens_core::git;
 use beanlens_core::keymap::{self, Act, Preset};
 use beanlens_core::review::Status;
 use beanlens_core::run::why::{Why, not_started, why};
-use beanlens_core::run::{RunConfig, jdk};
+use beanlens_core::run::{RunConfig, RunKind, jdk, server};
 use beanlens_core::style;
 use beanlens_core::text::Lang;
 use beanlens_core::tidy::{self, Failed};
@@ -1270,6 +1270,7 @@ impl Workspace {
         // 화면을 먼저 만들어야 첫 출력을 놓치지 않는다. 출력은 이 함수가 끝난 뒤에야 전달된다.
         let id = self.sup.submit(JobSpec { rows: START.0, cols: START.1, ..spec });
         let term = cx.new(Terminal::new);
+        term.update(cx, |t, _| t.lang = self.lang);
         if let Some(t) = intro {
             // 설정 파일에서 온 글이라 터미널을 조종하는 문자를 뺀다.
             let clean: String = t.chars().filter(|c| *c == '\n' || !c.is_control()).collect();
@@ -1353,9 +1354,17 @@ impl Workspace {
     fn find_java(&mut self, cx: &mut Context<Self>) {
         let Some(m) = self.model.clone() else { return };
         let (c, picked) = (self.config().cloned(), self.picked_jdk().map(|p| p.to_path_buf()));
+        let saved = c.as_ref().and_then(|c| self.saved_server(&c.name)).cloned();
         let same = m.project.root.clone();
         let job = cx.background_executor().spawn(async move {
             let machine = jdk::Machine::read(Some(&m.project.root));
+            let c = c.map(|mut c| {
+                if matches!(c.kind, RunKind::Server(_)) {
+                    let found = server::installed(&m.project.root);
+                    server::resolve(&mut c, &m.project, saved.as_ref(), &found);
+                }
+                c
+            });
             let need = jdk::need(c.as_ref(), &m.project);
             Java { choice: jdk::choose(&need, &machine, picked.as_deref()), need }
         });
@@ -2388,6 +2397,55 @@ mod tests {
                 w.toggle_amend(window, cx);
                 let Some(super::Sheet::Commit(s)) = &w.sheet else { panic!() };
                 assert_eq!(s.message.read(cx).value().as_ref(), "");
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn server_settings_open_when_no_tomcat_is_known_and_keep_only_changes(cx: &mut TestAppContext) {
+        use beanlens_core::run::server::{App as Web, Server};
+        use beanlens_core::run::{Origin, RunConfig, RunConfigs, RunKind};
+        let (w, cx) = shop(cx);
+        let root = w.read_with(cx, |w, _| w.root.clone().unwrap());
+        cx.update(|window, cx| {
+            w.update(cx, |w, cx| {
+                let mut m = crate::model::load(&root, "HEAD", None, Default::default()).unwrap();
+                let app =
+                    Web { name: "web".into(), path: "/shop".into(), module: Some("".into()), ..Default::default() };
+                let kind = RunKind::Server(Server {
+                    port: Some(8080),
+                    vm: vec!["-Da=b c".into()],
+                    apps: vec![app],
+                    ..Default::default()
+                });
+                let c = RunConfig {
+                    name: "T".into(),
+                    origin: Origin::IntelliJ,
+                    kind,
+                    env: vec![],
+                    cwd: None,
+                    notes: vec![],
+                };
+                m.configs = RunConfigs { configs: vec![c], selected: None };
+                w.model = Some(std::sync::Arc::new(m));
+                w.open_server("T".into(), None, window, cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            w.update(cx, |w, cx| {
+                let Some(super::Sheet::Server(s)) = &w.sheet else { panic!("창이 떠야 한다") };
+                assert_eq!(s.vm.read(cx).value().as_ref(), "\"-Da=b c\"");
+                let (port, path) = (s.port.clone(), s.apps[0].1.clone());
+                assert_eq!(path.read(cx).value().as_ref(), "/shop");
+                port.update(cx, |p, cx| p.set_value("80a", window, cx));
+                w.save_server(false, window, cx);
+                assert!(w.sheet.is_some() && w.settings.servers.is_empty(), "틀린 포트는 저장하지 않는다");
+                port.update(cx, |p, cx| p.set_value("9090", window, cx));
+                w.save_server(false, window, cx);
+                assert!(w.sheet.is_none());
+                let s = &w.settings.servers[&root]["T"];
+                assert_eq!((s.port, s.paths.len(), s.vm.as_ref()), (Some(9090), 0, None), "바꾼 것만 남긴다");
             })
         });
     }

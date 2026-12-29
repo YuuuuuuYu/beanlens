@@ -80,6 +80,7 @@ const OWN: &[(&str, &[u8])] = own![
     "rows-2",
     "search",
     "send",
+    "server",
     "sparkles",
     "square",
     "step-into",

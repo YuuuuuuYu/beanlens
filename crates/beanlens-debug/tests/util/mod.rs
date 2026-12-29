@@ -42,6 +42,15 @@ pub fn spec(l: &Launch) -> JobSpec {
                 env: s.env.clone(),
                 classpath: s.classpath.clone(),
                 classpath_files: s.classpath_files.clone(),
+                fill: s
+                    .fill
+                    .iter()
+                    .map(|f| beanlens_run::Fill {
+                        file: f.file.clone(),
+                        token: f.token.clone(),
+                        target: f.target.clone(),
+                    })
+                    .collect(),
             })
             .collect(),
         rows: 40,

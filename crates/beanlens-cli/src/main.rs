@@ -197,7 +197,12 @@ fn runs(l: Lang, p: &Project, ix: &Index, out: &mut String) {
         out.push_str(l.pick("실행 구성을 찾지 못했습니다\n", "No run configurations found\n"));
     }
     let work = std::env::temp_dir().join("beanlens");
+    let servers = found.configs.iter().any(|c| matches!(c.kind, RunKind::Server(_)));
+    let tomcats = if servers { run::server::installed(&p.root) } else { vec![] };
     for c in &found.configs {
+        let mut c = c.clone();
+        run::server::resolve(&mut c, p, None, &tomcats);
+        let c = &c;
         let from = c.origin.label().unwrap_or(l.pick("소스에서 찾음", "found in source"));
         out.push_str(&format!("{}  ({from})\n", c.name));
         if let RunKind::Attach { host, port } = &c.kind {

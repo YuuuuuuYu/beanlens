@@ -156,7 +156,7 @@ fn like_jdk(n: &str) -> bool {
 
 /// Windows에서는 압축을 풀어 드라이브 바로 아래나 개발 도구 폴더에 두는 일이 많다.
 #[cfg(windows)]
-fn drives() -> Vec<PathBuf> {
+pub(super) fn drives() -> Vec<PathBuf> {
     let tools = [
         "dev",
         "devel",
@@ -178,6 +178,10 @@ fn drives() -> Vec<PathBuf> {
         "local",
         "opt",
         "bin",
+        "server",
+        "servers",
+        "was",
+        "apache",
         "java",
         "jdk",
         "eclipse",
@@ -234,7 +238,7 @@ fn registered() -> Vec<PathBuf> {
 }
 
 #[cfg(not(windows))]
-fn drives() -> Vec<PathBuf> {
+pub(super) fn drives() -> Vec<PathBuf> {
     vec![]
 }
 
@@ -530,11 +534,18 @@ pub fn need(c: Option<&RunConfig>, p: &Project) -> Need {
         RunKind::Test { select: TestSelect::Method { class, .. }, .. } => Some(class.as_str()),
         _ => None,
     });
+    let server = c.and_then(|c| if let RunKind::Server(s) = &c.kind { Some(s) } else { None });
+    let web = server.and_then(|s| s.apps.iter().find_map(|a| a.module.as_ref()));
     let dir = match class.and_then(|k| locate(p, k)) {
         Some(f) => p.dir_of(f.module),
+        None if web.is_some() => p.dir_of(web.map(String::as_str).unwrap_or("")),
         None => c.and_then(|c| c.cwd.clone()).filter(|d| d.is_dir()).unwrap_or_else(|| p.root.clone()),
     };
-    Need::of(p, &dir, Build::of(&dir).as_ref())
+    let mut n = Need::of(p, &dir, Build::of(&dir).as_ref());
+    if let Some(t) = server.and_then(|s| super::server::Tomcat::at(s.home.as_ref()?)) {
+        n.min = n.min.max(t.least_java());
+    }
+    n
 }
 
 /// 고른 까닭을 한마디로
@@ -551,7 +562,11 @@ pub fn reason(l: Lang, c: &Choice) -> String {
 
 /// 이름만 적힌 JDK를 IDE에 등록된 목록에서 찾아 넣는다.
 pub fn resolve_named(c: &mut RunConfig, m: &Machine) {
-    let RunKind::Main(x) = &mut c.kind else { return };
+    let java_home = match &mut c.kind {
+        RunKind::Main(x) => &mut x.java_home,
+        RunKind::Server(x) => &mut x.java_home,
+        _ => return,
+    };
     let same = |v: u32| m.current.iter().chain(m.installed.iter().rev()).find(|j| j.major == v);
     let find = |n: &RunNote| match n {
         // 이 이름으로 등록된 것이 없으면 이름에 든 버전으로 찾는다: `JavaSE-17`, `corretto-17`
@@ -560,16 +575,24 @@ pub fn resolve_named(c: &mut RunConfig, m: &Machine) {
     };
     if let Some((i, home)) = c.notes.iter().enumerate().find_map(|(i, n)| Some((i, find(n)?))) {
         c.notes.remove(i);
-        x.java_home = Some(home);
+        *java_home = Some(home);
     }
 }
 
 /// 고른 JDK를 모든 단계에 넣고, 무엇을 쓰는지 적는다.
 pub fn apply(l: &mut Launch, c: &Choice, lang: Lang) {
     let Some(j) = &c.jdk else { return };
+    let home = j.home.to_string_lossy().into_owned();
+    // 톰캣은 `JRE_HOME`을 먼저 본다. 이 컴퓨터에 다른 것이 정해져 있어도 고른 것을 쓰게 한다.
+    for s in l.steps.iter_mut().filter(|s| s.tool == Tool::Server && !s.fixed_java) {
+        s.env.extend([("JAVA_HOME".into(), home.clone()), ("JRE_HOME".into(), home.clone())]);
+    }
     if c.change {
-        let home = j.home.to_string_lossy().into_owned();
         for s in &mut l.steps {
+            // 실행 구성이 정한 JDK로 톰캣만 띄운다. 빌드는 프로젝트의 것으로 한다.
+            if s.tool == Tool::Server && s.fixed_java {
+                continue;
+            }
             s.env.push(("JAVA_HOME".into(), home.clone()));
             // Maven 프로젝트는 마지막 단계에서 `java`를 직접 부른다.
             let name = s.argv.first().and_then(|a| Path::new(a).file_stem()).map(|n| n.to_string_lossy().into_owned());

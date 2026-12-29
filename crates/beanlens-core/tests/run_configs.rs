@@ -168,7 +168,7 @@ fn gradle_project_with_intellij_files() {
     assert_eq!(launch(&p, &c, "gone", None), Err(PlanError::MainNotFound("com.shop.Gone".into())));
     assert_eq!(launch(&p, &c, "docker", None), Err(PlanError::IsAttach));
     assert!(matches!(&c.configs[5].kind, RunKind::Attach { host, port: 8000 } if host == "10.0.0.5"));
-    assert_eq!(launch(&p, &c, "Tomcat 9", None), Err(PlanError::Unsupported("Tomcat".into())));
+    assert_eq!(launch(&p, &c, "Tomcat 9", None), Err(PlanError::NoServer(None)), "이 컴퓨터에 톰캣이 없으면");
 }
 
 #[test]

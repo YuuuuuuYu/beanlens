@@ -1,6 +1,7 @@
 //! 실행 구성을 실제로 실행할 명령으로 푼다.
 
 use super::intellij::MODULE;
+use super::server::{self, Server, Tomcat};
 use super::{MainClass, RunConfig, RunKind, RunNote, TestSelect, locate, mask};
 use crate::project::{FileData, Project, module_of};
 use crate::text::Lang;
@@ -18,6 +19,17 @@ pub enum Tool {
     None,
     Gradle,
     Maven,
+    /// 톰캣
+    Server,
+}
+
+/// 빌드가 끝나야 알 수 있는 자리. 실행하기 바로 전에 `file`에 적힌 `token`을 바꾼다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fill {
+    pub file: PathBuf,
+    pub token: String,
+    /// 웹 애플리케이션을 찾을 빌드 폴더
+    pub target: PathBuf,
 }
 
 /// 프로그램 하나를 실행하는 단계. 셸을 거치지 않으므로 인자에 특수 문자가 있어도 안전하다.
@@ -33,6 +45,7 @@ pub struct Step {
     /// 실행 구성이 자바를 직접 정했다. 다른 것으로 바꾸지 않는다
     pub fixed_java: bool,
     pub tool: Tool,
+    pub fill: Vec<Fill>,
 }
 
 /// 앞에서부터 차례로 실행한다. 하나라도 실패하면 멈춘다.
@@ -51,6 +64,12 @@ pub enum PlanError {
     Unsupported(String),
     /// 명령이 아니라 연결이다
     IsAttach,
+    /// 톰캣을 찾지 못했다. IDE에 등록된 이름이 있으면 담는다
+    NoServer(Option<String>),
+    /// 이 폴더에 쓸 수 있는 `server.xml`이 없다
+    BadServer(PathBuf),
+    /// 이 이름의 웹 애플리케이션이 프로젝트에 없다
+    AppNotFound(String),
     /// 이 Maven 명령에는 디버거를 붙일 곳이 없다
     CannotDebug,
     /// 이 컴퓨터에서 JDK를 하나도 찾지 못했다
@@ -145,6 +164,7 @@ fn workdir(asked: Option<PathBuf>, instead: &Path, l: Lang, about: &mut Vec<Stri
 /// `debug`가 있으면 그 포트로 접속해 오게 한다. `work`는 스크립트와 중간 파일을 둘 폴더.
 pub fn plan(c: &RunConfig, p: &Project, debug: Option<u16>, work: &Path, l: Lang) -> Result<Launch, PlanError> {
     let mut about = vec![];
+    let c = &filled(c, p);
     let steps = match &c.kind {
         RunKind::Main(m) => main_class(c, m, p, debug, work, l, &mut about)?,
         RunKind::Gradle { tasks } => {
@@ -170,6 +190,7 @@ pub fn plan(c: &RunConfig, p: &Project, debug: Option<u16>, work: &Path, l: Lang
             }
             vec![Step { argv, cwd: dir, env: c.env.clone(), tool: Tool::Maven, ..Default::default() }]
         }
+        RunKind::Server(s) => web(c, s, p, debug, work, l, &mut about)?,
         RunKind::Test { select, vm } => tests(c, select, vm, p, debug, work)?,
         RunKind::Attach { .. } => return Err(PlanError::IsAttach),
         RunKind::Unsupported(n) => return Err(PlanError::Unsupported(n.clone())),
@@ -180,6 +201,43 @@ pub fn plan(c: &RunConfig, p: &Project, debug: Option<u16>, work: &Path, l: Lang
     }
     about.extend(c.notes.iter().map(|n| note(l, n)));
     Ok(Launch { steps, about })
+}
+
+/// 모듈의 폴더로 적힌 자리를 채운다. 어느 칸에 적혀 있어도 풀리게 한다.
+fn filled(c: &RunConfig, p: &Project) -> RunConfig {
+    let class = match &c.kind {
+        RunKind::Main(m) => Some(m.class.as_str()),
+        RunKind::Test { select: TestSelect::Class(v), .. } => v.first().map(String::as_str),
+        RunKind::Test { select: TestSelect::Method { class, .. }, .. } => Some(class.as_str()),
+        _ => None,
+    };
+    let web = match &c.kind {
+        RunKind::Server(s) => s.apps.iter().find_map(|a| a.module.clone()),
+        _ => None,
+    };
+    let own = class.and_then(|k| locate(p, k)).map(|f| f.module.to_string()).or(web);
+    let dir = match own {
+        Some(m) => Build::of(&p.dir_of(&m)).map(|b| b.module).unwrap_or_else(|| p.dir_of(&m)),
+        None => c.cwd.clone().filter(|d| d.is_dir()).unwrap_or_else(|| p.root.clone()),
+    };
+    let dir = dir.to_string_lossy();
+    let put = |s: &mut String| {
+        if s.contains(MODULE) {
+            *s = s.replace(MODULE, &dir);
+        }
+    };
+    let mut c = c.clone();
+    c.env.iter_mut().for_each(|(_, v)| put(v));
+    c.cwd = c.cwd.map(|d| PathBuf::from(d.to_string_lossy().replace(MODULE, &dir)));
+    match &mut c.kind {
+        RunKind::Main(m) => m.vm.iter_mut().chain(&mut m.args).for_each(put),
+        RunKind::Gradle { tasks: v } | RunKind::Maven { goals: v } | RunKind::Test { vm: v, .. } => {
+            v.iter_mut().for_each(put)
+        }
+        RunKind::Server(s) => s.vm.iter_mut().for_each(put),
+        RunKind::Attach { .. } | RunKind::Unsupported(_) => {}
+    }
+    c
 }
 
 pub fn note(l: Lang, n: &RunNote) -> String {
@@ -202,6 +260,13 @@ pub fn note(l: Lang, n: &RunNote) -> String {
                 "VM options of the build tool itself were not carried over",
             )
             .into(),
+        RunNote::BeforeLaunch(what) => format!(
+            "{}: {what}",
+            l.pick("실행 전에 하도록 적힌 일은 하지 않았습니다", "This 'before launch' task was not run")
+        ),
+        RunNote::NotApplied(what) => {
+            format!("{}: {what}", l.pick("읽지 못해 적용하지 않은 설정", "This setting could not be applied"))
+        }
     }
 }
 
@@ -228,6 +293,27 @@ pub fn error(l: Lang, e: &PlanError) -> String {
         ),
         PlanError::IsAttach => {
             l.pick("실행하지 않고 연결만 하는 구성입니다", "This configuration only attaches").into()
+        }
+        PlanError::NoServer(name) => {
+            let what = l.pick(
+                "톰캣을 찾지 못했습니다. 톰캣 설정에서 설치한 폴더를 고르세요",
+                "Tomcat was not found. Pick its folder in the Tomcat settings",
+            );
+            name.as_ref().map(|n| format!("{what} ({n})")).unwrap_or_else(|| what.into())
+        }
+        PlanError::BadServer(d) => {
+            let what = l.pick(
+                "톰캣의 설정(server.xml)을 쓸 수 없습니다",
+                "The Tomcat configuration (server.xml) is not usable",
+            );
+            format!("{what}: {}", d.display())
+        }
+        PlanError::AppNotFound(n) => {
+            let what = l.pick(
+                "톰캣에 올릴 웹 애플리케이션을 이 프로젝트에서 찾지 못했습니다. war로 묶는 Gradle이나 Maven 모듈이어야 합니다",
+                "The web application was not found in this project. It must be a Gradle or Maven module packaged as a war",
+            );
+            format!("{what}: {n}")
         }
         PlanError::CannotDebug => l
             .pick(
@@ -311,14 +397,12 @@ fn main_class(
 ) -> Result<Vec<Step>, PlanError> {
     let found = locate(p, &m.class).ok_or_else(|| PlanError::MainNotFound(m.class.clone()))?;
     let b = Build::of(&p.root.join(found.module)).ok_or(PlanError::NoBuildFile)?;
-    let here = |s: &str| s.replace(MODULE, &b.module.to_string_lossy());
-    let cwd = c.cwd.as_ref().map(|d| PathBuf::from(here(&d.to_string_lossy())));
-    let mut vm: Vec<String> = m.vm.iter().map(|a| here(a)).collect();
-    let args: Vec<String> = m.args.iter().map(|a| here(a)).collect();
+    let mut vm = m.vm.clone();
+    let args = &m.args;
 
     about.push(format!("{}: {}", l.pick("main 클래스", "main class"), m.class));
-    let cwd = workdir(cwd, &b.module, l, about);
-    for (name, v) in [(l.pick("VM 옵션", "VM options"), &vm), (l.pick("인자", "arguments"), &args)] {
+    let cwd = workdir(c.cwd.clone(), &b.module, l, about);
+    for (name, v) in [(l.pick("VM 옵션", "VM options"), &vm), (l.pick("인자", "arguments"), args)] {
         if !v.is_empty() {
             about.push(format!("{name}: {}", v.iter().map(|a| mask(a)).collect::<Vec<_>>().join(" ")));
         }
@@ -384,13 +468,228 @@ fn main_class(
     argv.extend(debug.map(agent));
     argv.extend(vm);
     argv.push(m.class.clone());
-    argv.extend(args);
+    argv.extend(args.iter().cloned());
     let target = b.module.join("target");
     let mut classpath = vec![target.join("classes")];
     if found.is_test {
         classpath.insert(0, target.join("test-classes"));
     }
-    steps.push(Step { argv, cwd, env: c.env.clone(), classpath, classpath_files: files, fixed_java, tool: Tool::None });
+    let env = c.env.clone();
+    steps.push(Step { argv, cwd, env, classpath, classpath_files: files, fixed_java, ..Default::default() });
+    Ok(steps)
+}
+
+/// 셸 스크립트가 다시 읽을 한 줄로 만든다. `catalina`는 `JAVA_OPTS`를 셸에 한 번 더 맡긴다.
+fn options(vm: &[String]) -> String {
+    let one = |a: &String| {
+        let plain = |c: char| c.is_alphanumeric() || "-_./:=,@%+\\~#".contains(c);
+        match () {
+            _ if cfg!(windows) && !a.contains(|c: char| c.is_whitespace() || "&|<>^();,=".contains(c)) => a.clone(),
+            _ if cfg!(windows) => format!("\"{}\"", a.replace('"', "\\\"")),
+            _ if a.chars().all(|c| plain(c) && c != '\\') => a.clone(),
+            _ => format!("'{}'", a.replace('\'', "'\\''")),
+        }
+    };
+    vm.iter().map(one).collect::<Vec<_>>().join(" ")
+}
+
+/// 웹 애플리케이션을 만들고, 복사한 설정에 넣어 톰캣을 띄운다.
+fn web(
+    c: &RunConfig,
+    s: &Server,
+    p: &Project,
+    debug: Option<u16>,
+    work: &Path,
+    l: Lang,
+    about: &mut Vec<String>,
+) -> Result<Vec<Step>, PlanError> {
+    let io = |e: std::io::Error| PlanError::Io(e.to_string());
+    let tomcat = s.home.as_deref().and_then(Tomcat::at).ok_or_else(|| PlanError::NoServer(s.named.clone()))?;
+    let path = |p: &Path| p.to_string_lossy().into_owned();
+    // 프로젝트와 구성마다 폴더를 따로 써서, 여럿을 함께 띄워도 섞이지 않는다.
+    let key = {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        (&p.root, &c.name).hash(&mut h);
+        format!("{:016x}", h.finish())
+    };
+    let base = work.join("tomcat").join(key);
+    let conf = base.join("conf");
+    if conf.is_dir() {
+        std::fs::remove_dir_all(&conf).map_err(io)?;
+    }
+    for d in ["conf", "logs", "temp", "work", "webapps", "apps"] {
+        std::fs::create_dir_all(base.join(d)).map_err(io)?;
+    }
+    let own = server::conf_of(&tomcat.home).ok_or_else(|| PlanError::BadServer(tomcat.home.join("conf")))?;
+    server::copy_conf(&own, &conf).map_err(|e| PlanError::Io(format!("{}: {e}", own.display())))?;
+    if let Some(d) = &s.conf {
+        // Eclipse는 이 가운데 몇 개만 따로 둔다. 나머지는 설치 폴더의 것을 쓴다.
+        server::copy_conf(d, &conf).map_err(|e| PlanError::Io(format!("{}: {e}", d.display())))?;
+    }
+
+    let mut steps: Vec<Step> = vec![];
+    let mut fill = vec![];
+    let mut apps = vec![];
+    // 뿌리 폴더와, 그 안에서 함께 묶을 모듈들
+    let mut maven: Vec<(Build, Vec<PathBuf>)> = vec![];
+    for (i, a) in s.apps.iter().enumerate() {
+        let mut module = None;
+        let doc = if let Some(r) = &a.ready {
+            if !r.exists() {
+                return Err(PlanError::AppNotFound(path(r)));
+            }
+            path(r)
+        } else {
+            let b = a.module.as_ref().and_then(|m| server::build_of(p, m));
+            let b = b.ok_or_else(|| PlanError::AppNotFound(a.name.clone()))?;
+            module = Some(b.module.clone());
+            if b.gradle {
+                let out = base.join("apps").join(i.to_string());
+                let mut argv = b.program();
+                own_daemon(&mut argv, &[]);
+                argv.extend(["--console=plain".into(), "--init-script".into(), script(work)?, "beanlensWar".into()]);
+                let mut env = c.env.clone();
+                env.push(("BEANLENS_MODULE".into(), path(&b.module)));
+                env.push(("BEANLENS_WAR".into(), path(&out)));
+                steps.push(Step { argv, cwd: b.root.clone(), env, tool: Tool::Gradle, ..Default::default() });
+                path(&out)
+            } else {
+                // 만들어지는 폴더의 이름은 pom을 다 풀어야 알 수 있다. 빌드한 뒤에 찾는다.
+                let token = format!("@beanlens-app-{i}@");
+                let target = b.module.join("target");
+                fill.push(Fill { file: conf.join("server.xml"), token: token.clone(), target });
+                match maven.iter_mut().find(|(o, _)| o.root == b.root) {
+                    Some((_, v)) => v.push(b.module),
+                    None => {
+                        let m = b.module.clone();
+                        maven.push((b, vec![m]));
+                    }
+                }
+                token
+            }
+        };
+        let text = server::context_xml(server::own_context(a, module.as_deref()).as_deref(), &doc, &a.path);
+        apps.push((a.path.clone(), text));
+    }
+    for (b, modules) in maven {
+        let mut argv = b.program();
+        let names: Vec<String> = modules
+            .iter()
+            .filter_map(|m| m.strip_prefix(&b.root).ok())
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .collect();
+        if names.iter().all(|n| !n.is_empty()) {
+            argv.extend(["-pl".into(), names.join(","), "-am".into()]);
+        }
+        argv.extend(["package".into(), "-DskipTests".into()]);
+        steps.push(Step { argv, cwd: b.root, env: c.env.clone(), tool: Tool::Maven, ..Default::default() });
+    }
+
+    let file = conf.join("server.xml");
+    let bad = || PlanError::BadServer(s.conf.clone().unwrap_or_else(|| own.clone()));
+    let text = crate::project::read_lossy(&file).ok_or_else(bad)?;
+    let done = server::patch(&text, s.port, &apps).ok_or_else(bad)?;
+    std::fs::write(&file, done.xml).map_err(io)?;
+
+    about.push(format!("{}  {}", tomcat.label(), tomcat.home.display()));
+    if let Some(d) = &s.conf {
+        about.push(format!("{}: {}", l.pick("톰캣 설정", "Tomcat configuration"), d.display()));
+    }
+    if let Some(port) = done.port {
+        let all: Vec<_> = s.apps.iter().map(|a| format!("http://localhost:{port}{}/", a.path)).collect();
+        about.push(format!("{}: {}", l.pick("주소", "address"), all.join("  ")));
+    }
+    if !s.vm.is_empty() {
+        let shown: Vec<_> = s.vm.iter().map(|a| mask(a)).collect();
+        about.push(format!("{}: {}", l.pick("VM 옵션", "VM options"), shown.join(" ")));
+    }
+    if let Some(jakarta) = server::mismatch(p, s, &tomcat) {
+        about.push(match (l, jakarta) {
+            (Lang::Ko, true) => "이 애플리케이션은 jakarta.servlet을 써서 톰캣 10 이상이 필요합니다. 지금 톰캣에서는 404만 나올 수 있습니다".into(),
+            (Lang::Ko, false) => "이 애플리케이션은 javax.servlet을 써서 톰캣 9 이하가 필요합니다. 지금 톰캣에서는 404만 나올 수 있습니다".into(),
+            (Lang::En, true) => "This application uses jakarta.servlet and needs Tomcat 10 or later. Expect 404s on this one".into(),
+            (Lang::En, false) => "This application uses javax.servlet and needs Tomcat 9 or earlier. Expect 404s on this one".into(),
+        });
+    }
+
+    let mut env = c.env.clone();
+    let value = |env: &[(String, String)], k: &str| {
+        env.iter().rfind(|(n, _)| n == k).map(|(_, v)| v.clone()).or_else(|| std::env::var(k).ok())
+    };
+    env.extend([
+        ("CATALINA_HOME".to_string(), path(&tomcat.home)),
+        ("CATALINA_BASE".to_string(), path(&base)),
+        ("CATALINA_TMPDIR".to_string(), path(&base.join("temp"))),
+    ]);
+    // 실행 구성에 적힌 JDK가 이 컴퓨터에 있을 때만 쓴다.
+    let java_home = s.java_home.clone().filter(|j| {
+        let there = super::jdk::Jdk::at(j).is_some();
+        if !there {
+            let why = l.pick(
+                "실행 구성에 적힌 JDK가 없어 프로젝트의 JDK로 실행합니다",
+                "The JDK in the configuration is missing, using the project's",
+            );
+            about.push(format!("{why}: {}", j.display()));
+        }
+        there
+    });
+    let fixed = java_home
+        .as_deref()
+        .map(path)
+        .or_else(|| c.env.iter().rfind(|(k, _)| k == "JRE_HOME" || k == "JAVA_HOME").map(|(_, v)| v.clone()));
+    if let Some(j) = &fixed {
+        env.extend([("JAVA_HOME".to_string(), j.clone()), ("JRE_HOME".to_string(), j.clone())]);
+    }
+    let script = tomcat.home.join("bin").join(if cfg!(windows) { "catalina.bat" } else { "catalina.sh" });
+    let mut classpath = vec![];
+    let argv = if script.is_file() {
+        // 설치 폴더의 `setenv`까지 그대로 적용되도록 톰캣의 스크립트로 띄운다.
+        let opts: Vec<String> = value(&c.env, "JAVA_OPTS").into_iter().chain([options(&s.vm)]).collect();
+        env.push(("JAVA_OPTS".into(), opts.join(" ").trim().to_string()));
+        let mut argv = if cfg!(windows) || executable(&script) { vec![] } else { vec!["sh".to_string()] };
+        argv.push(path(&script));
+        if let Some(port) = debug {
+            env.push(("JPDA_OPTS".into(), agent(port)));
+            argv.push("jpda".into());
+        }
+        argv.push("run".into());
+        argv
+    } else {
+        // Windows 설치 프로그램으로 깐 톰캣에는 스크립트가 없다.
+        let bin = tomcat.home.join("bin");
+        classpath = vec![bin.join("bootstrap.jar"), bin.join("tomcat-juli.jar")];
+        let exe = if cfg!(windows) { "java.exe" } else { "java" };
+        let java = fixed.as_ref().map(|j| path(&Path::new(j).join("bin").join(exe))).unwrap_or_else(system_java);
+        let mut argv = vec![java];
+        argv.extend(debug.map(agent));
+        let opens = ["java.lang", "java.io", "java.util", "java.util.concurrent"];
+        let opens = opens.map(|o| format!("--add-opens=java.base/{o}=ALL-UNNAMED")).join(" ");
+        // 9보다 낮은 자바는 이 변수를 읽지 않는다.
+        env.push(("JDK_JAVA_OPTIONS".into(), format!("{opens} --add-opens=java.rmi/sun.rmi.transport=ALL-UNNAMED")));
+        let logging = conf.join("logging.properties");
+        if logging.is_file() {
+            argv.push(format!("-Djava.util.logging.config.file={}", logging.display()));
+            argv.push("-Djava.util.logging.manager=org.apache.juli.ClassLoaderLogManager".into());
+        }
+        argv.extend(s.vm.iter().cloned());
+        argv.push(format!("-Dcatalina.home={}", tomcat.home.display()));
+        argv.push(format!("-Dcatalina.base={}", base.display()));
+        argv.push(format!("-Djava.io.tmpdir={}", base.join("temp").display()));
+        argv.extend(["org.apache.catalina.startup.Bootstrap".into(), "start".into()]);
+        argv
+    };
+    let cwd = c.cwd.clone().filter(|d| d.is_dir()).unwrap_or_else(|| tomcat.home.join("bin"));
+    steps.push(Step {
+        argv,
+        cwd,
+        env,
+        classpath,
+        fixed_java: fixed.is_some(),
+        tool: Tool::Server,
+        fill,
+        ..Default::default()
+    });
     Ok(steps)
 }
 

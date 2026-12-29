@@ -4,7 +4,7 @@ use super::*;
 use beanlens_core::facts::Lang as Source;
 use beanlens_core::parse::lines::breakable;
 use beanlens_core::project::FileData;
-use beanlens_core::run::{self, RunConfig, RunKind, ide, jdk};
+use beanlens_core::run::{self, PlanError, RunConfig, RunKind, ide, jdk, server};
 use beanlens_debug::{Breakpoint, Command, Debugger, Depth, Event, Frame, Sink, Sources, Stop, Variable};
 use beanlens_run::Step;
 use std::path::Path;
@@ -235,6 +235,17 @@ impl Workspace {
         let asked = c.clone();
         let machine = jdk::Machine::read(self.root.as_deref());
         jdk::resolve_named(&mut c, &machine);
+        if matches!(c.kind, RunKind::Server(_)) {
+            let found = server::installed(&m.project.root);
+            let saved = self.saved_server(&c.name);
+            server::resolve(&mut c, &m.project, saved, &found);
+            // 톰캣의 자리만 알면 되는 일이니, 안 된다고 하는 대신 고를 수 있는 창을 연다.
+            if matches!(&c.kind, RunKind::Server(s) if s.home.is_none()) {
+                let RunKind::Server(s) = &c.kind else { return };
+                self.notice = Some(run::error(self.lang, &PlanError::NoServer(s.named.clone())));
+                return self.open_server(c.name.clone(), Some(debug), window, cx);
+            }
+        }
         let choice = match jdk::pick(&c, &m.project, &machine, self.picked_jdk()) {
             Ok(j) => j,
             Err(e) => return self.fail(run::error(self.lang, &e), cx),
@@ -266,6 +277,15 @@ impl Workspace {
                 env: s.env.clone(),
                 classpath: s.classpath.clone(),
                 classpath_files: s.classpath_files.clone(),
+                fill: s
+                    .fill
+                    .iter()
+                    .map(|f| beanlens_run::Fill {
+                        file: f.file.clone(),
+                        token: f.token.clone(),
+                        target: f.target.clone(),
+                    })
+                    .collect(),
             })
             .collect();
         let mut intro = String::new();

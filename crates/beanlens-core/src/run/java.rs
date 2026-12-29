@@ -200,7 +200,7 @@ fn tag<'a>(t: &'a str, k: &str) -> Option<&'a str> {
     t.split_once(&format!("<{k}>"))?.1.split_once("</").map(|x| x.0.trim())
 }
 
-fn without_comments(t: &str) -> String {
+pub(super) fn without_comments(t: &str) -> String {
     let mut out = String::new();
     let mut rest = t;
     while let Some((a, b)) = rest.split_once("<!--") {

@@ -20,6 +20,7 @@ Instead of a list of changed files, it shows which API goes through which servic
 - **Java and Kotlin**, Gradle and Maven, multi-module. Projects are read without building or running them.
 - **Debugger**: set breakpoints in the source and step through. The stack shows controller → service → repository and folds proxies and libraries. Looking at a variable never calls a method, so it never triggers lazy loading.
 - **Run configurations**: reads Spring Boot, Application, Gradle, Maven, JUnit and Remote configurations from IntelliJ (`.idea`, `.run`) and Eclipse (`.launch`, workspace). Without any, it finds `@SpringBootApplication` and runs that.
+- **Tomcat**: runs and debugs WAR projects on an installed Tomcat, with the settings from IntelliJ, Smart Tomcat or an Eclipse server. Spring Boot projects never see it.
 - **Imports IDE settings**: if the project was used in IntelliJ or Eclipse, it lists the Java, run configurations, Gradle and Maven settings, encoding and shortcuts found there, and applies only what you pick.
 - **Git**: history of commits, files, folders and methods, comparing commits and branches, the last commit of each line, committing selected files, push and pull, switching branches, stash.
 - **Finds the right JDK**: looks up installed JDKs, including the ones registered in IntelliJ or Eclipse and ones unpacked onto a drive, and runs with the one that fits the project's Java and Gradle versions. No `JAVA_HOME` needed.
@@ -35,7 +36,7 @@ Instead of a list of changed files, it shows which API goes through which servic
 ## What it does not do yet
 
 - Expression evaluation, conditional breakpoints and hot swap.
-- Running external servers such as Tomcat. You can attach the debugger to one that is already running.
+- Running servers other than Tomcat (Jetty, WildFly, WebLogic). You can attach the debugger to one that is already running.
 - Every rule of the IntelliJ/Eclipse formatters. Tidy fixes indentation and import order, and never splits or joins lines.
 - Sending files in API calls.
 - No completion or type checking. The editor is for reading and small edits.
@@ -213,7 +214,18 @@ Pick a run configuration at the top and press **Run** or **Debug**. Click left o
 | step into / out | F7 / shift-F8 | F5 / F7 |
 | format changed lines | ctrl-alt-L | ctrl-shift-F |
 
+Drag over the terminal to copy. Wrapped lines are joined again. With something selected Ctrl+C copies too; with nothing selected it goes to the program.
+
 The working folder is the one in the run configuration. If it does not exist, the module folder is used and the first lines of the terminal say so.
+
+#### Running on Tomcat
+
+If a Gradle or Maven module is packaged as a war and is not Spring Boot, a **Tomcat settings** button appears next to the run configuration. Tomcat folder, HTTP port, context path and VM options can be changed there.
+
+- If your IDE has a Tomcat configuration, its values are the starting point and only your changes are kept here. The IDE's files are not touched.
+- Tomcat is looked up in your IDE's servers, `CATALINA_HOME` and the usual folders. Projects on `javax` get 9 or earlier, `jakarta` gets 10 or later.
+- The installation is not modified. A copy of its `conf` gets the port and the application. The application's `META-INF/context.xml` and Tomcat's `setenv` are applied.
+- Run again to pick up code changes. Eclipse projects without a build file cannot be deployed yet.
 
 The JDK is chosen in this order: the one your IDE uses for the project, the version in the build file, `JAVA_HOME`. The bottom line shows which one and why; click it to change.
 

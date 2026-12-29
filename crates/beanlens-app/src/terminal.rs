@@ -8,12 +8,14 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode, point_to_viewport, viewport_to_point};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
+use beanlens_core::text::Lang;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const HISTORY: usize = 5000;
 const FONT: Pixels = px(13.);
@@ -69,6 +71,9 @@ pub struct Terminal {
     cell: Size<Pixels>,
     selecting: bool,
     scroll_rest: f32,
+    pub lang: Lang,
+    /// 방금 복사했다는 표시. 잠시 뒤에 사라진다
+    copied: Option<Task<()>>,
 }
 
 impl EventEmitter<TerminalEvent> for Terminal {}
@@ -97,6 +102,8 @@ impl Terminal {
             cell: size_of_cell_guess(),
             selecting: false,
             scroll_rest: 0.,
+            lang: Lang::En,
+            copied: None,
         }
     }
 
@@ -135,6 +142,14 @@ impl Terminal {
         match self.term.selection_to_string().filter(|s| !s.is_empty()) {
             Some(s) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(s));
+                self.copied = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_millis(1500)).await;
+                    let _ = this.update(cx, |t, cx| {
+                        t.copied = None;
+                        cx.notify();
+                    });
+                }));
+                cx.notify();
                 true
             }
             None => false,
@@ -146,9 +161,14 @@ impl Terminal {
         let m = &k.modifiers;
         let mac = cfg!(target_os = "macos");
         let edit = if mac { m.platform } else { m.control && m.shift };
-        if edit && k.key == "c" {
+        let insert = !mac && k.key == "insert" && !m.alt;
+        // 고른 글이 있을 때만 Ctrl+C가 복사다. 없으면 실행 중인 프로그램에 보낸다.
+        let plain = !mac && m.control && !m.shift && !m.alt && k.key == "c" && self.term.selection.is_some();
+        if plain && self.copy(cx) {
+            self.term.selection = None;
+        } else if (edit && k.key == "c") || (insert && m.control && !m.shift) {
             self.copy(cx);
-        } else if edit && k.key == "v" {
+        } else if (edit && k.key == "v") || (insert && m.shift && !m.control) {
             self.paste(cx);
         } else if m.shift && matches!(k.key.as_str(), "pageup" | "pagedown") {
             self.term.scroll_display(if k.key == "pageup" { Scroll::PageUp } else { Scroll::PageDown });
@@ -187,8 +207,21 @@ impl Terminal {
     }
 
     fn mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selecting || e.pressed_button != Some(MouseButton::Left) {
+        if !self.selecting {
             return;
+        }
+        // 창 밖에서 손을 떼면 떼었다는 것을 모를 수 있다.
+        if e.pressed_button != Some(MouseButton::Left) {
+            return self.finish_selection(cx);
+        }
+        // 위나 아래로 벗어나면 그쪽으로 넘기며 계속 고른다.
+        let bottom = self.origin.y + self.cell.height * self.size.rows as f32;
+        if !self.term.mode().contains(TermMode::ALT_SCREEN) {
+            if e.position.y < self.origin.y {
+                self.term.scroll_display(Scroll::Delta(1));
+            } else if e.position.y > bottom {
+                self.term.scroll_display(Scroll::Delta(-1));
+            }
         }
         let (p, side) = self.hit(e.position);
         if let Some(s) = &mut self.term.selection {
@@ -198,8 +231,15 @@ impl Terminal {
     }
 
     fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.selecting = false;
-        if self.term.selection.as_ref().is_some_and(|s| s.is_empty()) {
+        self.finish_selection(cx);
+    }
+
+    /// 드래그를 마치면 고른 글을 바로 복사한다. 누르기만 했으면 클립보드를 건드리지 않는다.
+    fn finish_selection(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.selecting) {
+            return;
+        }
+        if self.term.selection.as_ref().is_some_and(|s| s.is_empty()) || !self.copy(cx) {
             self.term.selection = None;
         }
         cx.notify();
@@ -476,9 +516,23 @@ impl Render for Terminal {
             .cursor_text()
             .on_key_down(cx.listener(Self::key))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
-            .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_scroll(cx.listener(Self::wheel))
+            .relative()
+            .children(self.copied.as_ref().map(|_| {
+                let t = cx.theme();
+                div()
+                    .absolute()
+                    .right_3()
+                    .bottom_2()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(5.))
+                    .bg(t.foreground)
+                    .text_color(t.background)
+                    .text_size(px(12.))
+                    .child(self.lang.pick("복사했습니다", "Copied"))
+            }))
             .child(
                 canvas(
                     move |bounds, window, cx| {
@@ -508,6 +562,20 @@ fn paint(view: &Entity<Terminal>, f: Frame, bounds: Bounds<Pixels>, window: &mut
         let v = view.read(cx);
         (v.origin, v.cell, v.focus.clone(), v.composing.clone(), v.cursor_at())
     };
+    // 고르는 동안에는 터미널 밖으로 나가도 따라간다.
+    if view.read(cx).selecting {
+        let (a, b) = (view.clone(), view.clone());
+        window.on_mouse_event(move |e: &MouseMoveEvent, phase, w, cx| {
+            if phase == DispatchPhase::Bubble {
+                a.update(cx, |t, cx| t.mouse_move(e, w, cx));
+            }
+        });
+        window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+            if phase == DispatchPhase::Bubble && e.button == MouseButton::Left {
+                b.update(cx, |t, cx| t.finish_selection(cx));
+            }
+        });
+    }
     window.handle_input(&focus, ElementInputHandler::new(bounds, view.clone()), cx);
     let (fg, bg, caret) = (cx.theme().foreground, cx.theme().background, cx.theme().caret);
     let family = cx.theme().mono_font_family.clone();
@@ -624,6 +692,62 @@ mod tests {
         assert_eq!(lines.next(), Some("둘째"));
         // 한글은 두 칸이므로 커서는 5번째 칸에 있다.
         assert_eq!(*sent.borrow(), "\x1b[2;5R");
+    }
+
+    #[gpui_kit::test]
+    fn dragging_copies_and_clicking_does_not(cx: &mut TestAppContext) {
+        use gpui_kit::{ClipboardItem, Modifiers, MouseButton, point};
+        let (t, sent, cx) = open(cx);
+        t.update(cx, |t, cx| t.output("2026-12-29 오류 a.b.C\r\nCaused by: x\r\nlast".as_bytes(), cx));
+        cx.run_until_parked();
+        let (o, c) = t.read_with(cx, |t, _| (t.origin, t.cell));
+        let at = |row: f32, col: f32| o + point(c.width * col, c.height * (row + 0.5));
+        let clip = |cx: &mut VisualTestContext| cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+        let none = Modifiers::default();
+        let drag = |cx: &mut VisualTestContext, a, b| {
+            cx.simulate_mouse_down(a, MouseButton::Left, none);
+            cx.run_until_parked();
+            cx.simulate_mouse_move(b, MouseButton::Left, none);
+            cx.simulate_mouse_up(b, MouseButton::Left, none);
+            cx.run_until_parked();
+        };
+        drag(cx, at(0., 11.1), at(1., 5.9));
+        assert_eq!(clip(cx), "오류 a.b.C\nCaused");
+        // 고른 것이 있을 때의 Ctrl+C는 복사, 없으면 프로그램에 보낸다.
+        cx.write_to_clipboard(ClipboardItem::new_string("keep".into()));
+        if !cfg!(target_os = "macos") {
+            cx.simulate_keystrokes("ctrl-c");
+            assert_eq!((clip(cx).as_str(), sent.borrow().as_str()), ("오류 a.b.C\nCaused", ""));
+            cx.write_to_clipboard(ClipboardItem::new_string("keep".into()));
+        }
+        cx.simulate_mouse_down(at(1., 3.), MouseButton::Left, none);
+        cx.simulate_mouse_up(at(1., 3.), MouseButton::Left, none);
+        assert_eq!(clip(cx), "keep", "누르기만 하면 클립보드를 바꾸지 않는다");
+        cx.simulate_keystrokes("ctrl-c");
+        assert_eq!(*sent.borrow(), "\x03");
+        // 오른쪽 밖으로 나가서 떼어도 복사한다.
+        drag(cx, at(1., 0.1), at(1., 9000.));
+        assert_eq!(clip(cx), "Caused by: x");
+    }
+
+    #[gpui_kit::test]
+    fn dragging_past_the_top_scrolls(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, MouseButton, point, px};
+        let (t, _, cx) = open(cx);
+        let lines: String = (0..200).map(|i| format!("line{i}\r\n")).collect();
+        t.update(cx, |t, cx| t.output(lines.as_bytes(), cx));
+        cx.run_until_parked();
+        let (o, c) = t.read_with(cx, |t, _| (t.origin, t.cell));
+        let (m, l) = (Modifiers::default(), MouseButton::Left);
+        cx.simulate_mouse_down(o + point(c.width * 6.9, c.height * 0.5), l, m);
+        cx.run_until_parked();
+        for _ in 0..3 {
+            cx.simulate_mouse_move(point(o.x, px(-20.)), l, m);
+            cx.run_until_parked();
+        }
+        cx.simulate_mouse_up(point(o.x, px(-20.)), l, m);
+        let s = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+        assert_eq!(s.lines().count(), 4, "{s}");
     }
 
     #[gpui_kit::test]

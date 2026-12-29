@@ -80,6 +80,7 @@ impl Workspace {
                     let from = match (&c.kind, c.origin.label()) {
                         (RunKind::Unsupported(_), _) => l.pick("지원하지 않음", "not supported"),
                         (_, Some(o)) => o,
+                        (RunKind::Server(_), None) => l.pick("war 모듈", "war module"),
                         (_, None) => l.pick("소스에서 찾음", "found in source"),
                     };
                     menu = menu.item(
@@ -104,7 +105,22 @@ impl Workspace {
                 }
                 menu
             });
-        let mut bar = h_flex().gap_1p5().items_center().child(picker);
+        let server = current.as_ref().filter(|c| matches!(c.kind, RunKind::Server(_))).map(|c| {
+            let name = c.name.clone();
+            Button::new("server-settings")
+                .outline()
+                .small()
+                .icon(icon("server").size(px(13.)).text_color(Tone::Teal.color(cx)))
+                .tooltip(
+                    l.pick(
+                        "톰캣 설정: 설치 폴더, 포트, 주소, VM 옵션",
+                        "Tomcat settings: folder, port, context path, VM options",
+                    )
+                    .to_string(),
+                )
+                .on_click(cx.listener(move |t, _, w, cx| t.open_server(name.clone(), None, w, cx)))
+        });
+        let mut bar = h_flex().gap_1p5().items_center().child(picker).children(server);
         if let Some(id) = running {
             bar = bar.child(
                 Button::new("stop-config")

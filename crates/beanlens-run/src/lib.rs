@@ -47,6 +47,16 @@ pub struct Step {
     pub classpath: Vec<PathBuf>,
     /// 앞 단계가 적어 둔 클래스패스 파일. 읽은 뒤에 지운다
     pub classpath_files: Vec<PathBuf>,
+    /// 앞 단계가 만든 웹 애플리케이션의 자리를 적어 넣을 파일들
+    pub fill: Vec<Fill>,
+}
+
+/// `file`에 적힌 `token`을, `target` 안에 만들어진 웹 애플리케이션의 경로로 바꾼다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fill {
+    pub file: PathBuf,
+    pub token: String,
+    pub target: PathBuf,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -532,6 +542,13 @@ fn step_command(s: &Step) -> Result<CommandBuilder, String> {
         c.get_argv_mut()[0] = argv[0].clone().into();
     }
     c.args(&argv[1..]);
+    for f in &s.fill {
+        let app =
+            built_web(&f.target).ok_or_else(|| format!("{}: war가 없습니다 (no war was built)", f.target.display()))?;
+        let app = app.to_string_lossy().replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
+        let write = |t: String| std::fs::write(&f.file, t.replace(&f.token, &app));
+        std::fs::read_to_string(&f.file).and_then(write).map_err(|e| format!("{}: {e}", f.file.display()))?;
+    }
     let mut parts: Vec<String> = s.classpath.iter().map(|p| p.to_string_lossy().into_owned()).collect();
     for f in &s.classpath_files {
         let read = std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?;
@@ -549,6 +566,17 @@ fn step_command(s: &Step) -> Result<CommandBuilder, String> {
         c.env("CLASSPATH", all);
     }
     Ok(c)
+}
+
+/// 방금 만든 웹 애플리케이션. Maven은 war 옆에 같은 이름의 폴더로도 펼쳐 둔다. 이름을 바꾸기 전에 만든 것이
+/// 남아 있을 수 있어 가장 새것을 고른다.
+fn built_web(target: &Path) -> Option<PathBuf> {
+    let all = || std::fs::read_dir(target).into_iter().flatten().flatten().map(|e| e.path());
+    let time = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let is_web = |p: &PathBuf| p.join("WEB-INF").is_dir();
+    let war = all().filter(|p| p.extension().is_some_and(|e| e == "war")).max_by_key(time);
+    let open = war.as_ref().map(|w| w.with_extension("")).filter(is_web);
+    open.or(war).or_else(|| all().filter(is_web).max_by_key(|p| time(&p.join("WEB-INF"))))
 }
 
 /// 클래스패스의 목록만 든 jar. JVM은 이 파일 하나로 목록의 것을 모두 읽는다.

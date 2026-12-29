@@ -8,6 +8,7 @@ mod intellij;
 pub mod java;
 pub mod jdk;
 mod launch;
+pub mod server;
 pub mod why;
 pub(crate) mod workspace;
 pub(crate) mod xml;
@@ -68,6 +69,8 @@ pub enum RunKind {
         host: String,
         port: u16,
     },
+    /// 웹 애플리케이션을 톰캣에 올려 실행한다
+    Server(server::Server),
     /// 옮길 수 없는 종류. 원래 종류의 이름을 담는다
     Unsupported(String),
 }
@@ -98,6 +101,10 @@ pub enum RunNote {
     NamedJdk(String),
     /// Gradle·Maven 자신에게 주는 VM 옵션
     BuildToolVmOptions,
+    /// 실행하기 전에 하라고 적어 둔 일
+    BeforeLaunch(String),
+    /// 읽지 못했거나 옮길 수 없는 설정
+    NotApplied(String),
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -135,7 +142,30 @@ pub fn find(p: &Project, ix: &Index, chosen: Option<&ide::Options>) -> RunConfig
         };
         configs.iter().position(|c| hit(c) && same_kind(c)).or_else(|| configs.iter().position(hit))
     });
-    for class in boot_mains(ix) {
+    let webs = server::web_modules(p);
+    for c in &mut configs {
+        if let RunKind::Server(s) = &mut c.kind {
+            server::bind(p, &webs, s);
+        }
+    }
+    let boots = boot_mains(ix);
+    let boot_modules: Vec<String> = boots.iter().filter_map(|c| locate(p, c)).map(|f| f.module.to_string()).collect();
+    // war는 톰캣에 올려야 실행된다. 스스로 뜨는 Spring Boot와, IDE에 이미 구성이 있는 것은 뺀다.
+    for w in webs.iter().filter(|w| !boot_modules.contains(&w.module)) {
+        let known = |c: &RunConfig| matches!(&c.kind, RunKind::Server(s) if s.apps.iter().any(|a| a.module.as_ref() == Some(&w.module)));
+        if !configs.iter().any(known) {
+            let app = server::App { name: w.name.clone(), module: Some(w.module.clone()), ..Default::default() };
+            configs.push(RunConfig {
+                name: format!("{} (Tomcat)", w.name),
+                origin: Origin::Source,
+                kind: RunKind::Server(server::Server { apps: vec![app], ..Default::default() }),
+                env: vec![],
+                cwd: None,
+                notes: vec![],
+            });
+        }
+    }
+    for class in boots {
         let known = configs.iter().any(|c| matches!(&c.kind, RunKind::Main(m) if m.class == class));
         if !known {
             let simple = class.rsplit(['.', '$']).next().unwrap_or(&class);
@@ -149,8 +179,13 @@ pub fn find(p: &Project, ix: &Index, chosen: Option<&ide::Options>) -> RunConfig
             });
         }
     }
-    // 골라 둔 것이 여기서 실행할 수 없는 종류(예: Tomcat)면 실행할 수 있는 것을 대신 고른다.
-    let runnable = |i: &usize| !matches!(configs[*i].kind, RunKind::Unsupported(_));
+    // 골라 둔 것이 여기서 실행할 수 없는 종류면 실행할 수 있는 것을 대신 고른다.
+    // 톰캣에 올리게 해 둔 것이 Spring Boot면 스스로 뜨는 쪽을 고른다.
+    let runnable = |i: &usize| match &configs[*i].kind {
+        RunKind::Unsupported(_) => false,
+        RunKind::Server(s) => !s.apps.iter().all(|a| a.module.as_ref().is_some_and(|m| boot_modules.contains(m))),
+        _ => true,
+    };
     let selected = selected
         .filter(runnable)
         .or_else(|| configs.iter().position(|c| matches!(&c.kind, RunKind::Main(m) if m.boot)))

@@ -2,13 +2,15 @@
 
 use super::xml::{self, El};
 use super::{
-    MainClass, Origin, RunConfig, RunKind, RunNote, TestSelect, files_in, java, read_small, split_args, workspace,
+    MainClass, Origin, RunConfig, RunKind, RunNote, TestSelect, files_in, java, read_small, server, split_args,
+    workspace,
 };
 use crate::project::Project;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 const LAUNCHING: &str = "org.eclipse.jdt.launching.";
+const TOMCAT_LAUNCH: &str = "org.eclipse.jst.server.tomcat.core.launchConfigurationType";
 
 pub fn read(p: &Project) -> Vec<RunConfig> {
     let dirs = project_dirs(p);
@@ -23,8 +25,14 @@ pub fn read(p: &Project) -> Vec<RunConfig> {
             .collect(),
     };
     let mut out: Vec<RunConfig> = vec![];
+    // 서버의 실행 구성. 무엇을 올리는지는 따로 적혀 있어 나중에 합친다.
+    let mut launches: Vec<(El, String, bool)> = vec![];
     let mut add = |f: PathBuf, shared: bool| {
         let Some(x) = read_small(&f).as_deref().and_then(xml::parse) else { return };
+        if x.attr("type") == Some(TOMCAT_LAUNCH) {
+            let name = f.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            return launches.push((x, name, shared));
+        }
         let name = f.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         if let Some(c) = config(&x, &name, &ws, shared)
             && !out.iter().any(|o| o.name == c.name)
@@ -47,7 +55,97 @@ pub fn read(p: &Project) -> Vec<RunConfig> {
             .into_iter()
             .for_each(|f| add(f, false));
     }
+    out.extend(servers(&ws, &launches));
     out
+}
+
+/// 서버 보기에 등록된 톰캣 가운데 이 프로젝트가 올라가 있는 것
+fn servers(ws: &Workspace, launches: &[(El, String, bool)]) -> Vec<RunConfig> {
+    let mut out = vec![];
+    let list = ws.dir.as_ref().map(|d| d.join(".metadata/.plugins/org.eclipse.wst.server.core/servers.xml"));
+    let list = list.and_then(|f| xml::parse(&read_small(&f)?));
+    let homes = ws.dir.as_deref().map(server::eclipse_runtimes).unwrap_or_default();
+    let build = |id: &str, runtime: Option<&str>, conf: Option<PathBuf>, projects: &[String]| {
+        let mut notes = vec![];
+        let launch = launches.iter().find(|(x, n, _)| value(x, "server-id").unwrap_or(n) == id).map(|l| &l.0);
+        let vm = launch.and_then(|x| value(x, &format!("{LAUNCHING}VM_ARGUMENTS"))).unwrap_or("");
+        let vm = split_args(&ws.expand(vm, None, &mut notes), !cfg!(windows));
+        let given = |k: &str| vm.iter().find_map(|a| a.strip_prefix(k)).map(PathBuf::from);
+        let home = homes.iter().find(|(n, _)| Some(n.as_str()) == runtime).map(|(_, h)| h.clone());
+        let home = home.or_else(|| given("-Dcatalina.home="));
+        // Eclipse가 스스로 넣는 것들. 폴더는 여기서 새로 정한다.
+        const OWN: [&str; 5] =
+            ["-Dcatalina.home=", "-Dcatalina.base=", "-Dwtp.deploy=", "-Djava.endorsed.dirs=", "-Dwtp.configured"];
+        let vm = vm.iter().filter(|a| !OWN.iter().any(|o| a.starts_with(o))).cloned().collect();
+        let java = launch.and_then(|x| java::container(value(x, &format!("{LAUNCHING}JRE_CONTAINER"))?).flatten());
+        notes.extend(java.map(RunNote::NamedJdk));
+        let mut env = launch.map(|x| map(x, "org.eclipse.debug.core.environmentVariables")).unwrap_or_default();
+        env.iter_mut().for_each(|(_, v)| *v = ws.value(v, None));
+        let xml = conf.as_ref().and_then(|c| read_small(&c.join("server.xml"))).as_deref().and_then(xml::parse);
+        let apps = projects.iter().map(|n| app(ws, n, xml.as_ref())).collect();
+        RunConfig {
+            name: id.to_string(),
+            origin: Origin::Eclipse,
+            kind: RunKind::Server(server::Server {
+                named: Some(runtime.unwrap_or(id).to_string()),
+                home,
+                conf: conf.filter(|c| c.join("server.xml").is_file()),
+                vm,
+                apps,
+                ..Default::default()
+            }),
+            env,
+            cwd: None,
+            notes,
+        }
+    };
+    for s in list.iter().flat_map(|x| x.all("server")) {
+        let Some(id) = s.attr("id").filter(|_| s.attr("server-type").is_some_and(|t| t.contains("tomcat"))) else {
+            continue;
+        };
+        // `<list key="modules" value0="shop::org.eclipse.jst.jee.server:shop::jst.web::3.1"/>`
+        let modules = s.all("list").filter(|l| l.attr("key") == Some("modules")).flat_map(|l| &l.attrs);
+        let mine: Vec<String> = modules
+            .filter(|(k, _)| k.starts_with("value"))
+            .filter_map(|(_, v)| v.split("::").next())
+            .filter(|n| ws.project(n).is_some())
+            .map(str::to_string)
+            .collect();
+        if !mine.is_empty() {
+            out.push(build(id, s.attr("runtime-id"), s.attr("configuration-id").and_then(|c| ws.path(c)), &mine));
+        }
+    }
+    // 작업 공간을 찾지 못했어도 프로젝트에 공유한 구성은 쓸 수 있다.
+    for (x, name, _) in launches.iter().filter(|l| l.2) {
+        let id = value(x, "server-id").unwrap_or(name);
+        if !out.iter().any(|c| c.name == id) {
+            out.push(build(id, None, None, &[]));
+        }
+    }
+    out
+}
+
+/// 주소는 서버의 `server.xml`에 있고, 아직 올린 적이 없으면 프로젝트의 설정에 있다.
+fn app(ws: &Workspace, name: &str, server_xml: Option<&El>) -> server::App {
+    let dir = ws.project(name).cloned();
+    let mut all = vec![];
+    server_xml.into_iter().for_each(|x| x.find("Context", &mut all));
+    let deployed = all.iter().find(|c| {
+        c.attr("docBase") == Some(name) || c.attr("source").is_some_and(|s| s.rsplit(':').next() == Some(name))
+    });
+    let own = || {
+        let x = xml::parse(&read_small(&dir.as_ref()?.join(".settings/org.eclipse.wst.common.component"))?)?;
+        let mut v = vec![];
+        x.find("property", &mut v);
+        v.iter().find(|p| p.attr("name") == Some("context-root"))?.attr("value").map(str::to_string)
+    };
+    let path = deployed.and_then(|c| c.attr("path")).map(str::to_string).or_else(own);
+    server::App {
+        name: name.to_string(),
+        path: server::context(path.as_deref().unwrap_or(name)),
+        source: dir,
+        ..Default::default()
+    }
 }
 
 pub fn project_dirs(p: &Project) -> BTreeSet<PathBuf> {
@@ -90,6 +188,11 @@ impl Workspace {
             None => self.dir.as_ref()?.join(name),
         };
         Some(if rest.is_empty() { d } else { d.join(rest) })
+    }
+
+    /// 비밀번호일 수도 있는 값. 모르는 변수가 있어도 화면에 적지 않는다.
+    fn value(&self, s: &str, project: Option<&PathBuf>) -> String {
+        self.expand(s, project, &mut vec![])
     }
 
     /// `${workspace_loc:/order}` 같은 변수를 푼다. 모르는 것은 그대로 두고 알린다.
@@ -166,6 +269,7 @@ fn config(x: &El, name: &str, ws: &Workspace, shared: bool) -> Option<RunConfig>
         split_args(&ws.expand(s.unwrap_or(""), project, notes), !cfg!(windows))
     };
     let mut env = map(x, "org.eclipse.debug.core.environmentVariables");
+    env.iter_mut().for_each(|(_, v)| *v = ws.value(v, project));
     // Eclipse는 작업 폴더를 비워 두면 그 프로젝트의 폴더에서 실행한다.
     // 상대 경로는 작업 공간에서 센다: `order/work`
     let folder = |w: String| if Path::new(&w).is_absolute() { Some(w.into()) } else { ws.path(&w) };
@@ -175,7 +279,7 @@ fn config(x: &El, name: &str, ws: &Workspace, shared: bool) -> Option<RunConfig>
             let boot = ty.contains("springframework");
             let mut m = MainClass { class: l("MAIN_TYPE")?.to_string(), boot, ..Default::default() };
             if let Some(p) = value(x, "spring.boot.profile") {
-                m.vm.push(format!("-Dspring.profiles.active={p}"));
+                m.vm.push(format!("-Dspring.profiles.active={}", ws.expand(p, project, &mut notes)));
             }
             if value(x, "spring.boot.debug.enable") == Some("true") {
                 m.vm.push("-Ddebug".into());
@@ -185,7 +289,7 @@ fn config(x: &El, name: &str, ws: &Workspace, shared: bool) -> Option<RunConfig>
                 let Some(k) = c.attr("key").and_then(|k| k.strip_prefix("spring.boot.prop.")) else { continue };
                 let k = k.rsplit_once(':').map(|(k, _)| k).unwrap_or(k);
                 if let Some(v) = c.attr("value").and_then(|v| v.strip_prefix('1')) {
-                    m.args.push(format!("--{k}={v}"));
+                    m.args.push(format!("--{k}={}", ws.value(v, project)));
                 }
             }
             m.vm.extend(args(l("VM_ARGUMENTS"), &mut notes));
@@ -224,11 +328,11 @@ fn config(x: &El, name: &str, ws: &Workspace, shared: bool) -> Option<RunConfig>
             RunKind::Gradle { tasks }
         }
         "org.eclipse.m2e.Maven2LaunchConfigurationType" => {
-            let mut goals = split_args(value(x, "M2_GOALS")?, true);
+            let mut goals = split_args(&ws.expand(value(x, "M2_GOALS")?, project, &mut notes), true);
             if let Some(p) = value(x, "M2_PROFILES") {
                 goals.push(format!("-P{}", p.split_whitespace().collect::<Vec<_>>().join(",")));
             }
-            goals.extend(list(x, "M2_PROPERTIES").into_iter().map(|p| format!("-D{p}")));
+            goals.extend(list(x, "M2_PROPERTIES").into_iter().map(|p| format!("-D{}", ws.value(&p, project))));
             for (k, a) in [
                 ("M2_OFFLINE", "-o"),
                 ("M2_SKIP_TESTS", "-DskipTests"),
