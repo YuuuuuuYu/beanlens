@@ -160,8 +160,14 @@ impl App {
 
     fn wait(&mut self, what: &str) {
         let t = Instant::now();
+        let mut answered = false;
         while !self.text().contains(what) {
             self.sup.tick();
+            // Windows의 터미널은 커서 자리를 물은 다음 답을 기다린다.
+            if !answered && self.text().contains("\x1b[6n") {
+                self.sup.write(self.id, b"\x1b[1;1R");
+                answered = true;
+            }
             let state = self.sup.jobs().into_iter().find(|j| j.id == self.id).unwrap().state;
             let ok = !matches!(state, JobState::Done(_)) && t.elapsed() < Duration::from_secs(300);
             assert!(ok, "'{what}'가 나오지 않는다 {state:?}\n{}", self.text());

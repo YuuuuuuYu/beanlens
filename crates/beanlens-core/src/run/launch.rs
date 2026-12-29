@@ -484,7 +484,7 @@ fn options(vm: &[String]) -> String {
     let one = |a: &String| {
         let plain = |c: char| c.is_alphanumeric() || "-_./:=,@%+\\~#".contains(c);
         match () {
-            _ if cfg!(windows) && !a.contains(|c: char| c.is_whitespace() || "&|<>^();,=".contains(c)) => a.clone(),
+            _ if cfg!(windows) && !a.contains(|c: char| c.is_whitespace() || "&|<>^();".contains(c)) => a.clone(),
             _ if cfg!(windows) => format!("\"{}\"", a.replace('"', "\\\"")),
             _ if a.chars().all(|c| plain(c) && c != '\\') => a.clone(),
             _ => format!("'{}'", a.replace('\'', "'\\''")),
