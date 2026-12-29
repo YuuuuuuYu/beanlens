@@ -1705,6 +1705,8 @@ fn apply_look(look: Look, window: &mut Window, cx: &mut App) {
             c.background = rgb(0x1b1e1d).into();
             c.foreground = rgb(0xdfe4e1).into();
             c.sidebar = rgb(0x171a19).into();
+            // 메뉴와 문서의 표
+            c.popover = rgb(0x202423).into();
             c.title_bar = rgb(0x171a19).into();
             c.border = rgb(0x2e3331).into();
             c.muted = rgb(0x262b29).into();
@@ -1741,6 +1743,8 @@ fn apply_look(look: Look, window: &mut Window, cx: &mut App) {
             c.tab_active = rgb(0xffffff).into();
         }
         c.link = rgb(if dark { 0x7fb2f8 } else { 0x2563c9 }).into();
+        c.table_head = c.sidebar;
+        c.table_head_foreground = c.muted_foreground;
         c.link_hover = c.link;
         c.link_active = c.link;
         // 줄 번호 자리도 소스와 같은 바탕을 쓴다.

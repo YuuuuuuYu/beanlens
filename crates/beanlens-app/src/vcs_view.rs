@@ -75,14 +75,12 @@ impl Workspace {
                         menu = menu
                             .item(act(
                                 "arrow-down-to-line",
-                                l.pick("받기 (pull --rebase)", "Pull (rebase)").into(),
+                                l.pick("받기 (rebase)", "Pull (rebase)").into(),
                                 |t, w, cx| t.pull(Pull::Rebase, w, cx),
                             ))
-                            .item(act(
-                                "git-merge",
-                                l.pick("받기 (pull --merge)", "Pull (merge)").into(),
-                                |t, w, cx| t.pull(Pull::Merge, w, cx),
-                            ));
+                            .item(act("git-merge", l.pick("받기 (merge)", "Pull (merge)").into(), |t, w, cx| {
+                                t.pull(Pull::Merge, w, cx)
+                            }));
                     }
                     menu = menu.item(act("refresh-cw", l.pick("원격 확인 (fetch)", "Fetch").into(), |t, w, cx| {
                         t.fetch(w, cx)
