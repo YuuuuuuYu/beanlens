@@ -24,7 +24,7 @@ function Entries {
         Where-Object { $_.DisplayName -eq 'beanlens' })
 }
 function Installed([string]$version, [bool]$byMsi = $true, [string]$at = $dir) {
-    $e = Entries
+    $e = @(Entries)
     if ($e.Count -ne 1) { throw "$($e.Count) entries in the app list" }
     if ($e[0].DisplayVersion -ne $version) { throw "the app list says $($e[0].DisplayVersion), not $version" }
     if ([bool]$e[0].WindowsInstaller -ne $byMsi) { throw "installed by the wrong installer" }
