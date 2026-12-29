@@ -94,7 +94,8 @@ jobs:
       # 기록을 볼 수 없는 곳에서도 까닭을 알 수 있게 실패한 줄을 알림으로 남긴다.
       - run: |
           gradle --version
-          cargo test --locked -p beanlens-debug --test launch 2>&1 | Tee-Object out.txt
+          # Gradle을 처음 띄울 때 둘이 겹치면 데몬이 연결을 기다리다 스스로 끝나는 일이 있다. 하나씩 돌린다.
+          cargo test --locked -p beanlens-debug --test launch -- --test-threads=1 2>&1 | Tee-Object out.txt
           if ($LASTEXITCODE) {
             # 알림에는 4KB까지만 남는다. 실패한 첫 시험부터 담는다.
             $all = Get-Content out.txt | Where-Object { $_ -match '\S' -and $_ -notmatch 'Compiling|DEBUG|INFO' }
@@ -140,7 +141,7 @@ jobs:
           if ($IsLinux) { chmod +x (Join-Path $to "gradle-8.10/bin/gradle") }
           "BEANLENS_TOMCAT=$(Join-Path $to "apache-tomcat-$v")" >> $env:GITHUB_ENV
       - run: |
-          cargo test --locked -p beanlens-debug --test server 2>&1 | Tee-Object out.txt
+          cargo test --locked -p beanlens-debug --test server -- --test-threads=1 2>&1 | Tee-Object out.txt
           if ($LASTEXITCODE) {
             $all = Get-Content out.txt | Where-Object { $_ -match '\S' -and $_ -notmatch 'Compiling|DEBUG|Download' }
             $why = ($all | ForEach-Object { $_.Substring(0, [Math]::Min($_.Length, 160)) } | Select-Object -Last 45) -join '%0A'
