@@ -1,15 +1,14 @@
 #!/bin/sh
-# Installs or updates beanlens for the current macOS or Linux user. No sudo needed.
+# Installs or updates beanlens for the current Linux user. No sudo needed.
 #
 #   curl -fsSL https://raw.githubusercontent.com/YuuuuuuYu/beanlens/main/install.sh | sh
 #
 # It downloads the release from GitHub and checks it against the published SHA-256 list.
-# macOS: /Applications/beanlens.app (or ~/Applications)
-# Linux: ~/.local/opt/beanlens, ~/.local/bin/beanlens and a menu entry
+# It goes into ~/.local/opt/beanlens, ~/.local/bin/beanlens and a menu entry
 #
 # Options (environment variables):
 #   BEANLENS_VERSION    install this version, e.g. v0.3.0
-#   BEANLENS_FILE       install this .dmg or .tar.gz instead of downloading one
+#   BEANLENS_FILE       install this .tar.gz instead of downloading one
 #   BEANLENS_NO_LAUNCH  do not open the app when done
 set -eu
 
@@ -17,17 +16,9 @@ main() {
     repo=YuuuuuuYu/beanlens
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    case "$(uname -s)" in
-        Darwin)
-            # Rosetta reports x86_64 on Apple silicon.
-            if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = 1 ]; then want=macos-arm64.dmg; else want=macos-x64.dmg; fi
-            ;;
-        Linux)
-            [ "$(uname -m)" = x86_64 ] || fail "only 64-bit x86 Linux builds are published. See README to build from source."
-            want=linux-x64.tar.gz
-            ;;
-        *) fail "use install.ps1 on Windows" ;;
-    esac
+    [ "$(uname -s)" = Linux ] || fail "only Linux and Windows are supported. On Windows use the installer."
+    [ "$(uname -m)" = x86_64 ] || fail "only 64-bit x86 Linux builds are published. See README to build from source."
+    want=linux-x64.tar.gz
     if pgrep -x beanlens-app >/dev/null 2>&1; then fail "beanlens is running. Close it and run this again."; fi
 
     file=${BEANLENS_FILE:-}
@@ -41,11 +32,11 @@ main() {
         curl -fsSL -o "$file" "$url"
         curl -fsSL -o "$tmp/SHA256SUMS" "${url%/*}/SHA256SUMS"
         good=$(awk -v n="$name" '{ sub(/^\*/, "", $2) } $2 == n { print $1 }' "$tmp/SHA256SUMS")
-        have=$(if command -v sha256sum >/dev/null; then sha256sum "$file"; else shasum -a 256 "$file"; fi | cut -d' ' -f1)
+        have=$(sha256sum "$file" | cut -d' ' -f1)
         [ -n "$good" ] && [ "$good" = "$have" ] || fail "the download does not match its published checksum. Nothing was installed."
     fi
 
-    if [ "$want" = linux-x64.tar.gz ]; then linux; else mac; fi
+    install
 }
 
 fail() {
@@ -53,20 +44,7 @@ fail() {
     exit 1
 }
 
-mac() {
-    apps=/Applications
-    [ -w "$apps" ] || { apps=$HOME/Applications; mkdir -p "$apps"; }
-    hdiutil attach "$file" -mountpoint "$tmp/dmg" -nobrowse -quiet
-    ditto "$tmp/dmg/beanlens.app" "$tmp/beanlens.app" || { hdiutil detach "$tmp/dmg" -quiet; fail "could not copy the app"; }
-    hdiutil detach "$tmp/dmg" -quiet
-    codesign --verify --deep --strict "$tmp/beanlens.app" || fail "the app is damaged"
-    rm -rf "$apps/beanlens.app"
-    mv "$tmp/beanlens.app" "$apps/beanlens.app"
-    echo "beanlens is installed in $apps."
-    [ -n "${BEANLENS_NO_LAUNCH:-}" ] || open "$apps/beanlens.app"
-}
-
-linux() {
+install() {
     dir=$HOME/.local/opt/beanlens
     bin=$HOME/.local/bin
     data=${XDG_DATA_HOME:-$HOME/.local/share}

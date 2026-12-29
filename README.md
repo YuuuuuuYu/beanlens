@@ -49,36 +49,28 @@ The analysis is static, so it cannot see reflection, `getBean`, or SQL built at 
 
 ## Install
 
-`git` must be installed. One line downloads, checks, installs and opens the app. Run it again to update. No administrator rights needed.
+`git` must be installed. Windows and Linux are supported.
 
-**Windows** (PowerShell)
+### Windows
+
+Download from [Releases](https://github.com/YuuuuuuYu/beanlens/releases).
+
+| File | How |
+|---|---|
+| `…-windows-x64.msi` | run it to install. Adds a Start menu entry, no administrator rights needed |
+| `…-windows-x64.zip` | no installation. Unzip and run `beanlens-app.exe` |
+
+To update, run the new msi; your settings stay. To remove it, use Settings → Apps.
+
+These are early, **unsigned** builds, so "Windows protected your PC" may appear the first time. Choose **More info → Run anyway**, or right-click the download, open Properties and tick **Unblock**. For the zip, do that before unpacking.
+
+To install without the warning, run this line in PowerShell. The warning comes from a mark that **browsers** put on downloads, so it does not appear this way. The [script](install.ps1) compares the download with the SHA-256 list published in the release and stops if they differ.
 
 ```powershell
 irm https://raw.githubusercontent.com/YuuuuuuYu/beanlens/main/install.ps1 | iex
 ```
 
-**macOS, Linux**
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/YuuuuuuYu/beanlens/main/install.sh | sh
-```
-
-Installed this way, the app opens without a "Windows protected your PC" prompt, because that prompt comes from a mark that **browsers** put on downloads. The script instead compares the download with the SHA-256 list published in the release and stops if they differ. Read [install.ps1](install.ps1) and [install.sh](install.sh) first if you like. To remove it, use Settings → Apps on Windows, or move the app to the Trash on macOS. For Linux, see [below](#linux).
-
-### Download it yourself
-
-Get the file for your system from [Releases](https://github.com/YuuuuuuYu/beanlens/releases). These are early, **unsigned** builds, so the first launch shows a warning.
-
-| System | File | Then |
-|---|---|---|
-| macOS (Apple silicon) | `…-macos-arm64.dmg` | drag beanlens to Applications |
-| macOS (Intel) | `…-macos-x64.dmg` | drag beanlens to Applications |
-| Windows | `…-windows-x64.zip` | unzip, run `beanlens-app.exe` |
-| Linux | `…-linux-x64.tar.gz` | unpack, run `./beanlens-app` (needs a Vulkan driver) |
-
-macOS blocks the first launch because the app is not notarized: open it once, then choose **Open Anyway** in System Settings → Privacy & Security. On Windows, right-click the zip **before unpacking it**, open Properties and tick **Unblock**, and no warning appears. If you already unpacked it, choose **More info → Run anyway** once.
-
-The command line tool `beanlens` is in the zip and tar.gz; on macOS it is at `beanlens.app/Contents/MacOS/beanlens`.
+The command line tool `beanlens.exe` comes along. Once installed it is in `%LOCALAPPDATA%\Programs\beanlens`.
 
 ### Linux
 
@@ -138,7 +130,7 @@ sudo apt install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-de
 beanlens-app ~/work/my-spring-project
 ```
 
-| Key (cmd on macOS) | Action |
+| Key | Action |
 |---|---|
 | ctrl-1 / 2 / 3 | source / commands / split |
 | ctrl-k | find |

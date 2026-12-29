@@ -49,36 +49,28 @@ AI가 고친 Spring 코드를 **파일이 아니라 Spring 단위로** 확인하
 
 ## 설치
 
-`git`이 설치되어 있어야 합니다. 아래 한 줄이면 받고, 확인하고, 설치하고, 실행까지 합니다. 갱신할 때도 같은 줄을 다시 실행합니다. 관리자 권한은 필요 없습니다.
+`git`이 설치되어 있어야 합니다. Windows와 Linux를 지원합니다.
 
-**Windows** (PowerShell)
+### Windows
+
+[Releases](https://github.com/YuuuuuuYu/beanlens/releases)에서 받습니다.
+
+| 파일 | 쓰는 법 |
+|---|---|
+| `…-windows-x64.msi` | 실행하면 설치됩니다. 시작 메뉴에 등록되고, 관리자 권한은 필요 없습니다 |
+| `…-windows-x64.zip` | 설치하지 않고 씁니다. 압축을 풀고 `beanlens-app.exe`를 실행합니다 |
+
+갱신할 때는 새 msi를 실행하면 되고, 설정은 그대로 남습니다. 지울 때는 설정 → 앱에서 지웁니다.
+
+아직 **서명하지 않은** 초기 시험판이라 처음 실행할 때 "Windows의 PC 보호" 경고가 나올 수 있습니다. **추가 정보 → 실행**을 누르거나, 받은 파일을 우클릭 → 속성 → **차단 해제**를 켜면 됩니다. zip은 풀기 전에 켭니다. 서명 계획은 [배포와 서명](docs/signing.md)에 적었습니다.
+
+경고 없이 설치하려면 PowerShell에서 이 한 줄을 실행합니다. 경고는 **브라우저로 받은** 파일에 붙는 표시 때문에 나오므로 이 방법에서는 나오지 않습니다. 대신 [스크립트](install.ps1)가 릴리스의 SHA-256 값과 받은 파일을 견주고, 다르면 설치하지 않습니다.
 
 ```powershell
 irm https://raw.githubusercontent.com/YuuuuuuYu/beanlens/main/install.ps1 | iex
 ```
 
-**macOS, Linux**
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/YuuuuuuYu/beanlens/main/install.sh | sh
-```
-
-이렇게 설치하면 "Windows의 PC 보호" 같은 경고 창을 거치지 않습니다. 그 경고는 **브라우저로 받은** 파일에 붙는 표시 때문에 나오기 때문입니다. 대신 스크립트가 릴리스에 함께 올라간 SHA-256 값과 받은 파일을 견주고, 다르면 설치하지 않습니다. 무엇을 하는지 먼저 보고 싶으면 [install.ps1](install.ps1)과 [install.sh](install.sh)를 읽어 보세요. 지울 때는 Windows는 설정 → 앱, macOS는 앱을 휴지통으로 옮기면 됩니다. Linux는 [아래](#linux)를 보세요.
-
-### 직접 받기
-
-[Releases](https://github.com/YuuuuuuYu/beanlens/releases)에서 운영체제에 맞는 파일을 받습니다. 지금은 **서명하지 않은** 초기 시험판이라 처음 실행할 때 경고가 나옵니다. 서명 계획은 [배포와 서명](docs/signing.md)에 적었습니다.
-
-| 운영체제 | 파일 | 받은 뒤 |
-|---|---|---|
-| macOS (Apple 칩) | `…-macos-arm64.dmg` | beanlens를 응용 프로그램으로 끌어놓기 |
-| macOS (Intel) | `…-macos-x64.dmg` | beanlens를 응용 프로그램으로 끌어놓기 |
-| Windows | `…-windows-x64.zip` | 압축 풀고 `beanlens-app.exe` 실행 |
-| Linux | `…-linux-x64.tar.gz` | 압축 풀고 `./beanlens-app` 실행 (Vulkan 드라이버 필요) |
-
-macOS는 공증을 받지 않은 앱이라 처음 실행을 막습니다. 한 번 열어 본 뒤 시스템 설정 → 개인정보 보호 및 보안에서 **그래도 열기**를 누릅니다. Windows에서는 zip을 **풀기 전에** 우클릭 → 속성 → **차단 해제**를 켜면 경고가 나오지 않습니다. 이미 풀었으면 경고 창에서 **추가 정보 → 실행**을 한 번 누릅니다.
-
-명령줄 도구 `beanlens`는 zip과 tar.gz에 함께 있고, macOS에서는 `beanlens.app/Contents/MacOS/beanlens`에 있습니다.
+명령줄 도구 `beanlens.exe`도 함께 들어 있습니다. 설치하면 `%LOCALAPPDATA%\Programs\beanlens`에 있습니다.
 
 ### Linux
 
@@ -90,7 +82,7 @@ macOS는 공증을 받지 않은 앱이라 처음 실행을 막습니다. 한 �
 sudo apt install git curl libxcb1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libegl1 libvulkan1 mesa-vulkan-drivers
 ```
 
-NVIDIA 전용 드라이버를 쓰면 Vulkan은 그 드라이버에 들어 있습니다. 그다음 위의 한 줄로 설치합니다.
+NVIDIA 전용 드라이버를 쓰면 Vulkan은 그 드라이버에 들어 있습니다. 그다음 이 한 줄로 설치합니다. 갱신할 때도 같습니다. [스크립트](install.sh)가 SHA-256 값을 확인합니다. 직접 받으려면 Releases의 `…-linux-x64.tar.gz`를 풀고 `./beanlens-app`을 실행합니다.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/YuuuuuuYu/beanlens/main/install.sh | sh
@@ -138,7 +130,7 @@ sudo apt install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-de
 beanlens-app ~/work/my-spring-project
 ```
 
-| 키 (macOS는 cmd) | 동작 |
+| 키 | 동작 |
 |---|---|
 | ctrl-1 / 2 / 3 | 소스 / 명령 / 분할 |
 | ctrl-k | 찾기 |

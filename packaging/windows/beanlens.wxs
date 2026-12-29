@@ -1,0 +1,68 @@
+<!-- Windows 설치 파일. 관리자 권한 없이 지금 사용자에게만 깐다.
+     packaging/windows/msi.ps1이 만든다. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <!-- UpgradeCode를 바꾸면 갱신할 때 예전 것이 지워지지 않는다. -->
+  <Package Name="beanlens" Manufacturer="beanlens contributors" Version="$(Version)" Scope="perUser"
+           UpgradeCode="5B0C0C53-6B1B-4E52-9A5B-0F6C7D1E2A94">
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of beanlens is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="beanlens.ico" SourceFile="$(Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="beanlens.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/YuuuuuuYu/beanlens" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <!-- 설치 스크립트가 같은 폴더에 깐 파일도 덮어쓴다. -->
+    <Property Id="REINSTALLMODE" Value="amus" />
+    <!-- 갱신할 때 처음에 고른 폴더를 이어서 쓴다. -->
+    <Property Id="INSTALLFOLDER">
+      <RegistrySearch Root="HKCU" Key="Software\beanlens" Name="Folder" Type="raw" />
+    </Property>
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="beanlens" />
+      </Directory>
+    </StandardDirectory>
+    <!-- 바로 가기로 열면 사용자 폴더에서 시작한다. 설치 폴더를 잡고 있으면 갱신이 막힌다. -->
+    <StandardDirectory Id="TARGETDIR">
+      <Directory Id="HOME" Name="Home" />
+    </StandardDirectory>
+    <SetDirectory Id="HOME" Value="[%USERPROFILE]" />
+
+    <Feature Id="Main">
+      <Component Directory="INSTALLFOLDER">
+        <File Id="App" Source="$(Files)\beanlens-app.exe" KeyPath="yes" />
+      </Component>
+      <Component Directory="INSTALLFOLDER">
+        <File Source="$(Files)\beanlens.exe" KeyPath="yes" />
+      </Component>
+      <Component Directory="INSTALLFOLDER">
+        <File Source="$(Files)\LICENSE" KeyPath="yes" />
+      </Component>
+      <Component Directory="INSTALLFOLDER">
+        <File Source="$(Files)\THIRD-PARTY-LICENSES.txt" KeyPath="yes" />
+      </Component>
+      <Component Id="Entry" Directory="INSTALLFOLDER" Guid="B7B1F1C4-2F0B-4B57-8E0D-5C1B8C2D7E36">
+        <RegistryValue Root="HKCU" Key="Software\beanlens" Name="Folder" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+        <Shortcut Id="Menu" Directory="ProgramMenuFolder" Name="beanlens" Target="[#App]" WorkingDirectory="HOME"
+                  Icon="beanlens.ico" Description="Review Spring code by API, service, repository and table" />
+        <RemoveFolder On="uninstall" />
+        <!-- 설치 스크립트로 깐 것을 이어받는다. 앱 목록에 둘이 나오지 않게 한다. -->
+        <RemoveRegistryKey Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\beanlens" Action="removeOnInstall" />
+        <RemoveFile Name="uninstall.ps1" On="install" />
+      </Component>
+    </Feature>
+
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <CustomAction Id="Launch" FileRef="App" ExeCommand="" Return="asyncNoWait" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Open beanlens" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <UI>
+      <!-- 동의를 받을 약관이 없다. 라이선스 화면을 건너뛴다. -->
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="9" Condition="NOT Installed" />
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="9" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="Launch" Order="1"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed" />
+    </UI>
+  </Package>
+</Wix>

@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15-intel, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       # 줄바꿈이 바뀌면 줄 번호와 지문을 비교하는 테스트가 달라진다.
@@ -152,12 +152,12 @@ jobs:
           BEANLENS_NEED_TOMCAT: 1
           BEANLENS_E2E: 1
 
-  # 화면: 의존성이 많아 한 운영체제에서 테스트하고 나머지는 컴파일만 확인한다.
+  # 화면: 의존성이 많아 한 운영체제에서 테스트하고 다른 하나는 컴파일만 확인한다.
   app:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15-intel, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - run: git config --global core.autocrlf false

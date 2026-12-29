@@ -14,7 +14,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  MACOSX_DEPLOYMENT_TARGET: "11.0"
 
 jobs:
   # 병합하기 전에 게시를 누르면 태그가 예전 코드에 붙는다. 20분 동안 빌드한 뒤가 아니라 바로 알린다.
@@ -38,12 +37,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # macOS 서버는 모자라서 배정되지 않고 취소되는 일이 잦다. 같은 파일을 다른 종류의 서버에서도
-          # 하나씩 더 만들어(spare), 한쪽이 배정되지 않아도 게시한다. `collect`가 고른다.
-          - { name: macos-arm64, os: macos-15, target: aarch64-apple-darwin }
-          - { name: macos-x64, os: macos-15-intel, target: x86_64-apple-darwin }
-          - { name: macos-arm64, os: macos-15-intel, target: aarch64-apple-darwin, spare: -spare }
-          - { name: macos-x64, os: macos-15, target: x86_64-apple-darwin, spare: -spare }
           - { name: windows-x64, os: windows-latest, target: x86_64-pc-windows-msvc }
           # 오래된 배포판에서도 실행되게 낮은 버전에서 빌드한다.
           - { name: linux-x64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
@@ -75,22 +68,6 @@ jobs:
           mkdir -p dist stage
           "$python" packaging/licenses.py ${{ matrix.target }} THIRD-PARTY-LICENSES.txt
           case "${{ runner.os }}" in
-            macOS)
-              app="stage/beanlens.app/Contents"
-              mkdir -p "$app/MacOS" "$app/Resources"
-              cp "$bin/beanlens-app" "$bin/beanlens" "$app/MacOS/"
-              sed "s/@VERSION@/$version/g" packaging/macos/Info.plist > "$app/Info.plist"
-              cp LICENSE THIRD-PARTY-LICENSES.txt packaging/icon/beanlens.icns "$app/Resources/"
-              # 서명 없는 묶음은 "손상됨"으로 막힌다. 임시(ad-hoc) 서명을 한다.
-              codesign --force --sign - "$app/MacOS/beanlens"
-              codesign --force --sign - stage/beanlens.app
-              codesign --verify --deep --strict stage/beanlens.app
-              plutil -lint "$app/Info.plist"
-              case "${{ matrix.target }}" in aarch64-*) arch=arm64 ;; *) arch=x86_64 ;; esac
-              for b in beanlens beanlens-app; do test "$(lipo -archs "$app/MacOS/$b")" = "$arch"; done
-              ln -s /Applications stage/Applications
-              hdiutil create -volname beanlens -srcfolder stage -ov -format UDZO "dist/$name.dmg"
-              ;;
             Windows)
               mkdir "stage/$name"
               cp "$bin/beanlens-app.exe" "$bin/beanlens.exe" LICENSE THIRD-PARTY-LICENSES.txt "stage/$name/"
@@ -104,21 +81,25 @@ jobs:
           esac
           ls -l dist
 
+      - name: Installer
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = Get-ChildItem stage -Directory | Select-Object -First 1
+          $version = ($files.Name -split '-')[1].TrimStart('v')
+          packaging/windows/msi.ps1 -Files $files.FullName -Version $version -Out "dist/$($files.Name).msi"
+          # 갱신을 시험할 때만 쓴다.
+          packaging/windows/msi.ps1 -Files $files.FullName -Version 99.0.0 -Out newer.msi
+          Get-ChildItem dist
+
       # 만든 파일을 풀어서 명령줄이 동작하고 화면 프로그램이 뜬 채로 있는지 본다.
-      # 다른 종류의 서버에서 만든 여분은 여기서 실행할 수 없다.
       - name: Smoke test
-        if: ${{ !matrix.spare }}
         run: |
           set -euo pipefail
           mkdir smoke
           project="$PWD/crates/beanlens-core/tests/fixtures/shop"
           case "${{ runner.os }}" in
-            macOS)
-              hdiutil attach dist/*.dmg -mountpoint "$PWD/smoke/dmg" -nobrowse
-              cp -R smoke/dmg/beanlens.app smoke/
-              hdiutil detach smoke/dmg
-              dir="$PWD/smoke/beanlens.app/Contents/MacOS"
-              ;;
             Windows) (cd smoke && 7z x ../dist/*.zip >/dev/null); dir=$(echo "$PWD"/smoke/beanlens-*) ;;
             Linux) tar -C smoke -xzf dist/*.tar.gz; dir=$(echo "$PWD"/smoke/beanlens-*) ;;
           esac
@@ -146,7 +127,7 @@ jobs:
 
       # 설치 스크립트로 깔고, 다시 깔고(갱신), Windows에서는 지우기까지 해 본다.
       - name: Install script
-        if: ${{ !matrix.spare && runner.os != 'Windows' }}
+        if: runner.os == 'Linux'
         env:
           BEANLENS_NO_LAUNCH: 1
         run: |
@@ -154,13 +135,10 @@ jobs:
           # 앞에서 띄운 것이 남아 있으면 설치 스크립트가 멈춘다.
           pkill -x beanlens-app || true
           sleep 2
-          export BEANLENS_FILE=$(ls "$PWD"/dist/*.dmg "$PWD"/dist/*.tar.gz 2>/dev/null | head -1)
+          export BEANLENS_FILE=$(ls "$PWD"/dist/*.tar.gz)
           sh install.sh && sh install.sh
-          case "${{ runner.os }}" in
-            macOS) bin=/Applications/beanlens.app/Contents/MacOS ;;
-            Linux) bin=~/.local/bin; test -f ~/.local/share/applications/beanlens.desktop ;;
-          esac
-          "$bin/beanlens" --version
+          test -f ~/.local/share/applications/beanlens.desktop
+          ~/.local/bin/beanlens --version
       - name: Install script (Windows)
         if: runner.os == 'Windows'
         shell: powershell
@@ -179,6 +157,11 @@ jobs:
           Get-ItemProperty $key | Format-List DisplayName, DisplayVersion, UninstallString
           powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $dir 'uninstall.ps1')
           foreach ($p in $dir, $menu, $key) { if (Test-Path $p) { throw "left behind: $p" } }
+
+      - name: Installer test
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: packaging/windows/msi-test.ps1 -Msi (Get-ChildItem dist/*.msi).FullName -Newer newer.msi -Zip (Get-ChildItem dist/*.zip).FullName
 
       # Microsoft Store에 올릴 묶음. Store가 서명하므로 여기서는 서명하지 않는다.
       # 이름과 게시자는 Partner Center가 정해 준 값을 저장소 변수로 넣는다(docs/signing.md).
@@ -200,43 +183,14 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.name }}${{ matrix.spare }}
-          path: dist/*
-          if-no-files-found: error
-          overwrite: true
-
-      # 빌드나 시험이 실패했다는 표. 서버가 배정되지 않았으면 이 단계도 돌지 않으므로 둘을 구분할 수 있다.
-      - if: failure()
-        run: echo "${{ matrix.name }}${{ matrix.spare }}" > failed.txt
-      - if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: failed-${{ github.run_attempt }}-${{ matrix.name }}${{ matrix.spare }}
-          path: failed.txt
-
-  # 게시할 파일을 모은다. 배정되지 않은 서버의 것만 여분으로 메우고, 빌드나 시험이 하나라도
-  # 실패했으면 멈춘다. 브랜치에서도 돌려 게시하기 전에 확인한다.
-  collect:
-    needs: build
-    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
-        with:
-          path: all
-      - run: packaging/collect.sh all dist "$GITHUB_RUN_ATTEMPT"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release
+          name: ${{ matrix.name }}
           path: dist/*
           if-no-files-found: error
           overwrite: true
 
   publish:
-    needs: collect
-    # `needs`가 건너뛰지 않게 적는다. 여분으로 메운 실행은 앞의 `build`가 성공이 아니다.
-    if: ${{ !cancelled() && needs.collect.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -249,8 +203,9 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
-          name: release
+          pattern: "*-x64"
           path: dist
+          merge-multiple: true
       # 이 저장소의 이 커밋으로 만든 파일이라는 증명을 남긴다: gh attestation verify <파일> -R <저장소>
       - uses: actions/attest-build-provenance@v3
         continue-on-error: true
@@ -273,8 +228,8 @@ jobs:
 
   # 게시된 것을 사용자와 똑같이 한 줄로 깔아 본다. SmartScreen이 보는 "인터넷에서 받음" 표시가 없어야 한다.
   check-install:
-    needs: [collect, publish]
-    if: ${{ !cancelled() && (needs.publish.result == 'success' || github.ref_type == 'branch') }}
+    needs: [build, publish]
+    if: ${{ !cancelled() && (needs.publish.result == 'success' || (github.ref_type == 'branch' && needs.build.result == 'success')) }}
     runs-on: windows-latest
     steps:
       - shell: powershell

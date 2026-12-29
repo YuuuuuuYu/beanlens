@@ -27,18 +27,7 @@ def ico(path, sizes):
     path.write_bytes(head + b"".join(pngs))
 
 
-def icns(path):
-    kinds = [("icp4", 16), ("icp5", 32), ("ic11", 32), ("ic12", 64), ("ic07", 128), ("ic13", 256), ("ic08", 256),
-             ("ic14", 512), ("ic09", 512), ("ic10", 1024)]
-    body = b""
-    for kind, size in kinds:
-        p = draw(size)
-        body += kind.encode() + struct.pack(">I", len(p) + 8) + p
-    path.write_bytes(b"icns" + struct.pack(">I", len(body) + 8) + body)
-
-
 ico(HERE / "beanlens.ico", [16, 20, 24, 32, 40, 48, 64, 128, 256])
-icns(HERE / "beanlens.icns")
 (HERE / "beanlens.png").write_bytes(draw(256))
 # Microsoft Store 묶음에 드는 그림
 store = HERE.parent / "windows" / "store" / "Assets"
@@ -47,6 +36,5 @@ for name, size in [("StoreLogo", 50), ("Square150x150Logo", 150), ("Square44x44L
                    ("Square44x44Logo.targetsize-44_altform-unplated", 44),
                    ("Square44x44Logo.targetsize-256_altform-unplated", 256)]:
     (store / f"{name}.png").write_bytes(draw(size))
-for f in ("beanlens.ico", "beanlens.icns"):
-    im = Image.open(io.BytesIO((HERE / f).read_bytes()))
-    print(f, im.size, (HERE / f).stat().st_size)
+im = Image.open(HERE / "beanlens.ico")
+print(im.size, (HERE / "beanlens.ico").stat().st_size)
