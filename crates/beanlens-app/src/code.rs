@@ -1,5 +1,7 @@
 //! 소스 한 파일의 편집 상태.
 
+use crate::settings::View;
+use crate::workspace::preview::Preview;
 use beanlens_core::charset::{self, Charset};
 use beanlens_core::git::LineMark;
 use beanlens_core::git::history::Blame;
@@ -27,6 +29,9 @@ pub struct Code {
     pub marks: Rc<Marks>,
     pub diff: Option<Entity<DiffState>>,
     pub show_diff: bool,
+    /// 마크다운과 SVG는 미리보기가 있다
+    pub preview: Option<Preview>,
+    pub view: View,
     /// 줄마다 마지막 커밋. 디스크에 있는 내용이 기준이다
     pub blame: Option<Rc<Blame>>,
     pub _watch: Subscription,
@@ -95,6 +100,8 @@ pub fn language(path: &str) -> &'static str {
         "yml" | "yaml" => "yaml",
         "xml" | "html" => "html",
         "json" => "json",
+        "svg" => "html",
+        "md" | "markdown" => "markdown",
         _ => "text",
     }
 }

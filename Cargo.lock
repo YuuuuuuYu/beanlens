@@ -743,7 +743,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "beanlens-app"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "alacritty_terminal",
  "async-channel",
@@ -760,7 +760,7 @@ dependencies = [
 
 [[package]]
 name = "beanlens-cli"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "beanlens-core",
  "serde_json",
@@ -768,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "beanlens-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "encoding_rs",
  "quick-xml 0.43.0",
@@ -784,7 +784,7 @@ dependencies = [
 
 [[package]]
 name = "beanlens-debug"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "beanlens-core",
  "beanlens-run",
@@ -793,7 +793,7 @@ dependencies = [
 
 [[package]]
 name = "beanlens-run"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "portable-pty",
  "sysinfo 0.38.4",
@@ -2496,6 +2496,7 @@ dependencies = [
  "tree-sitter-java",
  "tree-sitter-json",
  "tree-sitter-kotlin-sg",
+ "tree-sitter-md",
  "tree-sitter-yaml",
  "unicode-bidi",
  "unicode-segmentation",
@@ -7670,6 +7671,16 @@ name = "tree-sitter-language"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0af592be68c579aa78a16846bd19422978c3c52e438523d45ff5d1bff1f9d4a"
+
+[[package]]
+name = "tree-sitter-md"
+version = "0.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8ed661bfe3c264961425f77cd89ad2998bf5d629e71ce8bab1e5d7e940d6246e"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
 
 [[package]]
 name = "tree-sitter-yaml"

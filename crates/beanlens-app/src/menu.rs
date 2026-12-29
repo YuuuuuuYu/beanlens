@@ -20,11 +20,15 @@ fn copy(text: String) -> Act {
 }
 
 /// Windows의 탐색기는 `/`가 섞인 경로를 알아보지 못한다.
-fn native(p: &Path) -> PathBuf {
+pub(super) fn native(p: &Path) -> PathBuf {
     p.components().collect()
 }
 
-fn reveal(l: Lang) -> &'static str {
+pub(super) fn open_outside(l: Lang) -> &'static str {
+    l.pick("기본 프로그램으로 열기", "Open with default app")
+}
+
+pub(super) fn reveal(l: Lang) -> &'static str {
     if cfg!(target_os = "macos") {
         l.pick("Finder에서 보기", "Reveal in Finder")
     } else if cfg!(windows) {
@@ -180,11 +184,8 @@ fn commit_menu(view: &Entity<Workspace>, mut menu: PopupMenu, c: Commit, path: O
             l.pick("비교할 커밋으로 골라 두기", "Pick for comparison"),
             Rc::new(move |t, _, cx| {
                 t.marked = Some(a.clone());
-                let say = t.t(
-                    "골라 두었습니다. 다른 커밋을 우클릭해 '골라 둔 커밋과 비교'를 누르세요",
-                    "Picked. Right-click another commit and choose 'Compare with the picked commit'",
-                );
-                t.hint = Some(say.into());
+                let say = format!("{}: {}", t.t("비교할 커밋", "Picked for comparison"), a.short());
+                t.hint = Some(say);
                 cx.notify();
             }),
         ))
@@ -258,15 +259,19 @@ pub(super) fn file_items(
         menu.item(item(view, "copy", l.pick("전체 경로 복사", "Copy absolute path"), copy(full.display().to_string())));
     if full.exists() {
         let dir = if full.is_dir() { full.clone() } else { full.parent().unwrap_or(&root).to_path_buf() };
-        menu = menu
-            .separator()
-            .item(item(view, "external-link", reveal(l), Rc::new(move |_, _, cx| cx.reveal_path(&full))))
-            .item(item(
+        menu = menu.separator();
+        if full.is_file() && !preview::runs(path) {
+            let f = full.clone();
+            menu = menu.item(item(view, "eye", open_outside(l), Rc::new(move |_, _, cx| cx.open_with_system(&f))));
+        }
+        menu = menu.item(item(view, "external-link", reveal(l), Rc::new(move |_, _, cx| cx.reveal_path(&full)))).item(
+            item(
                 view,
                 "terminal",
                 l.pick("여기서 터미널 열기", "Open terminal here"),
                 Rc::new(move |t, w, cx| t.start_job_in(dir.clone(), String::new(), JobKind::Command, w, cx)),
-            ));
+            ),
+        );
     }
     let changed = this.model.as_ref().and_then(|m| m.review.as_ref().ok()).is_some_and(|r| {
         let known = |s: Status| s != Status::Added;

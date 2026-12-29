@@ -92,8 +92,7 @@ pub(super) fn presets(view: &Entity<Workspace>, mut menu: PopupMenu, cx: &App) -
             view.update(cx, |t, cx| t.place(place.clone(), cx));
         }));
     }
-    menu.separator()
-        .label(l.pick("패널 머리의 점 여섯 개를 끌면 어디로든 옮깁니다", "Drag the six dots on a panel to move it"))
+    menu
 }
 
 impl Workspace {
@@ -267,7 +266,7 @@ impl Workspace {
             .flex_none()
             .cursor_grab()
             .icon(icon("grip-vertical").size(px(13.)).text_color(cx.theme().muted_foreground))
-            .tooltip(l.pick("끌어서 옮기기. 누르면 자리를 고릅니다", "Drag to move, click to choose a side"));
+            .tooltip(l.pick("패널 이동", "Move panel"));
         let dragged = view.downgrade();
         grip.interactivity().on_drag(Carry, move |_, _, _, cx| {
             let _ = dragged.update(cx, |t, cx| {

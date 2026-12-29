@@ -128,6 +128,8 @@ pub fn file(name: &str) -> (&'static str, Tone) {
         "kt" | "kts" => ("file-code", Tone::Violet),
         "xml" => ("code", Tone::Teal),
         "sql" => ("database", Tone::Teal),
+        "md" | "markdown" => ("file-text", Tone::Blue),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff" | "svg" => ("image", Tone::Violet),
         "yml" | "yaml" | "properties" => ("file-cog", Tone::Pink),
         _ => ("file-text", Tone::Gray),
     }

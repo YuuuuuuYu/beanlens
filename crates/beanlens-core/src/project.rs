@@ -50,6 +50,18 @@ pub struct Project {
     pub files: Vec<Arc<FileFacts>>,
     /// 크기 때문에 읽지 않은 파일
     pub skipped: Vec<String>,
+    /// 분석하지 않는 나머지 파일: 문서, 그림, 화면 파일 등. 이름만 안다
+    pub others: Vec<String>,
+}
+
+/// 빌드 결과와 내려받은 것이 든 폴더. 소스 안에서는 `build` 같은 이름이 패키지일 수 있다.
+pub fn is_output(dir: &str, in_src: bool) -> bool {
+    dir == "node_modules" || (!in_src && matches!(dir, "target" | "build" | "out" | "bin" | "dist"))
+}
+
+/// 운영체제가 폴더마다 만들어 두는 파일
+fn is_litter(name: &str) -> bool {
+    matches!(name, ".DS_Store" | "Thumbs.db" | "desktop.ini")
 }
 
 pub fn kind_of(path: &str) -> Option<FileKind> {
@@ -123,10 +135,11 @@ pub fn canonical(p: &Path) -> std::io::Result<PathBuf> {
 impl Project {
     pub fn open(root: &Path) -> std::io::Result<Self> {
         let root = canonical(root)?;
-        let mut paths = vec![];
-        let mut skipped = vec![];
-        walk(&root, &root, false, &mut paths, &mut skipped)?;
+        let mut found = Found::default();
+        walk(&root, &root, false, &mut found)?;
+        let Found { mut paths, skipped, mut others } = found;
         paths.sort();
+        others.sort();
         let next = AtomicUsize::new(0);
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(8);
         let mut files: Vec<Arc<FileFacts>> = std::thread::scope(|s| {
@@ -148,7 +161,7 @@ impl Project {
             hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
         });
         files.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(Self { root, files, skipped })
+        Ok(Self { root, files, skipped, others })
     }
 
     /// 바뀐 파일만 다시 읽는다. 지워진 파일은 뺀다.
@@ -156,8 +169,17 @@ impl Project {
         for p in paths {
             self.files.retain(|f| f.path != *p);
             let full = self.root.join(p);
-            if kind_of(p).is_some()
-                && full.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() <= MAX_FILE)
+            let Some(m) = full.symlink_metadata().ok().filter(|m| m.is_file()) else {
+                self.others.retain(|o| o != p);
+                continue;
+            };
+            if kind_of(p).is_none() {
+                if let Err(i) = self.others.binary_search(p)
+                    && !is_litter(p.rsplit('/').next().unwrap_or(p))
+                {
+                    self.others.insert(i, p.clone());
+                }
+            } else if m.len() <= MAX_FILE
                 && let Some(src) = read_lossy(&full)
             {
                 self.files.push(Arc::new(parse_file(p, &src)));
@@ -191,13 +213,14 @@ impl Project {
     }
 }
 
-fn walk(
-    root: &Path,
-    dir: &Path,
-    in_src: bool,
-    out: &mut Vec<String>,
-    skipped: &mut Vec<String>,
-) -> std::io::Result<()> {
+#[derive(Default)]
+struct Found {
+    paths: Vec<String>,
+    skipped: Vec<String>,
+    others: Vec<String>,
+}
+
+fn walk(root: &Path, dir: &Path, in_src: bool, out: &mut Found) -> std::io::Result<()> {
     for e in std::fs::read_dir(dir)? {
         let Ok(e) = e else { continue };
         let Ok(t) = e.file_type() else { continue };
@@ -205,16 +228,17 @@ fn walk(
         let Some(name) = name.to_str() else { continue };
         // 심볼릭 링크는 프로젝트 밖으로 나가거나 순환할 수 있어 따라가지 않는다.
         if t.is_dir() {
-            let build_dir = matches!(name, "target" | "build" | "out" | "bin" | "node_modules" | "dist");
-            if !name.starts_with('.') && (in_src || !build_dir) {
-                let _ = walk(root, &e.path(), in_src || name == "src", out, skipped);
+            if !name.starts_with('.') && !is_output(name, in_src) {
+                let _ = walk(root, &e.path(), in_src || name == "src", out);
             }
-        } else if t.is_file() && kind_of(name).is_some() {
+        } else if t.is_file() && !is_litter(name) {
             let rel = e.path().strip_prefix(root).unwrap_or(&e.path()).to_string_lossy().replace('\\', "/");
-            if e.metadata().map(|m| m.len()).unwrap_or(0) > MAX_FILE {
-                skipped.push(rel);
+            if kind_of(name).is_none() {
+                out.others.push(rel);
+            } else if e.metadata().map(|m| m.len()).unwrap_or(0) > MAX_FILE {
+                out.skipped.push(rel);
             } else {
-                out.push(rel);
+                out.paths.push(rel);
             }
         }
     }
@@ -313,6 +337,28 @@ mod tests {
         assert_eq!(module_of("src/main/java/A.java"), "");
         assert_eq!(kind_of("src/main/resources/application-dev.yml"), Some(FileKind::Config));
         assert_eq!(kind_of("README.md"), None);
+    }
+
+    #[test]
+    fn lists_every_file_but_not_build_output() {
+        let d = tempfile::tempdir().unwrap();
+        let put = |p: &str| {
+            let f = d.path().join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "x").unwrap();
+        };
+        let shown = ["README.md", "docs/a.png", "src/main/java/a/build/A.java", "src/main/resources/static/app.js"];
+        let hidden = ["build/x.txt", ".git/HEAD", "node_modules/x/i.js", "src/main/web/node_modules/i.js", ".DS_Store"];
+        shown.iter().chain(&hidden).for_each(|p| put(p));
+        let mut p = Project::open(d.path()).unwrap();
+        assert_eq!(p.others, ["README.md", "docs/a.png", "src/main/resources/static/app.js"]);
+        assert_eq!(p.files.len(), 1);
+        put("docs/b.svg");
+        std::fs::remove_file(d.path().join("README.md")).unwrap();
+        let changed = ["docs/b.svg", "docs/a.png", "README.md", "docs/Thumbs.db"].map(String::from);
+        put("docs/Thumbs.db");
+        p.refresh(&changed);
+        assert_eq!(p.others, ["docs/a.png", "docs/b.svg", "src/main/resources/static/app.js"]);
     }
 
     #[test]

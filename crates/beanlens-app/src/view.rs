@@ -189,10 +189,7 @@ impl Workspace {
             .label(label)
             .icon(small("git-compare").text_color(Tone::Orange.color(cx)))
             .dropdown_caret(true)
-            .tooltip(self.t(
-                "여기와 비교해 바뀐 것을 '변경' 탭과 '변경 비교'에 보여줍니다",
-                "The Changes tab and Compare show what differs from this",
-            ))
+            .tooltip(self.t("비교 기준", "Compare with"))
             .dropdown_menu(move |menu, _, cx| {
                 let this = view.read(cx);
                 let repo = this.repo();
@@ -305,6 +302,7 @@ impl Workspace {
                         .item(limit(l.pick("30분", "30 minutes"), min == Some(30), |s| s.agent_minutes = Some(30)))
                         .item(limit(l.pick("2시간", "2 hours"), min == Some(120), |s| s.agent_minutes = Some(120)))
                 })
+                .submenu(l.pick("아이콘", "Icons"), window, cx, move |m, _, _| legend(l, m))
                 .submenu(l.pick("추가 기능", "Extras"), window, cx, move |m, _, _| {
                     m.item(extra(l.pick("API 호출", "API calls"), api, |s| s.api_call = !s.api_call))
                 })
@@ -313,7 +311,6 @@ impl Workspace {
 
     fn welcome(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let recent = self.settings.recent.clone();
-        let muted = cx.theme().muted_foreground;
         v_flex()
             .size_full()
             .items_center()
@@ -321,15 +318,6 @@ impl Workspace {
             .gap_4()
             .child(img(crate::assets::LOGO_LARGE).size(px(88.)))
             .child(div().text_size(px(20.)).font_semibold().child("beanlens"))
-            .child(
-                div().text_color(muted).child(
-                    self.t(
-                        "바뀐 Spring 코드를 API → 서비스 → 저장소 → 테이블 흐름으로 확인합니다",
-                        "Review Spring changes as API → service → repository → table flows",
-                    )
-                    .to_string(),
-                ),
-            )
             .children(self.notice.clone().map(|n| div().max_w(px(560.)).text_color(cx.theme().danger).child(n)))
             .child(
                 Button::new("open")
@@ -364,49 +352,34 @@ impl Workspace {
             f.extend(r.others.iter().map(|o| o.path.as_str()));
             f.len()
         });
-        let base = if self.base == "HEAD" {
-            l.pick("마지막 커밋", "the last commit").into()
-        } else {
-            short_id(&self.base)
-        };
         let tabs = [
             (NavTab::Changes, l.pick("변경", "Changes"), "git-compare", Tone::Orange),
             (NavTab::Structure, l.pick("구조", "Structure"), "route", Tone::Blue),
             (NavTab::Files, l.pick("파일", "Files"), "folder", Tone::Teal),
             (NavTab::History, l.pick("히스토리", "History"), "history", Tone::Violet),
         ];
-        let about: String = match (self.tab, l) {
-            (NavTab::Changes, Lang::Ko) => format!("{base} 뒤에 바뀐 것"),
-            (NavTab::Changes, Lang::En) => format!("Changed since {base}"),
-            (NavTab::Structure, Lang::Ko) => "API를 펼치면 서비스와 쿼리까지의 흐름이 나옵니다".into(),
-            (NavTab::Structure, Lang::En) => "Expand an API to follow it down to the queries".into(),
-            (NavTab::Files, Lang::Ko) => "폴더 그대로의 파일입니다. 우클릭하면 할 수 있는 일이 나옵니다".into(),
-            (NavTab::Files, Lang::En) => "Files as they are on disk. Right-click for actions".into(),
-            (NavTab::History, Lang::Ko) => "커밋을 누르면 바뀐 내용이 나옵니다. 우클릭하면 비교할 수 있습니다".into(),
-            (NavTab::History, Lang::En) => "Click a commit to see its changes. Right-click to compare".into(),
-        };
         let at = tabs.iter().position(|(t, ..)| *t == self.tab).unwrap_or(0);
         let empty = self.rows.borrow().is_empty();
         let message = if let Some(e) = &self.error {
             e.clone()
         } else if self.model.is_none() {
-            self.t("프로젝트를 읽는 중입니다", "Reading the project").into()
+            self.t("읽는 중…", "Reading…").into()
         } else if !self.filter.read(cx).value().trim().is_empty() {
-            self.t("찾는 내용이 없습니다", "Nothing found").into()
+            self.t("결과 없음", "No results").into()
         } else if self.tab == NavTab::Changes {
             match self.model.as_ref().map(|m| &m.review) {
                 Some(Err(e)) => e.clone(),
-                _ => self.t("기준과 비교해 바뀐 것이 없습니다", "Nothing has changed since the base").into(),
+                _ => self.t("변경 없음", "No changes").into(),
             }
         } else if self.tab == NavTab::History {
             match (&self.history.error, self.repo()) {
                 (_, None) => self.t("git 저장소가 아닙니다", "Not a git repository").into(),
                 (Some(e), _) => e.clone(),
-                _ if self.history.loading => self.t("커밋을 읽는 중입니다", "Reading commits").into(),
-                _ => self.t("커밋이 없습니다", "No commits").into(),
+                _ if self.history.loading => self.t("읽는 중…", "Reading…").into(),
+                _ => self.t("커밋 없음", "No commits").into(),
             }
         } else {
-            self.t("Spring 진입점을 찾지 못했습니다", "No Spring entry points found").into()
+            self.t("Spring 진입점 없음", "No Spring entry points").into()
         };
         let rows = self.rows.clone();
         let (view, all) = (cx.entity(), self.rows.clone());
@@ -448,21 +421,14 @@ impl Workspace {
             .children(history)
             .child(
                 h_flex()
-                    .px_3()
-                    .pt_2()
-                    .gap_1()
-                    .items_center()
-                    .text_size(px(12.))
-                    .text_color(muted)
-                    .child(div().flex_1().min_w_0().truncate().child(about))
-                    .children((self.tab == NavTab::Changes).then(|| self.group_switch(cx)))
-                    .child(self.legend(cx)),
-            )
-            .child(
-                div()
                     .px_2()
                     .py_2()
-                    .child(Input::new(&self.filter).small().cleanable(true).prefix(small("search").text_color(muted))),
+                    .gap_1p5()
+                    .items_center()
+                    .child(div().flex_1().min_w_0().child(
+                        Input::new(&self.filter).small().cleanable(true).prefix(small("search").text_color(muted)),
+                    ))
+                    .children((self.tab == NavTab::Changes).then(|| self.group_switch(cx))),
             )
             .child(
                 div()
@@ -494,46 +460,6 @@ impl Workspace {
                 t.settings.save();
                 t.rebuild(cx);
             }))
-    }
-
-    /// 그림과 색의 뜻
-    fn legend(&self, _: &mut Context<Self>) -> impl IntoElement + use<> {
-        let l = self.lang;
-        Button::new("legend")
-            .ghost()
-            .xsmall()
-            .icon(small("info"))
-            .tooltip(l.pick("그림과 색의 뜻", "What the icons and colors mean"))
-            .dropdown_menu(move |menu, _, _| {
-                let marks = [
-                    (Mark::Controller, l.pick("컨트롤러: 요청을 받는 곳", "Controller: receives requests")),
-                    (Mark::Service, l.pick("서비스: 업무 처리", "Service: business logic")),
-                    (Mark::Repository, l.pick("저장소·매퍼: DB로 가는 곳", "Repository or mapper: talks to the DB")),
-                    (Mark::Query, l.pick("쿼리: 실행되는 SQL", "Query: the SQL that runs")),
-                    (Mark::Component, l.pick("그 밖의 클래스", "Other classes")),
-                    (Mark::Warning, l.pick("실수하기 쉬워 확인할 곳", "Worth checking: easy to get wrong")),
-                ];
-                let states = [
-                    (Status::Changed, l.pick("내용이 바뀜", "Edited")),
-                    (Status::Added, l.pick("새로 생김", "New")),
-                    (Status::Removed, l.pick("없어짐", "Gone")),
-                    (Status::Affected, l.pick("그대로지만 바뀐 코드를 부름", "Untouched, but calls changed code")),
-                ];
-                let mut menu = menu.label(l.pick("그림: 무엇인가", "Icon: what it is"));
-                for (m, text) in marks {
-                    menu = menu.item(PopupMenuItem::element(move |_, cx| {
-                        let (p, tone) = look::mark(m).unwrap_or(("box", Tone::Gray));
-                        h_flex().gap_2().items_center().child(small(p).text_color(tone.color(cx))).child(text)
-                    }));
-                }
-                menu = menu.separator().label(l.pick("오른쪽 표시: 어떻게 바뀌었나", "Right side: how it changed"));
-                for (s, text) in states {
-                    menu = menu.item(PopupMenuItem::element(move |_, cx| {
-                        h_flex().gap_2().items_center().child(status_chip(l, s, cx)).child(text)
-                    }));
-                }
-                menu
-            })
     }
 
     // ── 소스 ────────────────────────────────────────────────
@@ -582,7 +508,7 @@ impl Workspace {
         out
     }
 
-    /// 아무것도 열지 않았을 때: 무엇부터 할 수 있는지
+    /// 아무것도 열지 않았을 때: 자주 쓰는 단축키
     fn source_empty(&self, cx: &mut Context<Self>) -> AnyElement {
         let l = self.lang;
         let muted = cx.theme().muted_foreground;
@@ -606,11 +532,6 @@ impl Workspace {
             .justify_center()
             .p_6()
             .gap_4()
-            .child(icon("route").size(px(36.)).text_color(Tone::Blue.color(cx).opacity(0.7)))
-            .child(div().text_center().child(l.pick(
-                "목록에서 API나 메서드를 고르면 소스를 보여줍니다",
-                "Pick an API or method in the list to see its source",
-            )))
             .child(v_flex().gap_2().children(tips.into_iter().map(|(k, text)| {
                 h_flex()
                     .gap_2()
@@ -645,14 +566,7 @@ impl Workspace {
                     t.toggle_diff(&ToggleDiff, w, cx);
                 }
             }));
-        let tip = if n == 0 {
-            l.pick("비교 기준과 같습니다. 바뀐 줄이 없습니다", "Same as the base, nothing changed")
-        } else {
-            l.pick(
-                "이 파일에서 무엇이 바뀌었는지 전과 후를 한 화면에서 봅니다",
-                "See what changed in this file, before and after",
-            )
-        };
+        let tip = l.pick("변경 비교", "Compare");
         let action = self.key_context();
         div()
             .id("view-switch")
@@ -670,8 +584,13 @@ impl Workspace {
             let pane = self.patch_pane(p, cx);
             return self.with_debug(pane, cx);
         }
+        if let Some(v) = self.viewer.as_ref().filter(|_| self.active.is_none()) {
+            let pane = self.viewer_pane(v, cx);
+            return self.with_debug(pane, cx);
+        }
         let banners = self.banners(cx);
-        let blame = self.active.and_then(|a| self.blame_line(&self.codes[a], cx));
+        let blame = self.active.map(|a| &self.codes[a]).filter(|c| c.view != View::Preview || c.preview.is_none());
+        let blame = blame.and_then(|c| self.blame_line(c, cx));
         let Some(c) = self.active.map(|a| &self.codes[a]) else {
             let empty = v_flex()
                 .size_full()
@@ -689,10 +608,9 @@ impl Workspace {
         };
         // 저절로 저장하므로 단추 대신 상태만 보인다.
         let saved = match (c.dirty, self.settings.auto_save) {
-            _ if c.readonly || removed => None,
-            (true, true) => Some((l.pick("저장 대기", "Saving soon"), Tone::Orange)),
-            (true, false) => Some((l.pick("저장 안 됨", "Unsaved"), Tone::Orange)),
-            (false, _) => Some((l.pick("저장됨", "Saved"), Tone::Gray)),
+            _ if c.readonly || removed || !c.dirty => None,
+            (_, true) => Some(l.pick("저장 대기", "Saving soon")),
+            _ => Some(l.pick("저장 안 됨", "Unsaved")),
         };
         let untidy = self.untidy;
         let head = v_flex()
@@ -709,13 +627,17 @@ impl Workspace {
                     .child(icon(picture).size(px(15.)).flex_none().text_color(tone.color(cx)))
                     .map(|d| match title {
                         Some(t) => d
-                            .when(t.kind == Kind::Entry && !t.lead.is_empty(), |d| d.child(look::verb(t.lead.clone(), cx)))
+                            .when(t.kind == Kind::Entry && !t.lead.is_empty(), |d| {
+                                d.child(look::verb(t.lead.clone(), cx))
+                            })
                             .child(div().min_w_0().truncate().font_semibold().child(t.label.clone()))
                             .children(t.status.map(|s| status_chip(l, s, cx))),
                         None => d.child(div().min_w_0().truncate().font_semibold().child(name.clone())),
                     })
                     .child(div().flex_1())
-                    .when(!removed, |d| d.child(self.view_switch(c, cx)))
+                    .children(picture_of(c).and_then(|p| self.zoom_bar(p, cx)))
+                    .children(self.preview_switch(c, cx))
+                    .when(!removed && c.preview.is_none(), |d| d.child(self.view_switch(c, cx)))
                     .child(self.more_menu(c, cx)),
             )
             .child(
@@ -725,18 +647,18 @@ impl Workspace {
                     .text_size(px(12.))
                     .text_color(muted)
                     .child(div().min_w_0().truncate().child(c.path.clone()))
-                    .when(c.charset != beanlens_core::charset::UTF_8, |d| d.child(look::chip(c.charset.name(), Tone::Pink, cx)))
+                    .children(picture_of(c).and_then(Self::picture_facts).map(|f| div().flex_none().child(f)))
+                    .when(c.charset != beanlens_core::charset::UTF_8, |d| {
+                        d.child(look::chip(c.charset.name(), Tone::Pink, cx))
+                    })
                     .child(div().flex_1())
-                    .children(saved.map(|(text, tone)| {
+                    .children(saved.map(|text| {
                         h_flex()
                             .flex_none()
                             .gap_1()
                             .items_center()
-                            .text_color(tone.color(cx))
-                            .child(match tone {
-                                Tone::Gray => small("check"),
-                                _ => small("circle-dot"),
-                            })
+                            .text_color(Tone::Orange.color(cx))
+                            .child(small("circle-dot"))
                             .child(text)
                     }))
                     .when(self.current_entry(cx).is_some(), |d| {
@@ -746,7 +668,7 @@ impl Workspace {
                                 .outline()
                                 .icon(small("send").text_color(Tone::Blue.color(cx)))
                                 .label(self.t("요청 보내기", "Send request").to_string())
-                                .tooltip(self.t("이 API로 요청 보내기", "Send a request to this API").to_string())
+                                .tooltip(self.t("요청 보내기", "Send request").to_string())
                                 .on_click(cx.listener(|t, _, w, cx| t.open_request(w, cx))),
                         )
                     })
@@ -762,11 +684,7 @@ impl Workspace {
                                 .icon(small("wand-sparkles").text_color(Tone::Violet.color(cx)))
                                 .label(label)
                                 .tooltip_with_action(
-                                    l.pick(
-                                        "바뀐 줄 가운데 들여쓰기나 import 순서가 프로젝트와 다른 줄만 맞춥니다. 코드의 뜻은 바뀌지 않습니다",
-                                        "Fixes only changed lines whose indentation or import order differs from the project. The code itself stays the same",
-                                    )
-                                    .to_string(),
+                                    l.pick("바뀐 줄 서식 맞추기", "Format changed lines").to_string(),
                                     &TidyChanged,
                                     Some(&self.key_context()),
                                 )
@@ -803,7 +721,7 @@ impl Workspace {
         let body = match &c.diff {
             Some(d) if c.show_diff => {
                 if d.read(cx).files().is_empty() {
-                    let m = self.t("기준과 비교해 바뀐 줄이 없습니다", "No changed lines since the base").to_string();
+                    let m = self.t("바뀐 줄 없음", "No changed lines").to_string();
                     div().p_4().text_color(muted).child(m).into_any_element()
                 } else {
                     let from = if self.base == "HEAD" {
@@ -848,9 +766,12 @@ impl Workspace {
                         .into_any_element()
                 }
             }
+            _ if c.view == View::Preview && c.preview.is_some() => {
+                c.preview.as_ref().map(|p| self.preview_body(c, p, cx)).unwrap_or_else(|| div().into_any_element())
+            }
             _ => {
                 let editor = c.editor.clone();
-                div()
+                let code = div()
                     .size_full()
                     .capture_any_mouse_down(cx.listener(move |t, e: &MouseDownEvent, _, cx| {
                         let hit = editor.read(cx).hit_test(e.position);
@@ -866,8 +787,27 @@ impl Workspace {
                     }))
                     .child(
                         Editor::new(&c.editor).h(relative(1.)).appearance(false).bordered(false).readonly(c.readonly),
-                    )
-                    .into_any_element()
+                    );
+                match c.preview.as_ref().filter(|_| c.view == View::Split) {
+                    None => code.into_any_element(),
+                    Some(p) => {
+                        let shown = self.preview_body(c, p, cx);
+                        // 좁으면 위아래로 나눈다.
+                        let tall = self.is_tall(Pane::Source);
+                        let group = if tall { v_resizable("preview-tall") } else { h_resizable("preview-wide") };
+                        group
+                            .child(resizable_panel().size_range(px(120.)..Pixels::MAX).child(code))
+                            .child(
+                                resizable_panel().size_range(px(120.)..Pixels::MAX).child(
+                                    div()
+                                        .size_full()
+                                        .border_color(border)
+                                        .map(|d| if tall { d.border_t_1() } else { d.border_l_1() }.child(shown)),
+                                ),
+                            )
+                            .into_any_element()
+                    }
+                }
             }
         };
         let others: Vec<(usize, String)> = self
@@ -882,22 +822,12 @@ impl Workspace {
             .child(head)
             .children(banners)
             .when(removed, |d| {
-                d.child(banner(
-                    self.t(
-                        "지금은 없는 코드입니다. 기준 시점의 내용입니다",
-                        "This code no longer exists. Showing the base version",
-                    )
-                    .into(),
-                    cx.theme().danger,
-                ))
+                d.child(banner(self.t("삭제됨 (읽기 전용)", "Deleted (read-only)").into(), cx.theme().danger))
             })
             .when(c.readonly && !removed, |d| {
                 d.child(banner(
-                    self.t(
-                        "글자가 깨져 있어 보기만 할 수 있습니다. 고치면 원본이 상합니다",
-                        "Some characters could not be read, so this file is read-only",
-                    )
-                    .into(),
+                    self.t("읽기 전용: 읽지 못한 글자가 있음", "Read-only: some characters could not be decoded")
+                        .into(),
                     cx.theme().info,
                 ))
             })
@@ -905,8 +835,8 @@ impl Workspace {
                 d.child(
                     banner(
                         self.t(
-                            "고치는 사이에 다른 곳에서 이 파일이 바뀌었습니다. 저장하지 않았습니다",
-                            "This file changed elsewhere while you were editing. Nothing was saved",
+                            "다른 곳에서 바뀐 파일입니다. 저장하지 않았습니다",
+                            "The file changed on disk. Not saved",
                         )
                         .into(),
                         cx.theme().warning,
@@ -971,7 +901,7 @@ impl Workspace {
                         }
                     };
                     menu = menu
-                        .label(l.pick("서식 맞추기 (들여쓰기, import 순서)", "Format (indentation, import order)"))
+                        .label(l.pick("서식 맞추기", "Format"))
                         .item(
                             PopupMenuItem::new(l.pick("바뀐 줄만", "Changed lines only"))
                                 .icon(icon("wand-sparkles"))
@@ -1058,10 +988,7 @@ impl Workspace {
         }
         let (l, id) = (self.lang, j.id);
         let found = self.why.get(&id).cloned().flatten();
-        let text = found
-            .as_ref()
-            .map(|w| w.text.clone())
-            .unwrap_or_else(|| l.pick("까닭은 아래 출력을 확인하세요", "See the output below for the reason").into());
+        let text = found.as_ref().map(|w| w.text.clone());
         let at = found.as_ref().and_then(|w| w.at.clone());
         let jdk = found.as_ref().is_some_and(|w| w.jdk);
         let view = cx.entity();
@@ -1078,11 +1005,9 @@ impl Workspace {
                         .gap_2()
                         .items_center()
                         .child(icon("triangle-alert").size(px(14.)).flex_none().text_color(Tone::Red.color(cx)))
-                        .child(
-                            div().font_semibold().child(l.pick("실행하지 못했습니다", "The run failed").to_string()),
-                        ),
+                        .child(div().font_semibold().child(l.pick("실행 실패", "Run failed").to_string())),
                 )
-                .child(div().child(text))
+                .children(text)
                 .child(
                     h_flex()
                         .gap_2()
@@ -1128,104 +1053,31 @@ impl Workspace {
         )
     }
 
-    /// 아직 띄운 것이 없을 때: 이 자리에서 할 수 있는 세 가지
+    /// 아직 띄운 것이 없을 때
     fn commands_empty(&self, cx: &mut Context<Self>) -> AnyElement {
         let l = self.lang;
-        let t = cx.theme();
-        let (muted, border, back) = (t.muted_foreground, t.border, t.background);
-        let card = |picture: &str, tone: Tone, name: &'static str, text: &'static str, cx: &App| {
-            v_flex()
-                .p_3()
-                .gap_1p5()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(border)
-                .bg(back)
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(icon(picture).size(px(15.)).flex_none().text_color(tone.color(cx)))
-                        .child(div().font_semibold().child(name)),
-                )
-                .child(div().text_size(px(12.)).text_color(muted).child(text))
+        let button = |id: &'static str, picture: &str, tone: Tone, name: &'static str, cx: &App| {
+            Button::new(id).small().outline().icon(small(picture).text_color(tone.color(cx))).label(name)
         };
-        let run = card(
-            "play",
-            Tone::Green,
-            l.pick("애플리케이션 실행", "Run the application"),
-            l.pick(
-                "Gradle이나 Maven으로 빌드해 실행하고 로그를 여기에 보여줍니다. 디버그는 중단점에서 멈춥니다",
-                "Builds with Gradle or Maven, runs it, and shows the log here. Debug stops at breakpoints",
-            ),
-            cx,
-        )
-        .child(
-            h_flex()
-                .gap_2()
-                .child(
-                    Button::new("empty-run")
-                        .xsmall()
-                        .outline()
-                        .icon(small("play").text_color(Tone::Green.color(cx)))
-                        .label(l.pick("실행", "Run"))
-                        .on_click(cx.listener(|t, _, w, cx| t.run_selected(false, w, cx))),
-                )
-                .child(
-                    Button::new("empty-debug")
-                        .xsmall()
-                        .outline()
-                        .icon(small("debug").text_color(Tone::Orange.color(cx)))
-                        .label(l.pick("디버그", "Debug"))
-                        .on_click(cx.listener(|t, _, w, cx| t.run_selected(true, w, cx))),
-                ),
-        );
-        let agent = card(
-            "bot",
-            Tone::Violet,
-            l.pick("에이전트 실행", "Run an agent"),
-            l.pick(
-                "아래 칸에 claude 같은 명령을 적습니다. 동시에 돌릴 수를 넘으면 차례를 기다립니다",
-                "Type a command such as claude below. Agents beyond the limit wait their turn",
-            ),
-            cx,
-        );
-        let term = card(
-            "terminal",
-            Tone::Gray,
-            l.pick("터미널", "Terminal"),
-            l.pick("프로젝트 폴더에서 셸을 엽니다", "Opens a shell in the project folder"),
-            cx,
-        )
-        .child(
-            h_flex().child(
-                Button::new("empty-terminal")
-                    .xsmall()
-                    .outline()
-                    .icon(small("terminal"))
-                    .label(l.pick("터미널 열기", "Open terminal"))
-                    .on_click(cx.listener(|t, _, w, cx| t.start_job(String::new(), JobKind::Command, w, cx))),
-            ),
-        );
-        v_flex()
+        h_flex()
             .size_full()
             .items_center()
             .justify_center()
+            .flex_wrap()
             .p_4()
-            .child(if self.is_wide(Pane::Commands) {
-                // 위나 아래에 두면 높이가 모자란다. 옆으로 늘어놓는다.
-                let one = |c: Div| c.flex_1().min_w_0();
-                h_flex()
-                    .w_full()
-                    .max_w(px(1100.))
-                    .gap_3()
-                    .items_stretch()
-                    .child(one(run))
-                    .child(one(agent))
-                    .child(one(term))
-            } else {
-                v_flex().w_full().max_w(px(440.)).gap_3().child(run).child(agent).child(term)
-            })
+            .gap_2()
+            .child(
+                button("empty-run", "play", Tone::Green, l.pick("실행", "Run"), cx)
+                    .on_click(cx.listener(|t, _, w, cx| t.run_selected(false, w, cx))),
+            )
+            .child(
+                button("empty-debug", "debug", Tone::Orange, l.pick("디버그", "Debug"), cx)
+                    .on_click(cx.listener(|t, _, w, cx| t.run_selected(true, w, cx))),
+            )
+            .child(
+                button("empty-terminal", "terminal", Tone::Gray, l.pick("새 터미널", "New terminal"), cx)
+                    .on_click(cx.listener(|t, _, w, cx| t.start_job(String::new(), JobKind::Command, w, cx))),
+            )
             .into_any_element()
     }
 
@@ -1351,7 +1203,7 @@ impl Workspace {
                         .icon(small("terminal"))
                         .label(self.t("새 터미널", "New terminal").to_string())
                         .tooltip_with_action(
-                            self.t("프로젝트 폴더에서 셸 열기", "Open a shell in the project folder").to_string(),
+                            self.t("새 터미널", "New terminal").to_string(),
                             &NewTerminal,
                             Some("Workspace"),
                         )
@@ -1417,19 +1269,14 @@ impl Workspace {
                             .on_click(cx.listener(|t, _, w, cx| t.run_command(w, cx))),
                     ),
             )
-            .child(h_flex().h(px(20.)).gap_1().items_center().text_size(px(12.)).text_color(muted).map(|d| {
-                if !agent {
-                    return d.child(
-                        div().truncate().child(
-                            self.t(
-                                "프로젝트 폴더에서 바로 실행합니다. 수 제한을 받지 않습니다",
-                                "Runs right away in the project folder, outside the agent limit",
-                            )
-                            .to_string(),
-                        ),
-                    );
-                }
-                d.child(self.t("동시에 실행할 에이전트", "Agents at once").to_string())
+            .children(agent.then(|| {
+                h_flex()
+                    .h(px(20.))
+                    .gap_1()
+                    .items_center()
+                    .text_size(px(12.))
+                    .text_color(muted)
+                    .child(self.t("동시 실행", "Agents at once").to_string())
                     .child(
                         Button::new("fewer")
                             .ghost()
@@ -1454,17 +1301,6 @@ impl Workspace {
                             .disabled(n >= 32)
                             .on_click(cx.listener(move |t, _, _, cx| t.set_agents(n + 1, cx))),
                     )
-                    .when(n > 1, |d| {
-                        d.child(
-                            div().flex_1().min_w_0().truncate().text_color(Tone::Orange.color(cx)).child(
-                                self.t(
-                                    "같은 파일을 함께 고치면 서로 덮어쓸 수 있습니다",
-                                    "Agents editing the same file can overwrite each other",
-                                )
-                                .to_string(),
-                            ),
-                        )
-                    })
             }));
         panel.child(entry).into_any_element()
     }
@@ -1484,7 +1320,6 @@ impl Workspace {
                 d.children(m.project.boot_version().map(|b| part("power", Tone::Green, format!("Spring Boot {b}"))))
                     .child(part("globe", Tone::Blue, format!("API {api}")))
                     .child(part("code", Tone::Teal, format!("{} {}", self.t("쿼리", "queries"), m.index.queries.len())))
-                    .child(format!("{} {:.2}{}", self.t("읽는 데", "read in"), m.took.as_secs_f32(), self.t("초", "s")))
             }
             None => d,
         });
@@ -1526,7 +1361,6 @@ impl Workspace {
             Ok(c) => {
                 let v = c.jdk.as_ref().map(|j| j.version.clone()).unwrap_or_else(|| "?".into());
                 let at = c.jdk.as_ref().map(|j| j.home.display().to_string()).unwrap_or_default();
-                let why = jdk::reason(l, c);
                 match &c.warning {
                     Some(n) => {
                         let label = match l {
@@ -1535,7 +1369,7 @@ impl Workspace {
                         };
                         (Tone::Red, label, at)
                     }
-                    None => (Tone::Orange, format!("JDK {v}   {why}"), at),
+                    None => (Tone::Orange, format!("JDK {v}"), format!("{}\n{at}", jdk::reason(l, c))),
                 }
             }
             Err(e) => {
@@ -1555,13 +1389,37 @@ impl Workspace {
                 .icon(small("coffee").text_color(tone.color(cx)))
                 .label(label)
                 .when(tone == Tone::Red, |b| b.text_color(tone.color(cx)))
-                .tooltip(format!(
-                    "{}\n{tip}",
-                    l.pick("실행할 때 쓸 자바. 눌러서 바꿉니다", "Java used to run. Click to change")
-                ))
+                .tooltip(tip)
                 .dropdown_menu(move |menu, _, cx| debug_view::jdk_items(&view, menu, None, cx))
                 .into_any_element(),
         )
+    }
+}
+
+/// 목록의 그림이 무엇인지
+fn legend(l: Lang, mut menu: gpui_kit::component::menu::PopupMenu) -> gpui_kit::component::menu::PopupMenu {
+    let marks = [
+        (Mark::Controller, l.pick("컨트롤러", "Controller")),
+        (Mark::Service, l.pick("서비스", "Service")),
+        (Mark::Repository, l.pick("저장소, 매퍼", "Repository, mapper")),
+        (Mark::Query, l.pick("쿼리", "Query")),
+        (Mark::Component, l.pick("그 밖의 클래스", "Other class")),
+        (Mark::Warning, l.pick("확인할 곳", "To check")),
+    ];
+    for (m, text) in marks {
+        menu = menu.item(PopupMenuItem::element(move |_, cx| {
+            let (p, tone) = look::mark(m).unwrap_or(("box", Tone::Gray));
+            h_flex().gap_2().items_center().child(small(p).text_color(tone.color(cx))).child(text)
+        }));
+    }
+    menu
+}
+
+/// 지금 보이는 SVG 그림
+fn picture_of(c: &Code) -> Option<&preview::Picture> {
+    match c.preview.as_ref().filter(|_| c.view != View::Code && !c.show_diff)? {
+        preview::Preview::Svg(p) => Some(p),
+        _ => None,
     }
 }
 

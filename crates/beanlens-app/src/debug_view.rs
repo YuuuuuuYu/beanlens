@@ -71,31 +71,29 @@ impl Workspace {
             .label(label)
             .icon(icon("power").size(px(13.)).text_color(Tone::Green.color(cx)))
             .dropdown_caret(true)
-            .tooltip(l.pick("무엇을 실행할지와 JDK 고르기", "Choose what to run, and the JDK").to_string())
+            .tooltip(l.pick("실행 구성", "Run configuration").to_string())
             .dropdown_menu(move |menu, window, cx| {
-                let mut menu = menu.label(l.pick("실행할 것", "What to run"));
+                let mut menu = menu.label(l.pick("실행 구성", "Run configurations"));
                 let owner = view.clone();
                 for c in &configs {
                     let (view, n) = (view.clone(), c.name.clone());
-                    let from = match (&c.kind, c.origin.label()) {
-                        (RunKind::Unsupported(_), _) => l.pick("지원하지 않음", "not supported"),
-                        (_, Some(o)) => o,
-                        (RunKind::Server(_), None) => l.pick("war 모듈", "war module"),
-                        (_, None) => l.pick("소스에서 찾음", "found in source"),
+                    let from = match &c.kind {
+                        RunKind::Unsupported(_) => l.pick("지원하지 않음", "not supported"),
+                        _ => c.origin.label().unwrap_or(""),
                     };
                     menu = menu.item(
-                        PopupMenuItem::new(format!("{}   {from}", c.name))
+                        PopupMenuItem::new(format!("{}   {from}", c.name).trim_end().to_string())
                             .checked(name.as_deref() == Some(&c.name))
                             .on_click(move |_, _, cx| view.update(cx, |t, cx| t.choose_config(n.clone(), cx))),
                     );
                 }
                 if configs.is_empty() {
-                    menu = menu.label(l.pick("실행할 main 클래스를 찾지 못했습니다", "No main class found"));
+                    menu = menu.label(l.pick("main 클래스 없음", "No main class"));
                 }
                 menu = menu.separator().submenu_with_icon(Some(icon("coffee")), "JDK", window, cx, move |m, _, cx| {
                     jdk_items(&owner, m, None, cx)
                 });
-                menu = menu.separator().label(l.pick("떠 있는 JVM에 디버거 연결", "Attach to a running JVM"));
+                menu = menu.separator().label(l.pick("JVM에 연결", "Attach to JVM"));
                 for port in [5005u16, 8000] {
                     let view = view.clone();
                     let at = format!("localhost:{port}");
@@ -111,13 +109,7 @@ impl Workspace {
                 .outline()
                 .small()
                 .icon(icon("server").size(px(13.)).text_color(Tone::Teal.color(cx)))
-                .tooltip(
-                    l.pick(
-                        "톰캣 설정: 설치 폴더, 포트, 주소, VM 옵션",
-                        "Tomcat settings: folder, port, context path, VM options",
-                    )
-                    .to_string(),
-                )
+                .tooltip(l.pick("톰캣 설정", "Tomcat settings").to_string())
                 .on_click(cx.listener(move |t, _, w, cx| t.open_server(name.clone(), None, w, cx)))
         });
         let mut bar = h_flex().gap_1p5().items_center().child(picker).children(server);
@@ -184,22 +176,22 @@ impl Workspace {
                 format!("{why}{}   {}", l.pick("멈춤", "stopped"), s.thread)
             }
             (Some(d), None) if d.connected => {
-                format!("{}   {}", l.pick("실행 중. 중단점을 기다립니다", "Running, waiting for a breakpoint"), d.title)
+                format!("{}   {}", l.pick("실행 중", "Running"), d.title)
             }
-            (Some(d), None) => format!("{}   {}", l.pick("JVM을 기다립니다", "Waiting for the JVM"), d.title),
+            (Some(d), None) => format!("{}   {}", l.pick("연결 대기", "Connecting"), d.title),
         };
         let is_stopped = stopped.is_some();
         let context = self.key_context();
         // 누를 수 있을 때는 이름까지 보인다. 옆에 좁게 세워 두면 그림만으로도 벅차다.
         let roomy = is_stopped && !self.is_tall(Pane::Debug);
-        let step = |id: &'static str, name: &'static str, short: &'static str, tip: &str, action: &dyn Action| {
+        let step = |id: &'static str, name: &'static str, short: &'static str, action: &dyn Action| {
             Button::new(id)
                 .ghost()
                 .xsmall()
                 .icon(icon(name).when(is_stopped, |i| i.text_color(go)))
                 .when(roomy, |b| b.label(short))
                 .disabled(!is_stopped)
-                .tooltip_with_action(tip.to_string(), action, Some(&context))
+                .tooltip_with_action(short, action, Some(&context))
         };
         let own = self.debug.as_ref().is_some_and(|d| d.job.is_some());
         let n = self.bps.len();
@@ -223,44 +215,20 @@ impl Workspace {
             .children(grip)
             .when(self.debug.is_some(), |d| {
                 d.child(
-                    step(
-                        "dbg-go",
-                        "resume",
-                        l.pick("계속", "Continue"),
-                        l.pick("다음 중단점까지 실행", "Run to the next breakpoint"),
-                        &Continue,
-                    )
-                    .on_click(cx.listener(|t, _, _, cx| t.debug_step(CONTINUE, cx))),
+                    step("dbg-go", "resume", l.pick("계속", "Continue"), &Continue)
+                        .on_click(cx.listener(|t, _, _, cx| t.debug_step(CONTINUE, cx))),
                 )
                 .child(
-                    step(
-                        "dbg-over",
-                        "step-over",
-                        l.pick("한 줄", "Over"),
-                        l.pick("이 줄을 실행하고 다음 줄에서 멈추기", "Run this line and stop at the next"),
-                        &StepOver,
-                    )
-                    .on_click(cx.listener(|t, _, _, cx| t.debug_step(OVER, cx))),
+                    step("dbg-over", "step-over", l.pick("한 줄", "Over"), &StepOver)
+                        .on_click(cx.listener(|t, _, _, cx| t.debug_step(OVER, cx))),
                 )
                 .child(
-                    step(
-                        "dbg-into",
-                        "step-into",
-                        l.pick("안으로", "Into"),
-                        l.pick("이 줄에서 부르는 메서드 안으로 들어가기", "Step into the method this line calls"),
-                        &StepInto,
-                    )
-                    .on_click(cx.listener(|t, _, _, cx| t.debug_step(INTO, cx))),
+                    step("dbg-into", "step-into", l.pick("안으로", "Into"), &StepInto)
+                        .on_click(cx.listener(|t, _, _, cx| t.debug_step(INTO, cx))),
                 )
                 .child(
-                    step(
-                        "dbg-out",
-                        "step-out",
-                        l.pick("밖으로", "Out"),
-                        l.pick("이 메서드를 마치고 부른 곳으로 나가기", "Finish this method and return to its caller"),
-                        &StepOut,
-                    )
-                    .on_click(cx.listener(|t, _, _, cx| t.debug_step(OUT, cx))),
+                    step("dbg-out", "step-out", l.pick("밖으로", "Out"), &StepOut)
+                        .on_click(cx.listener(|t, _, _, cx| t.debug_step(OUT, cx))),
                 )
                 .child(
                     Button::new("dbg-stop")
@@ -288,9 +256,7 @@ impl Workspace {
                     .child(status),
             )
             .when(missing > 0, |d| {
-                d.child(
-                    div().text_color(muted).child(format!("{} {missing}", l.pick("아직 걸리지 않음", "not bound yet"))),
-                )
+                d.child(div().text_color(muted).child(format!("{} {missing}", l.pick("대기 중", "pending"))))
             })
             .child(
                 Button::new("breakpoints")
@@ -308,9 +274,7 @@ impl Workspace {
                             );
                         }
                         if list.is_empty() {
-                            menu = menu.label(
-                                l.pick("줄 번호 왼쪽을 누르면 걸립니다", "Click left of a line number to add one"),
-                            );
+                            menu = menu.label(l.pick("중단점 없음", "No breakpoints"));
                         } else {
                             let view = view.clone();
                             menu = menu.separator().item(
@@ -338,8 +302,8 @@ impl Workspace {
         let (muted, border, sidebar) = (t.muted_foreground, t.border, t.sidebar);
         let stale = d.here.as_ref().is_some_and(|h| !h.sure).then(|| {
             div().px_3().py_1().text_size(px(12.)).text_color(t.warning).child(l.pick(
-                "멈춘 줄이 실행한 뒤에 바뀌었습니다. 다시 실행하면 맞는 줄을 보여줍니다",
-                "The line it stopped at changed after the program started. Run again to see the right line",
+                "실행한 뒤 바뀐 코드라 줄이 다를 수 있습니다",
+                "Source changed since launch, the line may be off",
             ))
         });
 
@@ -378,12 +342,7 @@ impl Workspace {
         match &d.vars {
             None => {}
             Some(v) if v.is_empty() => vars.push(
-                div()
-                    .px_3()
-                    .py_1()
-                    .text_color(muted)
-                    .child(l.pick("이 자리에는 볼 수 있는 변수가 없습니다", "No variables here"))
-                    .into_any_element(),
+                div().px_3().py_1().text_color(muted).child(l.pick("변수 없음", "No variables")).into_any_element(),
             ),
             Some(v) => self.var_rows(d, v, "", 0, &mut vars, cx),
         }
@@ -417,7 +376,7 @@ impl Workspace {
                         if self.is_tall(Pane::Debug) { v_resizable("debug-tall") } else { h_resizable("debug-panes") }
                             .child(resizable_panel().size(px(240.)).size_range(px(160.)..px(700.)).child(pane(
                                 "frames",
-                                l.pick("호출 순서 (위가 지금)", "Call stack (latest first)"),
+                                l.pick("호출 스택", "Call stack"),
                                 rows,
                             )))
                             .child(resizable_panel().child(pane("variables", l.pick("변수", "Variables"), vars))),
@@ -500,8 +459,8 @@ impl Workspace {
                 if v.value.len.is_some_and(|n| n > kids.len()) {
                     let rest = v.value.len.unwrap_or(0) - kids.len();
                     let more = match self.lang {
-                        Lang::Ko => format!("나머지 {rest}개는 보여주지 않습니다"),
-                        Lang::En => format!("{rest} more not shown"),
+                        Lang::Ko => format!("… {rest}개 더"),
+                        Lang::En => format!("… {rest} more"),
                     };
                     out.push(
                         div()

@@ -767,7 +767,7 @@ mod tests {
 
     fn project(files: &[(&str, &str)]) -> (Project, Index) {
         let files: Vec<_> = files.iter().map(|(p, s)| Arc::new(parse_file(p, s))).collect();
-        (Project { root: PathBuf::new(), files: files.clone(), skipped: vec![] }, Index::from_files(files))
+        (Project { root: PathBuf::new(), files: files.clone(), ..Default::default() }, Index::from_files(files))
     }
 
     fn of(p: &(Project, Index), label: &str, run: Option<&RunConfig>) -> String {

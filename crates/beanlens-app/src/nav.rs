@@ -5,7 +5,7 @@ use beanlens_core::git::FileStatus;
 use beanlens_core::git::history::{Commit, FileChange, Ref};
 use beanlens_core::index::{BeanKind, EntryKind, Index, Query, Target};
 use beanlens_core::project::Project;
-use beanlens_core::review::{ChangeKind, Review, Status};
+use beanlens_core::review::{ChangeKind, OtherReason, Review, Status};
 use beanlens_core::text::{self, Lang};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -161,6 +161,11 @@ fn split_label(label: &str) -> (String, String) {
     }
 }
 
+/// 흐름으로 보여주지 않는 까닭. 다른 형식의 파일이라는 것은 이름만 봐도 안다.
+fn why_left_out(l: Lang, r: OtherReason) -> &'static str {
+    if r == OtherReason::Other { "" } else { text::other_reason(l, r) }
+}
+
 fn at(path: &str, line: u32, end: u32) -> Option<Goto> {
     Some(Goto { path: path.into(), line, end_line: end, removed: false })
 }
@@ -238,13 +243,7 @@ fn flow_node(l: Lang, ix: &Index, n: &FlowNode, id: &str, marks: &HashMap<Target
     }
     if !n.sure {
         out.unsure = true;
-        out.details.push(
-            l.pick(
-                "구현체나 오버로드가 여럿이라 확인이 필요합니다",
-                "Several implementations or overloads match; check which one",
-            )
-            .into(),
-        );
+        out.details.push(l.pick("구현체나 오버로드가 여럿", "Several implementations or overloads match").into());
     }
     if let Some(c) = change {
         out.status = Some(c.status);
@@ -362,7 +361,7 @@ pub fn changed_files(l: Lang, ix: &Index, r: &Review) -> Vec<Node> {
         let removed = o.status == FileStatus::Deleted;
         let x = Node {
             status: Some(file_status(o.status)),
-            note: text::other_reason(l, o.reason).into(),
+            note: why_left_out(l, o.reason).into(),
             goto: Some(Goto { path: o.path.clone(), line: 1, end_line: 1, removed }),
             ..Node::new(format!("chg:{}", o.path), Kind::File, o.path.rsplit('/').next().unwrap_or(&o.path))
         };
@@ -410,7 +409,7 @@ pub fn changes(l: Lang, ix: &Index, r: &Review) -> Vec<Node> {
         .others
         .iter()
         .map(|o| Node {
-            lead: text::other_reason(l, o.reason).into(),
+            lead: why_left_out(l, o.reason).into(),
             status: Some(file_status(o.status)),
             mark: Mark::File,
             goto: Some(Goto { path: o.path.clone(), line: 1, end_line: 1, removed: o.status == FileStatus::Deleted }),
@@ -583,9 +582,10 @@ fn folders(leaves: Vec<(String, Node)>, id: &str) -> Vec<Node> {
     build(root, "", 0, id)
 }
 
-/// 파일: 읽은 파일만 폴더 구조로
+/// 파일: 폴더 구조 그대로
 pub fn files(p: &Project, r: Option<&Review>) -> Vec<Node> {
     let mut paths: Vec<&str> = p.files.iter().map(|f| f.path.as_str()).collect();
+    paths.extend(p.skipped.iter().chain(&p.others).map(String::as_str));
     let mut status: HashMap<&str, Status> = HashMap::new();
     if let Some(r) = r {
         status.extend(r.others.iter().map(|o| (o.path.as_str(), file_status(o.status))));

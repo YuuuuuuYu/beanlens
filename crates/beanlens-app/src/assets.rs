@@ -37,6 +37,7 @@ const OWN: &[(&str, &[u8])] = own![
     "debug",
     "ellipsis",
     "external-link",
+    "eye",
     "file-code",
     "file-cog",
     "file-text",
@@ -55,6 +56,8 @@ const OWN: &[(&str, &[u8])] = own![
     "hammer",
     "here",
     "history",
+    "image",
+    "image-off",
     "import",
     "info",
     "key-round",
@@ -63,6 +66,7 @@ const OWN: &[(&str, &[u8])] = own![
     "list-filter",
     "list-tree",
     "mail",
+    "maximize",
     "package",
     "layout-panel-left",
     "panel-bottom",
@@ -93,7 +97,9 @@ const OWN: &[(&str, &[u8])] = own![
     "user",
     "wand-sparkles",
     "workflow",
-    "zap"
+    "zap",
+    "zoom-in",
+    "zoom-out"
 ];
 
 /// 색이 있는 로고. 그림은 적힌 크기로 그려 메모리에 두므로, 쓰는 크기만큼만 작게 연다.

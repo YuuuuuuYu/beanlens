@@ -1,10 +1,10 @@
 초기 시험판입니다. Spring(Java/Kotlin) 코드의 변경을 파일이 아니라 API → 서비스 → 저장소 → 테이블 흐름으로 보여주고, IntelliJ·Eclipse 실행 구성을 가져와 실행하고 디버깅합니다.
 
-**0.6.0에서 달라진 것**
+**0.7.0에서 달라진 것**
 
-- **IDE의 실행 설정 가운데 빠지던 것을 고쳤습니다.** 환경 변수 등에 적힌 `$PROJECT_DIR$` 같은 경로 변수를 풀지 않던 것과, IntelliJ의 "Override configuration properties"를 읽지 못하던 것입니다. `.env` 파일과 직접 등록한 경로 변수도 읽습니다. 옮기지 못한 설정은 터미널 첫머리에 알립니다.
-- **터미널을 드래그하면 바로 복사됩니다.** 고른 글이 있으면 Ctrl+C도 복사합니다.
-- **톰캣에서 실행하고 디버깅**: war 프로젝트를 설치된 톰캣에 올립니다. IntelliJ와 Eclipse의 설정에서 시작해 톰캣 폴더, 포트, 주소, VM 옵션을 바꿀 수 있습니다. Spring Boot 프로젝트에는 나오지 않습니다.
+- **미리보기**: 마크다운과 SVG는 코드와 나란히 보고, PNG·JPEG·GIF·WebP 같은 그림은 확대해 봅니다. 문서의 링크를 누르면 프로젝트의 파일이 열립니다. 그 밖의 파일은 기본 프로그램으로 엽니다.
+- **파일 탭에 모든 파일이 나옵니다.** 지금까지는 Java, XML, 설정 파일만 나왔습니다. 빌드 결과는 빠집니다.
+- **패널의 설명 글을 없앴습니다.** 이름과 값, 상태만 남겨 자리가 넓어졌습니다. 쓰는 법은 README에 있습니다.
 
 **설치** (경고 창을 거치지 않습니다)
 
@@ -33,11 +33,11 @@ Linux는 64비트 x86, glibc 2.35 이상(Ubuntu 22.04부터)과 Vulkan 드라이
 
 Early preview. Review Spring (Java/Kotlin) changes as API → service → repository → table flows instead of file lists, and run and debug with your IntelliJ or Eclipse run configurations.
 
-**New in 0.6.0**
+**New in 0.7.0**
 
-- **Fixed run settings from the IDE that were not applied.** Path variables such as `$PROJECT_DIR$` were left as they are in environment variables and a few other places, and IntelliJ's "Override configuration properties" were not read. `.env` files and your own path variables are read too. Settings that could not be carried over are listed at the top of the terminal.
-- **Dragging over the terminal copies.** With something selected, Ctrl+C copies as well.
-- **Run and debug on Tomcat**: WAR projects are deployed to an installed Tomcat. It starts from your IntelliJ or Eclipse settings, and the folder, port, context path and VM options can be changed. Spring Boot projects never see it.
+- **Previews**: Markdown and SVG next to their source, and PNG, JPEG, GIF, WebP and other images with zoom. Links in documents open project files. Anything else opens in its default app.
+- **The Files tab lists every file.** Until now it had only Java, XML and config files. Build output is left out.
+- **Explanations are gone from the panels.** Only names, values and states remain, which leaves more room. How to use things is in the README.
 
 **Install** (without warning prompts)
 

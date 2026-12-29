@@ -2,14 +2,13 @@
 
 use beanlens_core::git::{self, work::State};
 use beanlens_core::index::Index;
-use beanlens_core::project::Project;
+use beanlens_core::project::{self, Project};
 use beanlens_core::review::{Review, review};
 use beanlens_core::run::{self, RunConfigs, ide};
 use notify::{EventKind, RecursiveMode, Watcher};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 pub struct Model {
     pub project: Project,
@@ -18,7 +17,6 @@ pub struct Model {
     pub configs: RunConfigs,
     /// git 저장소가 아니면 없다
     pub git: Option<Arc<State>>,
-    pub took: Duration,
 }
 
 /// 다시 읽지 않고 이어서 쓸 것
@@ -31,7 +29,6 @@ pub struct Before {
 }
 
 pub fn load(root: &Path, base: &str, ide: Option<&ide::Options>, before: Before) -> Result<Model, String> {
-    let t = Instant::now();
     let project = match before.project {
         Some((mut p, changed)) => {
             p.refresh(&changed);
@@ -47,7 +44,6 @@ pub fn load(root: &Path, base: &str, ide: Option<&ide::Options>, before: Before)
         configs: run::find(&project, &index, ide),
         index,
         project,
-        took: t.elapsed(),
     })
 }
 
@@ -64,9 +60,7 @@ fn ignored(rel: &Path) -> bool {
     let mut in_src = false;
     for c in rel.components() {
         let n = c.as_os_str().to_string_lossy();
-        if n.starts_with('.')
-            || (!in_src && matches!(&*n, "target" | "build" | "out" | "bin" | "node_modules" | "dist"))
-        {
+        if n.starts_with('.') || project::is_output(&n, in_src) {
             return true;
         }
         in_src |= n == "src";

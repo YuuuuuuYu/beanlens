@@ -37,7 +37,7 @@ impl Workspace {
             .label(label)
             .icon(small("git-branch").text_color(Tone::Green.color(cx)))
             .dropdown_caret(true)
-            .tooltip(l.pick("커밋, 올리기, 받기, 브랜치", "Commit, push, pull, branches").to_string())
+            .tooltip(l.pick("브랜치", "Branches").to_string())
             .dropdown_menu(move |menu, window, cx| {
                 let act = |picture: &str, name: String, f: Do| {
                     let view = view.clone();
@@ -75,20 +75,18 @@ impl Workspace {
                         menu = menu
                             .item(act(
                                 "arrow-down-to-line",
-                                l.pick("받아서 내 커밋을 그 위에 얹기 (rebase)", "Pull and rebase").into(),
+                                l.pick("받기 (pull --rebase)", "Pull (rebase)").into(),
                                 |t, w, cx| t.pull(Pull::Rebase, w, cx),
                             ))
                             .item(act(
                                 "git-merge",
-                                l.pick("받아서 합치기 (merge)", "Pull and merge").into(),
+                                l.pick("받기 (pull --merge)", "Pull (merge)").into(),
                                 |t, w, cx| t.pull(Pull::Merge, w, cx),
                             ));
                     }
-                    menu = menu.item(act(
-                        "refresh-cw",
-                        l.pick("원격의 새 커밋 확인 (fetch)", "Fetch").into(),
-                        |t, w, cx| t.fetch(w, cx),
-                    ));
+                    menu = menu.item(act("refresh-cw", l.pick("원격 확인 (fetch)", "Fetch").into(), |t, w, cx| {
+                        t.fetch(w, cx)
+                    }));
                 }
                 menu = menu.separator().item(act(
                     "git-branch-plus",
@@ -98,12 +96,12 @@ impl Workspace {
                 if n > 0 {
                     menu = menu.item(act(
                         "archive",
-                        l.pick("변경 잠시 치우기 (stash)", "Stash changes").into(),
+                        l.pick("변경 치워 두기 (stash)", "Stash changes").into(),
                         |t, w, cx| t.stash(false, w, cx),
                     ));
                 }
                 if s.stashes > 0 {
-                    let name = format!("{}   {}", l.pick("치워 둔 변경 되살리기", "Unstash"), s.stashes);
+                    let name = format!("{}   {}", l.pick("치워 둔 변경 되살리기 (stash pop)", "Unstash"), s.stashes);
                     menu = menu.item(act("archive-restore", name, |t, w, cx| t.stash(true, w, cx)));
                 }
                 menu = menu.separator().label(l.pick("브랜치", "Branches"));
@@ -161,7 +159,7 @@ impl Workspace {
                     .primary()
                     .icon(small("git-commit-horizontal"))
                     .label(with(l.pick("커밋", "Commit"), n))
-                    .tooltip(l.pick("바뀐 파일을 골라 커밋합니다", "Choose files and commit").to_string())
+                    .tooltip(l.pick("커밋", "Commit").to_string())
                     .on_click(cx.listener(|t, _, w, cx| t.open_commit_sheet(w, cx))),
             )
             .when(!s.remotes.is_empty(), |d| {
@@ -171,7 +169,7 @@ impl Workspace {
                         .outline()
                         .icon(small("arrow-up-from-line").text_color(Tone::Green.color(cx)))
                         .label(with(l.pick("올리기", "Push"), s.ahead))
-                        .tooltip(l.pick("내 커밋을 원격에 올립니다 (push)", "Push my commits").to_string())
+                        .tooltip(l.pick("올리기 (push)", "Push").to_string())
                         .on_click(cx.listener(|t, _, w, cx| t.push(w, cx))),
                 )
                 .child(
@@ -180,13 +178,7 @@ impl Workspace {
                         .outline()
                         .icon(small("arrow-down-to-line").text_color(Tone::Blue.color(cx)))
                         .label(with(l.pick("받기", "Pull"), s.behind))
-                        .tooltip(
-                            l.pick(
-                                "원격의 커밋을 받습니다 (pull). 내 커밋과 갈라졌으면 위쪽 브랜치 메뉴에서 합치는 방법을 고르세요",
-                                "Pull from the remote. If the branches diverged, pick how to join them in the branch menu",
-                            )
-                            .to_string(),
-                        )
+                        .tooltip(l.pick("받기 (pull)", "Pull").to_string())
                         .on_click(cx.listener(|t, _, w, cx| t.pull(Pull::FastForward, w, cx))),
                 )
                 .child(
@@ -194,7 +186,7 @@ impl Workspace {
                         .small()
                         .ghost()
                         .icon(small("refresh-cw"))
-                        .tooltip(l.pick("원격에 새 커밋이 있는지 확인 (fetch)", "Fetch").to_string())
+                        .tooltip(l.pick("원격 확인 (fetch)", "Fetch").to_string())
                         .on_click(cx.listener(|t, _, w, cx| t.fetch(w, cx))),
                 )
             });
@@ -351,8 +343,8 @@ impl Workspace {
         let say = |text: String| div().p_4().text_color(muted).child(text).into_any_element();
         let body = match (&p.state, &p.error) {
             (_, Some(e)) => div().p_4().text_color(Tone::Red.color(cx)).child(e.clone()).into_any_element(),
-            (None, None) => say(l.pick("읽는 중입니다", "Reading").into()),
-            (Some(_), None) if p.files == 0 => say(l.pick("다른 곳이 없습니다", "No differences").into()),
+            (None, None) => say(l.pick("읽는 중…", "Reading…").into()),
+            (Some(_), None) if p.files == 0 => say(l.pick("차이 없음", "No differences").into()),
             (Some(d), None) => Diff::new(d).header_visible(p.files > 1).size_full().into_any_element(),
         };
         v_flex()
@@ -360,10 +352,14 @@ impl Workspace {
             .child(head)
             .children(self.banners(cx))
             .when(p.cut, |d| {
-                d.child(div().px_3().py_1p5().bg(Tone::Orange.soft(cx)).text_size(px(12.)).child(l.pick(
-                    "너무 커서 앞의 파일들만 보여줍니다. 왼쪽에서 파일을 고르면 그 파일을 볼 수 있습니다",
-                    "Too large, so only the first files are shown. Pick a file on the left to see it",
-                )))
+                d.child(
+                    div()
+                        .px_3()
+                        .py_1p5()
+                        .bg(Tone::Orange.soft(cx))
+                        .text_size(px(12.))
+                        .child(l.pick("너무 커서 일부 파일만 표시", "Too large, showing only some files")),
+                )
             })
             .child(div().flex_1().min_h_0().child(body))
             .into_any_element()
@@ -390,7 +386,7 @@ impl Workspace {
         if c.dirty {
             return Some(row.into_any_element());
         }
-        let n = format!("{}{}", line + 1, l.pick("번째 줄", ""));
+        let n = line + 1;
         let Some(k) = b.at(line).cloned() else {
             return Some(
                 row.px_3()
@@ -409,10 +405,7 @@ impl Workspace {
                     .max_w(relative(1.))
                     .icon(small("git-commit-horizontal").text_color(Tone::Blue.color(cx)))
                     .label(text)
-                    .tooltip(
-                        l.pick("이 줄을 마지막으로 바꾼 커밋 보기", "Show the commit that last changed this line")
-                            .to_string(),
-                    )
+                    .tooltip(l.pick("커밋 보기", "Show commit").to_string())
                     .on_click(cx.listener(move |t, _, w, cx| {
                         let found = t.root.as_ref().and_then(|r| beanlens_core::git::history::find(r, &k.id));
                         if let Some(c) = found {

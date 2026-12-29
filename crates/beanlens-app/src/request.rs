@@ -287,7 +287,7 @@ impl Workspace {
                         .ghost()
                         .small()
                         .label(l.pick("초안으로", "Reset"))
-                        .tooltip(l.pick("코드에서 만든 초안으로 되돌리기", "Back to the draft made from the code"))
+                        .tooltip(l.pick("초안으로 되돌리기", "Reset to draft"))
                         .on_click(put(r.draft.clone())),
                 )
             })
@@ -314,12 +314,8 @@ impl Workspace {
         let stopped = self.debug.as_ref().is_some_and(|d| d.stop.is_some());
         let (status, color) = match (&r.problem, &r.result, &r.sending) {
             (Some(p), ..) => (p.clone(), danger),
-            (_, _, Some(_)) if stopped => (
-                l.pick("중단점에서 멈춰 있어 응답을 기다립니다", "Waiting, the program is stopped at a breakpoint")
-                    .into(),
-                warning,
-            ),
-            (_, _, Some(_)) => (l.pick("응답을 기다립니다", "Waiting for the response").into(), muted),
+            (_, _, Some(_)) if stopped => (l.pick("중단점에서 멈춤", "Stopped at a breakpoint").into(), warning),
+            (_, _, Some(_)) => (l.pick("응답 대기", "Waiting").into(), muted),
             (_, Some(Err(e)), _) => (e.text(l), danger),
             (_, Some(Ok(x)), _) => {
                 let mut s = format!("{}   {}ms   {}", x.status, x.took.as_millis(), size(x.body.len()));
@@ -328,7 +324,7 @@ impl Workspace {
                 }
                 (s, if x.status < 400 { success } else { danger })
             }
-            _ => (l.pick("응답이 여기에 나옵니다", "The response appears here").into(), muted),
+            _ => (String::new(), muted),
         };
         let answered = matches!(r.result, Some(Ok(_)));
         let result = v_flex()

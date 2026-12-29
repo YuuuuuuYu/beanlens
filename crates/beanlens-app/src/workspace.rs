@@ -5,7 +5,7 @@ use crate::look::{self, Tone};
 use crate::model::{self, Changed, Model};
 use crate::nav::{self, Goto, Kind, Mark, Node};
 use crate::panes::{self, Beside, Landing, Pane, Place, Side};
-use crate::settings::{ChangesBy, Keys, Layout, Look, Settings};
+use crate::settings::{ChangesBy, Keys, Layout, Look, Settings, View};
 use crate::terminal::{START, Terminal, TerminalEvent};
 use beanlens_core::charset::{self, Charset};
 use beanlens_core::git;
@@ -200,6 +200,8 @@ pub struct Workspace {
     title: Option<Row>,
     codes: Vec<Code>,
     active: Option<usize>,
+    /// 편집기로 열 수 없는 파일. 열려 있으면 `active`는 비어 있다
+    viewer: Option<preview::Viewer>,
     notice: Option<String>,
     /// 문제가 아닌 안내
     hint: Option<String>,
@@ -420,6 +422,7 @@ impl Workspace {
             title: None,
             codes: vec![],
             active: None,
+            viewer: None,
             notice: None,
             hint: None,
             undo: None,
@@ -481,15 +484,15 @@ impl Workspace {
 
     fn placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let f = match self.tab {
-            NavTab::History => self.t("커밋 제목, 만든 사람 찾기", "Find by title or author"),
-            NavTab::Files => self.t("파일 이름 찾기", "Find a file by name"),
+            NavTab::History => self.t("커밋 찾기", "Find a commit"),
+            NavTab::Files => self.t("파일 찾기", "Find a file"),
             _ => self.t("API, 메서드, 테이블 찾기", "Find an API, method or table"),
         }
         .to_string();
         self.filter.update(cx, |s, cx| s.set_placeholder(f, window, cx));
         let c = match self.kind {
-            JobKind::Agent => self.t("에이전트 명령. 예: claude", "Agent command, e.g. claude"),
-            JobKind::Command => self.t("명령. 예: ./gradlew test", "Command, e.g. ./gradlew test"),
+            JobKind::Agent => self.t("claude", "claude"),
+            JobKind::Command => self.t("./gradlew test", "./gradlew test"),
         }
         .to_string();
         self.command.update(cx, |s, cx| s.set_placeholder(c, window, cx));
@@ -528,8 +531,11 @@ impl Workspace {
         self.toggled.clear();
         self.selected = None;
         self.title = None;
-        self.codes.clear();
+        while !self.codes.is_empty() {
+            self.close_code(0, cx);
+        }
         self.active = None;
+        self.close_viewer(cx);
         self.pending = Pending { all: true, ..Default::default() };
         self.start_watch(window, cx);
         self.load(window, cx);
@@ -752,7 +758,10 @@ impl Workspace {
             !self.codes[a].dirty && (self.codes[a].path != g.path || self.codes[a].removed != g.removed)
         }) {
             let a = self.active.take().expect("열린 파일");
-            self.codes.remove(a);
+            self.close_code(a, cx);
+        }
+        if !g.removed && preview::shape(&g.path) == Some(preview::Shape::Picture) {
+            return self.open_viewer(&g.path, cx);
         }
         let found = self.codes.iter().position(|c| c.path == g.path && c.removed == g.removed);
         let ix = match found {
@@ -764,8 +773,7 @@ impl Workspace {
                         Some(t) => (t, None),
                         None => {
                             self.active = None;
-                            self.notice =
-                                Some(self.t("지워진 파일이라 보여줄 내용이 없습니다", "This file was deleted").into());
+                            self.notice = Some(self.t("삭제된 파일입니다", "This file was deleted").into());
                             return;
                         }
                     }
@@ -773,22 +781,19 @@ impl Workspace {
                     match code::load(&m.project.root.join(&g.path), self.charset()) {
                         Loaded::Text(t, c) => (t, Some(c)),
                         Loaded::Lossy(t) => (t, None),
-                        Loaded::Unreadable => {
-                            self.active = None;
-                            self.notice = Some(format!(
-                                "{}: {}",
-                                g.path,
-                                self.t("글로 볼 수 없는 파일입니다", "not a text file")
-                            ));
-                            return;
-                        }
+                        Loaded::Unreadable => return self.open_viewer(&g.path, cx),
                     }
                 };
                 self.codes.push(self.new_code(&g.path, text, encoding, g.removed, window, cx));
+                self.follow_preview(&g.path, false, cx);
                 self.codes.len() - 1
             }
         };
+        self.close_viewer(cx);
         self.active = Some(ix);
+        // 어느 줄을 찾아왔으면 그 줄이 보이는 코드로 연다.
+        let c = &mut self.codes[ix];
+        c.view = if c.preview.is_none() || g.line > 1 || g.end_line > g.line { View::Code } else { self.settings.view };
         self.refresh_marks(ix);
         self.mark_debug();
         let c = &mut self.codes[ix];
@@ -825,7 +830,8 @@ impl Workspace {
         let indent = style::indent(&root, path, &text);
         let editor = cx.new(|cx| {
             let mut e = EditorState::new(window, cx)
-                .soft_wrap(false)
+                // 문서는 한 문단이 한 줄이다.
+                .soft_wrap(preview::shape(path) == Some(preview::Shape::Markdown))
                 .language(code::language(path))
                 .tab_size(TabSize { tab_size: indent.size, hard_tabs: indent.tabs })
                 .default_value(text.replace("\r\n", "\n"));
@@ -845,6 +851,7 @@ impl Workspace {
                 this.locate_stop(cx);
                 this.mark_debug();
             }
+            this.follow_preview(&p, true, cx);
             if let Some(c) = this.codes.iter_mut().find(|c| c.path == p && !c.removed) {
                 let dirty = now.as_ref() != c.disk.replace("\r\n", "\n");
                 if dirty != c.dirty {
@@ -856,9 +863,12 @@ impl Workspace {
                 }
             }
         });
+        let preview = if removed { None } else { self.new_preview(path, &text, cx) };
         Code {
             path: path.into(),
             editor,
+            preview,
+            view: View::Code,
             disk: text,
             charset: encoding.unwrap_or(charset::UTF_8),
             dirty: false,
@@ -946,6 +956,8 @@ impl Workspace {
                 replace_text(&c.editor, &text, window, cx);
             }
         }
+        self.follow_viewer(cx);
+        self.follow_images(cx);
         self.locate_stop(cx);
         self.follow_all_breakpoints(cx);
         self.update_diff(cx);
@@ -1083,10 +1095,8 @@ impl Workspace {
         match tidy::file(root, &c.path, &text, rows.as_deref()) {
             Ok(new) if new == text => {
                 let what = match rows {
-                    Some(r) if r.is_empty() => {
-                        l.pick("기준과 비교해 바뀐 줄이 없습니다", "No changed lines since the base")
-                    }
-                    _ => l.pick("이미 프로젝트 서식에 맞습니다", "Already in the project's format"),
+                    Some(r) if r.is_empty() => l.pick("바뀐 줄 없음", "No changed lines"),
+                    _ => l.pick("맞출 서식 없음", "Nothing to format"),
                 };
                 self.hint = Some(what.into());
             }
@@ -1104,27 +1114,21 @@ impl Workspace {
                 }
                 self.hint = Some(match l {
                     Lang::Ko => {
-                        format!("{n}줄의 들여쓰기와 import 순서를 프로젝트 서식에 맞췄습니다. 코드의 뜻은 그대로입니다")
+                        format!("{n}줄 서식 맞춤")
                     }
-                    Lang::En => format!(
-                        "{n} lines now follow the project's indentation and import order. The code itself is unchanged"
-                    ),
+                    Lang::En => format!("Formatted {n} lines"),
                 });
                 self.undo = Some(Undo::Tidy(c.path.clone(), text.into()));
                 self.untidy = 0;
             }
             Err(Failed::Syntax) => {
                 self.notice = Some(
-                    l.pick(
-                        "구문을 다 읽지 못해 정리하지 않았습니다. 오류가 있는지 확인하세요",
-                        "Not tidied, because the code could not be fully parsed. Check it for errors",
-                    )
-                    .into(),
+                    l.pick("구문 오류가 있어 서식을 맞추지 않았습니다", "Not formatted: the code has syntax errors")
+                        .into(),
                 );
             }
             Err(Failed::Changed) => {
-                self.notice =
-                    Some(l.pick("안전하게 정리할 수 없는 파일입니다", "This file cannot be tidied safely").into());
+                self.notice = Some(l.pick("서식을 맞출 수 없는 파일입니다", "This file cannot be formatted").into());
             }
         }
         cx.notify();
@@ -1736,6 +1740,9 @@ fn apply_look(look: Look, window: &mut Window, cx: &mut App) {
             c.tab_bar_segmented = rgb(0xe6ebe8).into();
             c.tab_active = rgb(0xffffff).into();
         }
+        c.link = rgb(if dark { 0x7fb2f8 } else { 0x2563c9 }).into();
+        c.link_hover = c.link;
+        c.link_active = c.link;
         // 줄 번호 자리도 소스와 같은 바탕을 쓴다.
         let bg = t.colors.background;
         let h = &mut Arc::make_mut(&mut t.highlight_theme).style;
@@ -1754,6 +1761,8 @@ mod debug;
 mod debug_view;
 #[path = "menu.rs"]
 mod menu;
+#[path = "preview.rs"]
+pub mod preview;
 #[path = "request.rs"]
 mod request;
 #[path = "sheets.rs"]
@@ -2362,6 +2371,96 @@ mod tests {
                 ("둘째 커밋", "init")
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn documents_and_pictures_open_as_previews(cx: &mut TestAppContext) {
+        use super::preview::{Preview, Shown};
+        use crate::settings::View;
+        let dir = Copy::new("preview");
+        let write = |name: &str, b: &[u8]| std::fs::write(dir.0.join(name), b).unwrap();
+        let svg = |w: u32| format!("<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='10'/>");
+        std::fs::create_dir(dir.0.join("docs")).unwrap();
+        write("README.md", b"# Shop\n\n[more](docs/a.md#part) [code](src/main/resources/application.yml#L2)\n\n![](docs/a.svg) ![](https://a.b/c.png)\n");
+        write("docs/a.md", b"# A\n\n## Part\n");
+        write("docs/a.svg", svg(30).as_bytes());
+        write("docs/data.bin", &[0, 159, 146, 150, 0, 0]);
+        // 한 점짜리 BMP
+        let mut bmp = b"BM\x3a\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0\x01\0\0\0\x01\0\0\0\x01\0\x18\0".to_vec();
+        bmp.resize(58, 0);
+        write("docs/dot.bmp", &bmp);
+
+        let (w, cx) = shop_in(&dir.0, true, cx);
+        let go = |cx: &mut VisualTestContext, path: &str, line: u32| {
+            let g = super::Goto { path: path.into(), line, end_line: line, removed: false };
+            cx.update(|window, cx| w.update(cx, |w, cx| w.open_file(&g, window, cx)));
+            cx.run_until_parked();
+        };
+        let shown = |cx: &mut VisualTestContext| {
+            w.read_with(cx, |w, _| {
+                let code = w.active.map(|a| (w.codes[a].path.clone(), w.codes[a].view));
+                (code, w.viewer.as_ref().map(|v| v.path.clone()))
+            })
+        };
+        let readme = || Some("README.md".to_string());
+        let listed = w.read_with(cx, |w, _| w.model.as_ref().unwrap().project.others.clone());
+        assert_eq!(listed, ["README.md", "docs/a.md", "docs/a.svg", "docs/data.bin", "docs/dot.bmp"]);
+
+        go(cx, "README.md", 1);
+        assert_eq!(shown(cx), (readme().map(|p| (p, View::Preview)), None));
+        // 문서 안의 그림은 프로젝트의 것만 읽는다.
+        let inline = w.read_with(cx, |w, _| match &w.codes[w.active.unwrap()].preview {
+            Some(Preview::Markdown { images, .. }) => {
+                let all = images.lock().unwrap();
+                ["docs/a.svg", "https://a.b/c.png"].map(|u| all[u].image.as_ref().map(|i| i.is_some()))
+            }
+            _ => panic!("미리보기가 있어야 한다"),
+        });
+        assert_eq!(inline, [Some(true), Some(false)]);
+        // 줄을 찾아왔으면 코드로 연다. 고른 보기는 그대로 남는다.
+        go(cx, "README.md", 3);
+        assert_eq!(shown(cx).0, readme().map(|p| (p, View::Code)));
+        assert_eq!(w.read_with(cx, |w, _| w.settings.view), View::Preview);
+
+        let follow = |cx: &mut VisualTestContext, url: &str| {
+            cx.update(|window, cx| w.update(cx, |w, cx| w.follow_link("README.md", url, window, cx)));
+            cx.run_until_parked();
+        };
+        follow(cx, "docs/a.md#part");
+        assert_eq!(shown(cx).0, Some(("docs/a.md".into(), View::Preview)));
+        follow(cx, "src/main/resources/application.yml#L2");
+        assert_eq!(shown(cx).0, Some(("src/main/resources/application.yml".into(), View::Code)));
+        follow(cx, "../outside.md");
+        assert_eq!(shown(cx).0, Some(("src/main/resources/application.yml".into(), View::Code)));
+
+        // 글이 아닌 파일은 편집기 대신 뷰어로 연다.
+        go(cx, "docs/data.bin", 1);
+        assert_eq!(shown(cx), (None, Some("docs/data.bin".into())));
+        assert!(w.read_with(cx, |w, _| w.viewer.as_ref().unwrap().picture.is_none() && w.notice.is_none()));
+        go(cx, "docs/dot.bmp", 1);
+        let size = |s: &Shown| match s {
+            Shown::Ready(d) => Some(d.size),
+            _ => None,
+        };
+        let seen = w.read_with(cx, |w, _| size(&w.viewer.as_ref().unwrap().picture.as_ref().unwrap().shown));
+        assert_eq!(seen, Some((1, 1)));
+
+        // SVG는 고치는 대로 다시 그리고, 깨진 동안에는 마지막 그림을 둔다.
+        go(cx, "docs/a.svg", 1);
+        assert_eq!(shown(cx), (Some(("docs/a.svg".into(), View::Preview)), None));
+        let drawn = |cx: &mut VisualTestContext| {
+            w.read_with(cx, |w, _| match &w.codes[w.active.unwrap()].preview {
+                Some(Preview::Svg(p)) => size(&p.shown),
+                _ => None,
+            })
+        };
+        assert_eq!(drawn(cx), Some((30, 10)));
+        for (text, want) in [(svg(50), (50, 10)), ("<svg".into(), (50, 10)), (svg(20), (20, 10))] {
+            put(&w, &text, cx);
+            cx.executor().advance_clock(std::time::Duration::from_millis(300));
+            cx.run_until_parked();
+            assert_eq!(drawn(cx), Some(want));
+        }
     }
 
     #[gpui_kit::test]

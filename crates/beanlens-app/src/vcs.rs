@@ -392,8 +392,7 @@ impl Workspace {
                 self.show_history(scope, window, cx);
             }
             None => {
-                let why = self
-                    .t("아직 커밋하지 않은 코드라 히스토리가 없습니다", "Not committed yet, so there is no history");
+                let why = self.t("아직 커밋하지 않은 코드입니다", "Not committed yet");
                 self.notice = Some(why.into());
                 cx.notify();
             }
@@ -415,9 +414,7 @@ impl Workspace {
                 return cx.notify();
             }
         };
-        let hint = self
-            .t("무엇을 왜 바꿨는지. 첫 줄이 제목입니다", "What changed and why. The first line is the title")
-            .to_string();
+        let hint = self.t("커밋 메시지", "Commit message").to_string();
         let message = cx.new(|cx| TextareaState::new(window, cx).placeholder(hint));
         message.update(cx, |m, cx| m.focus(window, cx));
         self.sheet = Some(Sheet::Commit(CommitSheet { files, message, amend: false, draft: String::new() }));
@@ -649,7 +646,7 @@ impl Workspace {
     }
 
     pub(super) fn open_branch_sheet(&mut self, from: Option<Commit>, window: &mut Window, cx: &mut Context<Self>) {
-        let hint = self.t("예: feat/order-cancel", "e.g. feat/order-cancel").to_string();
+        let hint = self.t("feat/order-cancel", "feat/order-cancel").to_string();
         let name = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
         name.update(cx, |n, cx| n.focus(window, cx));
         cx.subscribe_in(&name, window, |this, _, e: &InputEvent, window, cx| {
@@ -690,10 +687,7 @@ impl Workspace {
         let done = if back {
             self.t("치워 둔 변경을 되살렸습니다", "Restored the stashed changes")
         } else {
-            self.t(
-                "커밋하지 않은 변경을 치웠습니다. 브랜치 메뉴에서 되살릴 수 있습니다",
-                "Stashed your changes. Bring them back from the branch menu",
-            )
+            self.t("변경을 치워 두었습니다 (stash)", "Stashed")
         };
         let f = if back { work::unstash } else { work::stash };
         self.quick_git(done.to_string(), f, window, cx);

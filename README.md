@@ -31,6 +31,7 @@ Instead of a list of changed files, it shows which API goes through which servic
 - **Your own shortcuts**: import the keys you changed in IntelliJ or Eclipse from the settings menu.
 - **API calls** (optional): pick an API, send a request drafted from the code, and read the response. Turn it on under Extras in the settings.
 - **Agent runner**: set how many run at once and the rest wait. When a job ends, its processes are cleaned up, including detached daemons.
+- **Previews**: Markdown and SVG next to their source, and PNG, JPEG, GIF, WebP and other images with zoom. Anything else opens in its default app.
 - **Movable panels**: put the list, runs and debug panels on any side. Shortcuts switch between source only, commands only and both.
 
 ## What it does not do yet
@@ -150,7 +151,7 @@ beanlens-app ~/work/my-spring-project
 
 ![right-click menu](docs/images/menu.png)
 
-Icons on the left say what something is (controller, service, repository, query). Labels on the right say how it changed (added, changed, removed, affected). The ⓘ above the list explains them.
+Icons on the left say what something is (controller, service, repository, query). Labels on the right say how it changed (added, changed, removed, affected). Settings (the gear) → **Icons** names each icon.
 
 ![changes by folder](docs/images/split.png)
 
@@ -158,7 +159,17 @@ The Changes tab groups by **Folders** or by **APIs**. By folder, each file lists
 
 ![files tab](docs/images/files.png)
 
-Folders alternate between yellow and blue by depth, and a line in the same color runs to the end of each folder.
+Folders alternate between yellow and blue by depth, and a line in the same color runs to the end of each folder. Build output (`build`, `target`, `node_modules` and so on) and hidden folders such as `.git` are left out.
+
+### Documents and images
+
+![Markdown preview](docs/images/preview.png)
+
+Markdown and SVG files open as a preview. Switch between **Code**, **Code and preview** and **Preview** at the top right; the choice is remembered. The preview follows as you type.
+
+- Links to project files open here, web addresses open in your browser. `#heading` and `Order.java#L20` work too.
+- Only images inside the project are shown in documents. Images on the web are never downloaded.
+- Zoom an image with ctrl and the mouse wheel, or with the buttons at the top right. GIFs with a very large number of frames show only the first one, to save memory.
 
 ### Moving panels
 
@@ -227,7 +238,7 @@ If a Gradle or Maven module is packaged as a war and is not Spring Boot, a **Tom
 - The installation is not modified. A copy of its `conf` gets the port and the application. The application's `META-INF/context.xml` and Tomcat's `setenv` are applied.
 - Run again to pick up code changes. Eclipse projects without a build file cannot be deployed yet.
 
-The JDK is chosen in this order: the one your IDE uses for the project, the version in the build file, `JAVA_HOME`. The bottom line shows which one and why; click it to change.
+The JDK is chosen in this order: the one your IDE uses for the project, the version in the build file, `JAVA_HOME`. The bottom line shows the version. Hover over it for the reason and location, and click it to change.
 
 Your project's own Gradle or Maven does the running, and build files are not modified. Values of environment variables in a configuration are never shown.
 

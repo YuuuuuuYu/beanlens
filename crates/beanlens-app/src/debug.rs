@@ -302,8 +302,7 @@ impl Workspace {
         self.launched.insert(id, (asked, debug));
         let unsaved = self.unsaved();
         if !unsaved.is_empty() {
-            let why = self
-                .t("저장하지 않은 내용은 이번 실행에 들어가지 않습니다", "Unsaved changes are not part of this run");
+            let why = self.t("이번 실행에 빠진 저장 안 된 파일", "Unsaved files left out of this run");
             self.notice = Some(format!("{why}: {}", unsaved.join(", ")));
         }
         if let Some((d, rx)) = prepared {

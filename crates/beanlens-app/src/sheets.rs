@@ -20,7 +20,6 @@ pub enum Sheet {
 pub struct ServerSheet {
     /// 실행 구성의 이름
     pub name: String,
-    pub from: Option<&'static str>,
     pub found: Vec<Tomcat>,
     /// 지금 쓸 톰캣
     pub home: Option<Tomcat>,
@@ -110,13 +109,6 @@ impl Workspace {
     pub(super) fn close_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(Sheet::Import(_)) = self.sheet.take() {
             self.remember_asked();
-            self.hint = Some(
-                self.t(
-                    "나중에 가져오려면 오른쪽 위 설정(톱니바퀴)에서 'IDE 설정 가져오기'를 고르세요",
-                    "To import later, pick 'Import IDE settings' under Settings (the gear, top right)",
-                )
-                .into(),
-            );
         }
         self.focus.focus(window, cx);
         cx.notify();
@@ -174,7 +166,9 @@ impl Workspace {
         }
         let what = if did.is_empty() { l.pick("바꾼 것 없음", "nothing changed").into() } else { did.join(", ") };
         self.hint = Some(format!("{} {}: {what}", o.ide.label(), l.pick("설정을 적용했습니다", "settings applied")));
-        self.codes.retain(|c| c.dirty);
+        for i in (0..self.codes.len()).rev().filter(|i| !self.codes[*i].dirty).collect::<Vec<_>>() {
+            self.close_code(i, cx);
+        }
         self.active = None;
         self.pending.git = true;
         self.load(window, cx);
@@ -215,7 +209,7 @@ impl Workspace {
                     cx.new(|cx| InputState::new(window, cx).placeholder(hint).default_value(v))
                 };
                 let port = now.port.map(|p| p.to_string()).unwrap_or_default();
-                let as_written = l.pick("비우면 server.xml에 적힌 대로", "Empty means whatever server.xml says");
+                let as_written = l.pick("server.xml", "server.xml");
                 let port = input(port, as_written, window, cx);
                 let shown = |p: &str| if p.is_empty() { "/".to_string() } else { p.to_string() };
                 let apps = now.apps.iter().map(|a| (a.name.clone(), input(shown(&a.path), "/", window, cx))).collect();
@@ -223,10 +217,8 @@ impl Workspace {
                 let written = (old.port, old.apps.iter().map(|a| a.path.clone()).collect(), server::join_args(&old.vm));
                 let home = now.home.as_ref().and_then(|h| Tomcat::at(h));
                 let picked = saved.as_ref().is_some_and(|s| s.home.is_some() && s.home == now.home);
-                let from = c.origin.label();
                 this.sheet = Some(Sheet::Server(ServerSheet {
                     name,
-                    from,
                     found,
                     home,
                     picked,
@@ -267,10 +259,8 @@ impl Workspace {
                 match Tomcat::at(&p).or_else(|| inner.filter_map(|d| Tomcat::at(&d)).next()) {
                     Some(t) => this.pick_tomcat(t, cx),
                     None => {
-                        let why = this.t(
-                            "톰캣 폴더가 아닙니다. bin과 lib가 들어 있는 폴더를 고르세요",
-                            "Not a Tomcat folder. Pick the one that has bin and lib in it",
-                        );
+                        let why =
+                            this.t("톰캣 폴더가 아닙니다 (bin, lib 없음)", "Not a Tomcat folder (no bin and lib)");
                         if let Some(Sheet::Server(s)) = &mut this.sheet {
                             s.error = Some(why.into());
                         }
@@ -336,22 +326,14 @@ impl Workspace {
 
     fn server_body(&self, s: &ServerSheet, cx: &mut Context<Self>) -> AnyElement {
         let l = self.lang;
-        let muted = cx.theme().muted_foreground;
-        let row = |name: String, about: Option<&str>, body: AnyElement| {
+        let row = |name: String, body: AnyElement| {
             h_flex()
                 .px_5()
                 .py_1p5()
                 .gap_3()
-                .items_start()
-                .child(div().w(px(110.)).flex_none().pt(px(1.)).font_semibold().child(name))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1()
-                        .child(body)
-                        .children(about.map(|a| div().text_size(px(12.)).text_color(muted).child(a.to_string()))),
-                )
+                .items_center()
+                .child(div().w(px(110.)).flex_none().font_semibold().child(name))
+                .child(div().flex_1().min_w_0().child(body))
         };
         let view = cx.entity();
         let found = s.found.clone();
@@ -384,40 +366,26 @@ impl Workspace {
                     )
                 },
             );
-        let safe = l.pick(
-            "설치 폴더는 고치지 않습니다. 설정을 복사해서 씁니다",
-            "The installation is not changed. A copy of its configuration is used",
-        );
         let one = s.apps.len() == 1;
         let apps = s.apps.iter().map(|(n, i)| {
-            let name = if one { l.pick("주소", "Context path").to_string() } else { n.clone() };
-            let about = one.then(|| l.pick("예: /shop. 맨 위에서 열려면 /", "e.g. /shop, or / for the root"));
-            row(name, about, Input::new(i).small().into_any_element())
+            let name = if one { l.pick("컨텍스트 경로", "Context path").to_string() } else { n.clone() };
+            row(name, Input::new(i).small().into_any_element())
         });
-        let about = match s.from {
-            Some(from) => match l {
-                Lang::Ko => format!("{}   {from}에서 읽은 값에서 바꾼 것만 여기에 저장합니다", s.name),
-                Lang::En => format!("{}   Only what differs from {from} is kept here", s.name),
-            },
-            None => s.name.clone(),
-        };
         v_flex()
-            .child(self.sheet_head("server", Tone::Teal, l.pick("톰캣 설정", "Tomcat settings").into(), &about, cx))
+            .child(self.sheet_head(
+                "server",
+                Tone::Teal,
+                l.pick("톰캣 설정", "Tomcat settings").into(),
+                Some(&s.name),
+                cx,
+            ))
             .child(
                 v_flex()
                     .pb_3()
-                    .child(row(l.pick("톰캣", "Tomcat").into(), Some(safe), pick.into_any_element()))
-                    .child(row(
-                        l.pick("HTTP 포트", "HTTP port").into(),
-                        None,
-                        Input::new(&s.port).small().into_any_element(),
-                    ))
+                    .child(row(l.pick("톰캣", "Tomcat").into(), pick.into_any_element()))
+                    .child(row(l.pick("HTTP 포트", "HTTP port").into(), Input::new(&s.port).small().into_any_element()))
                     .children(apps)
-                    .child(row(
-                        l.pick("VM 옵션", "VM options").into(),
-                        None,
-                        Input::new(&s.vm).small().into_any_element(),
-                    ))
+                    .child(row(l.pick("VM 옵션", "VM options").into(), Input::new(&s.vm).small().into_any_element()))
                     .children(
                         s.error
                             .clone()
@@ -493,7 +461,7 @@ impl Workspace {
         )
     }
 
-    fn sheet_head(&self, picture: &str, tone: Tone, title: String, about: &str, cx: &App) -> Div {
+    fn sheet_head(&self, picture: &str, tone: Tone, title: String, about: Option<&str>, cx: &App) -> Div {
         v_flex()
             .px_5()
             .pt_4()
@@ -506,7 +474,9 @@ impl Workspace {
                     .child(icon(picture).size(px(17.)).flex_none().text_color(tone.color(cx)))
                     .child(div().text_size(px(15.)).font_semibold().child(title)),
             )
-            .child(div().text_size(px(12.5)).text_color(cx.theme().muted_foreground).child(about.to_string()))
+            .children(
+                about.map(|a| div().text_size(px(12.5)).text_color(cx.theme().muted_foreground).child(a.to_string())),
+            )
     }
 
     fn sheet_foot(&self, cx: &App) -> Div {
@@ -582,14 +552,7 @@ impl Workspace {
             let jdk = s.jdk.as_ref().or(j.jdk.as_ref());
             let value = match jdk {
                 Some(x) => vec![format!("{}  →  JDK {}", j.name, x.version), x.home.display().to_string()],
-                None => vec![
-                    j.name.clone(),
-                    l.pick(
-                        "이 컴퓨터에서 찾지 못했습니다. 아래에서 고르세요",
-                        "Not found on this computer. Pick one below",
-                    )
-                    .into(),
-                ],
+                None => vec![j.name.clone(), l.pick("이 컴퓨터에 없음", "Not found on this computer").into()],
             };
             let view = cx.entity();
             let label = if jdk.is_some() {
@@ -615,7 +578,7 @@ impl Workspace {
             let rest = o.configs.len().saturating_sub(6);
             let mut v = vec![if rest > 0 { format!("{names} +{rest}") } else { names }];
             if let Some(n) = &o.selected {
-                v.push(format!("{}: {n}", l.pick("처음 고를 것", "Selected")));
+                v.push(format!("{}: {n}", l.pick("선택됨", "Selected")));
             }
             row(Part::Configs, "play", Tone::Green, l.pick("실행 구성", "Run configs"), v, None, true, cx);
         }
@@ -643,24 +606,9 @@ impl Workspace {
             row(Part::Maven, "hammer", Tone::Teal, "Maven", v, None, true, cx);
         }
         if let Some(e) = &o.encoding {
-            let about =
-                l.pick("이 인코딩으로 읽고, 고쳐도 그대로 저장합니다", "Files are read and saved in this encoding");
-            row(
-                Part::Encoding,
-                "file-text",
-                Tone::Pink,
-                l.pick("인코딩", "Encoding"),
-                vec![e.clone(), about.into()],
-                None,
-                true,
-                cx,
-            );
+            row(Part::Encoding, "file-text", Tone::Pink, l.pick("인코딩", "Encoding"), vec![e.clone()], None, true, cx);
         }
-        let about = match l {
-            Lang::Ko => format!("내 {}에서 바꾼 단축키까지 가져옵니다. 모든 프로젝트에 적용됩니다", o.ide.label()),
-            Lang::En => format!("Includes keys you changed in your {}. Applies to every project", o.ide.label()),
-        };
-        let keys = vec![format!("{} {}", o.ide.label(), l.pick("방식", "style")), about];
+        let keys = vec![format!("{} {}", o.ide.label(), l.pick("방식", "style"))];
         row(Part::Keys, "zap", Tone::Violet, l.pick("단축키", "Shortcuts"), keys, None, true, cx);
 
         let tabs = (s.offers.len() > 1).then(|| {
@@ -679,16 +627,12 @@ impl Workspace {
             )
         });
         let title = match l {
-            Lang::Ko => format!("{}에서 쓰던 설정을 찾았습니다", o.ide.label()),
-            Lang::En => format!("Found your {} settings", o.ide.label()),
+            Lang::Ko => format!("{} 설정 가져오기", o.ide.label()),
+            Lang::En => format!("Import {} settings", o.ide.label()),
         };
-        let about = l.pick(
-            "고른 것만 beanlens에 적용합니다. IDE의 파일은 바꾸지 않습니다",
-            "Only what you pick is applied here. The IDE's own files are not changed",
-        );
         v_flex()
             .size_full()
-            .child(self.sheet_head("import", Tone::Blue, title, about, cx))
+            .child(self.sheet_head("import", Tone::Blue, title, None, cx))
             .children(tabs)
             .child(v_flex().id("import-rows").flex_1().min_h_0().overflow_y_scroll().pb_2().children(rows))
             .child(
@@ -707,7 +651,7 @@ impl Workspace {
                         Button::new("import-apply")
                             .primary()
                             .small()
-                            .label(l.pick("고른 설정 적용", "Apply selected"))
+                            .label(l.pick("적용", "Apply"))
                             .on_click(cx.listener(|t, _, w, cx| t.apply_import(w, cx))),
                     ),
             )
@@ -730,10 +674,6 @@ impl Workspace {
             Lang::Ko => format!("{branch}에 커밋"),
             Lang::En => format!("Commit to {branch}"),
         };
-        let about = l.pick(
-            "고른 파일만 커밋합니다. 파일 이름을 누르면 바뀐 내용을 볼 수 있습니다",
-            "Only the selected files are committed. Click a name to see what changed",
-        );
         let head = h_flex()
             .px_5()
             .py_1p5()
@@ -750,10 +690,7 @@ impl Workspace {
                     cx.notify();
                 }),
             ))
-            .child(match l {
-                Lang::Ko => format!("파일 {}개 가운데 {picked}개", s.files.len()),
-                Lang::En => format!("{picked} of {} files", s.files.len()),
-            });
+            .child(format!("{picked} / {}", s.files.len()));
         let rows = s.files.iter().enumerate().map(|(i, (path, status, on))| {
             let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
             let (picture, tone) = look::file(name);
@@ -798,15 +735,15 @@ impl Workspace {
         });
         let busy = state.as_ref().and_then(|s| s.busy).map(|b| {
             div().px_5().pb_2().text_size(px(12.)).text_color(Tone::Orange.color(cx)).child(match l {
-                Lang::Ko => format!("끝나지 않은 {b}이 있습니다. 커밋하면 스테이징된 것까지 모두 들어갑니다"),
-                Lang::En => format!("A {b} is in progress. Everything staged goes into this commit"),
+                Lang::Ko => format!("{b} 진행 중: 스테이징된 파일이 모두 커밋됩니다"),
+                Lang::En => format!("{b} in progress: everything staged is committed"),
             })
         });
         let can_push = state.as_ref().is_some_and(|s| !s.remotes.is_empty());
         v_flex()
             .size_full()
             .bg(cx.theme().sidebar)
-            .child(self.sheet_head("git-commit-horizontal", Tone::Blue, title, about, cx))
+            .child(self.sheet_head("git-commit-horizontal", Tone::Blue, title, None, cx))
             .children(busy)
             .child(head)
             .child(
@@ -817,13 +754,7 @@ impl Workspace {
                     .overflow_y_scroll()
                     .py_1()
                     .when(s.files.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .px_5()
-                                .py_2()
-                                .text_color(muted)
-                                .child(l.pick("바뀐 파일이 없습니다", "Nothing has changed")),
-                        )
+                        d.child(div().px_5().py_2().text_color(muted).child(l.pick("변경 없음", "No changes")))
                     })
                     .children(rows),
             )
@@ -838,7 +769,7 @@ impl Workspace {
                     .child(
                         Checkbox::new("amend")
                             .checked(s.amend)
-                            .label(l.pick("마지막 커밋을 고치기 (amend)", "Amend the last commit"))
+                            .label(l.pick("마지막 커밋 수정 (amend)", "Amend last commit"))
                             .on_click(cx.listener(|t, _: &bool, w, cx| t.toggle_amend(w, cx))),
                     ),
             )
@@ -881,7 +812,7 @@ impl Workspace {
                 "git-branch-plus",
                 Tone::Green,
                 l.pick("새 브랜치", "New branch").into(),
-                &about,
+                Some(&about),
                 cx,
             ))
             .child(

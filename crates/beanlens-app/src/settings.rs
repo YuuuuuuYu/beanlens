@@ -35,6 +35,16 @@ pub enum ChangesBy {
     Api,
 }
 
+/// 마크다운과 SVG를 무엇으로 볼까
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum View {
+    Code,
+    Split,
+    #[default]
+    Preview,
+}
+
 /// 단축키
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -85,6 +95,7 @@ pub struct Settings {
     pub asked: Vec<PathBuf>,
     /// 비교를 좌우로 나란히 보여준다
     pub split_diff: bool,
+    pub view: View,
 }
 
 impl Default for Settings {
@@ -111,6 +122,7 @@ impl Default for Settings {
             ide: HashMap::new(),
             asked: vec![],
             split_diff: false,
+            view: View::default(),
         }
     }
 }
