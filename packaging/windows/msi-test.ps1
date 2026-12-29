@@ -2,7 +2,7 @@
 # over an older MSI, silently, and by clicking through the dialogs.
 param([Parameter(Mandatory)][string]$Msi, [Parameter(Mandatory)][string]$Newer, [Parameter(Mandatory)][string]$Zip)
 $ErrorActionPreference = 'Stop'
-trap { Write-Host "::error title=MSI test::$_ (line $($_.InvocationInfo.ScriptLineNumber))"; exit 1 }
+trap { Write-Host "::error title=MSI test::$_%0A$($_.ScriptStackTrace -replace '\r?\n', '%0A')"; exit 1 }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $Msi, $Newer, $Zip = ($Msi, $Newer, $Zip | ForEach-Object { (Resolve-Path $_).Path })
 $env:BEANLENS_ZIP = $Zip
@@ -25,10 +25,11 @@ function Entries {
 }
 function Installed([string]$version, [bool]$byMsi = $true, [string]$at = $dir) {
     $e = @(Entries)
-    if ($e.Count -ne 1) { throw "$($e.Count) entries in the app list" }
+    if ($e.Count -ne 1) { throw "$($e.Count) entries in the app list: $($e | ForEach-Object { "$($_.PSPath -replace '.*::') $($_.DisplayVersion)" })" }
     if ($e[0].DisplayVersion -ne $version) { throw "the app list says $($e[0].DisplayVersion), not $version" }
     if ([bool]$e[0].WindowsInstaller -ne $byMsi) { throw "installed by the wrong installer" }
     if ((Test-Path "$at\uninstall.ps1") -eq $byMsi) { throw 'uninstall.ps1 should be there only for the script' }
+    Write-Host "$($e[0].PSPath -replace '.*::')"
     & "$at\beanlens.exe" --version | Write-Host
     $link = (New-Object -ComObject WScript.Shell).CreateShortcut($menu)
     if (-not (Test-Path $menu) -or $link.WorkingDirectory.TrimEnd('\') -ne $env:USERPROFILE) { throw "bad shortcut: '$($link.WorkingDirectory)'" }

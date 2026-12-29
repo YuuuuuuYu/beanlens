@@ -58,11 +58,11 @@
         $exe = Get-ChildItem (Join-Path $tmp 'files') -Recurse -Filter 'beanlens-app.exe' | Select-Object -First 1
         if (-not $exe) { throw 'beanlens-app.exe is missing from the archive.' }
         # Installed with the .msi before: take it out first, so that the app list has one entry.
-        Get-ChildItem (Split-Path $key) -ErrorAction SilentlyContinue | Get-ItemProperty |
-            Where-Object { $_.DisplayName -eq 'beanlens' -and $_.WindowsInstaller } | ForEach-Object {
-                $p = Start-Process msiexec.exe -ArgumentList "/x $($_.PSChildName) /qn /norestart" -Wait -PassThru
-                if ($p.ExitCode) { throw "could not replace the installed version (msiexec: $($p.ExitCode))" }
-            }
+        $msi = New-Object -ComObject WindowsInstaller.Installer
+        foreach ($code in @($msi.GetType().InvokeMember('RelatedProducts', 'GetProperty', $null, $msi, @('{5B0C0C53-6B1B-4E52-9A5B-0F6C7D1E2A94}')))) {
+            $p = Start-Process msiexec.exe -ArgumentList "/x $code /qn /norestart" -Wait -PassThru
+            if ($p.ExitCode) { throw "could not replace the installed version (msiexec: $($p.ExitCode))" }
+        }
         if (Test-Path $dir) {
             # Never clear a folder that this script did not make.
             if (-not (Test-Path (Join-Path $dir 'beanlens-app.exe'))) { throw "$dir exists and is not a beanlens folder." }
