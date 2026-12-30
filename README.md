@@ -56,20 +56,17 @@ The analysis is static, so it cannot see reflection, `getBean`, or SQL built at 
 
 Download from [Releases](https://github.com/YuuuuuuYu/beanlens/releases).
 
-| File | How |
-|---|---|
-| `…-windows-x64.msi` | run it to install. Adds a Start menu entry, no administrator rights needed |
-| `…-windows-x64.zip` | no installation. Unzip and run `beanlens-app.exe` |
-
-To update, run the new msi; your settings stay. To remove it, use Settings → Apps.
-
-These are early, **unsigned** builds, so "Windows protected your PC" may appear the first time. Choose **More info → Run anyway**, or right-click the download, open Properties and tick **Unblock**. For the zip, do that before unpacking.
-
-To install without the warning, run this line in PowerShell. The warning comes from a mark that **browsers** put on downloads, so it does not appear this way. The [script](install.ps1) compares the download with the SHA-256 list published in the release and stops if they differ.
+Run this line in PowerShell. It installs for the current user, adds a Start menu entry and needs no administrator rights. The [script](install.ps1) compares the download with the SHA-256 list published in the release and stops if they differ.
 
 ```powershell
 irm https://raw.githubusercontent.com/YuuuuuuYu/beanlens/main/install.ps1 | iex
 ```
+
+To update, run it again; your settings stay. To remove it, use Settings → Apps. An earlier `.msi` install is replaced by it.
+
+Or download `…-windows-x64.zip`, unzip it and run `beanlens-app.exe` without installing.
+
+These are early, **unsigned** builds, so for the zip "Windows protected your PC" may appear the first time. Choose **More info → Run anyway**, or before unpacking, right-click the download, open Properties and tick **Unblock**. The one-line install does not get this warning, which comes from a mark that **browsers** put on downloads.
 
 The command line tool `beanlens.exe` comes along. Once installed it is in `%LOCALAPPDATA%\Programs\beanlens`.
 

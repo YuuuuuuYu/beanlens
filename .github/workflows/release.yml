@@ -81,18 +81,6 @@ jobs:
           esac
           ls -l dist
 
-      - name: Installer
-        if: runner.os == 'Windows'
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $files = Get-ChildItem stage -Directory | Select-Object -First 1
-          $version = ($files.Name -split '-')[1].TrimStart('v')
-          packaging/windows/msi.ps1 -Files $files.FullName -Version $version -Out "dist/$($files.Name).msi"
-          # 갱신을 시험할 때만 쓴다.
-          packaging/windows/msi.ps1 -Files $files.FullName -Version 99.0.0 -Out newer.msi
-          Get-ChildItem dist
-
       # 만든 파일을 풀어서 명령줄이 동작하고 화면 프로그램이 뜬 채로 있는지 본다.
       - name: Smoke test
         run: |
@@ -157,11 +145,6 @@ jobs:
           Get-ItemProperty $key | Format-List DisplayName, DisplayVersion, UninstallString
           powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $dir 'uninstall.ps1')
           foreach ($p in $dir, $menu, $key) { if (Test-Path $p) { throw "left behind: $p" } }
-
-      - name: Installer test
-        if: runner.os == 'Windows'
-        shell: powershell
-        run: packaging/windows/msi-test.ps1 -Msi (Get-ChildItem dist/*.msi).FullName -Newer newer.msi -Zip (Get-ChildItem dist/*.zip).FullName
 
       # Microsoft Store에 올릴 묶음. Store가 서명하므로 여기서는 서명하지 않는다.
       # 이름과 게시자는 Partner Center가 정해 준 값을 저장소 변수로 넣는다(docs/signing.md).

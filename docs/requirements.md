@@ -8,7 +8,7 @@ AI가 코드를 대부분 작성하는 환경에서, 사람이 **Spring 단위�
 IntelliJ/Eclipse의 모든 기능을 옮기는 것이 아니라, 코드를 "쓰는 시간"보다 "확인하는 시간"이 긴 사람에게 필요한 것만 담는다.
 
 - 대상: Spring / Spring Boot 프로젝트 (Java, Kotlin, 혼합)
-- 배포: 오픈소스 (Apache-2.0). Windows(msi, zip)와 Linux
+- 배포: 오픈소스 (Apache-2.0). Windows(한 줄 설치, zip)와 Linux
 - 다루지 않는 것: 다른 언어·프레임워크, GUI 디자이너, 대형 리팩터링, 자체 AI 모델, 플러그인 마켓
 
 ## 2. 원칙
