@@ -81,7 +81,10 @@ tree-sitter는 문법만 본다. 다음은 확정할 수 없으므로 표시만 
 
 **톰캣** (`run::server`): 설치 폴더를 고치지 않는다. `conf`를 이 프로그램의 폴더에 복사해 포트와 `<Context>`를 넣고, 그 폴더를 `CATALINA_BASE`로 삼아 `catalina run`으로 띄운다. 종료 포트와 AJP는 끈다. `server.xml`은 고칠 태그만 바꾸고 나머지는 글자 그대로 둔다. `server.xml`에 넣은 애플리케이션에서는 톰캣이 `META-INF/context.xml`을 읽지 않으므로 그 내용을 함께 넣는다.
 
-- Gradle은 `war`의 내용을 `Sync`로 펼친다. Maven은 `package`로 만들고, 폴더 이름(`finalName`)은 빌드가 끝난 뒤에 찾아 `server.xml`에 채운다.
+- 펼친 채로 올릴 때는 war를 만들지 않는다. 빌드 도구에서 war에 담길 폴더와 jar의 목록만 받아, `<Context>`의 `<Resources>`에 `DirResourceSet`(클래스 폴더)과 `FileResourceSet`(jar)으로 붙인다. 문서 루트는 `src/main/webapp`이다. 복사가 없어 시작이 빠르고, 화면 파일은 저장하면 바로 보인다.
+- `war` 작업에만 거는 설정이 있거나 Tomcat 7이면 예전처럼 만든 뒤에 올린다(Gradle은 `Sync`, Maven은 `package`). 조용히 다르게 올리지 않고 까닭을 터미널에 적는다.
+- 업데이트: 리소스만 다시 만들거나(`processResources`, `process-resources`), 컴파일해서 바뀐 `.class`만 JDWP `RedefineClasses`로 바꿔 끼우거나, 다시 빌드한 뒤 `<Context>` 파일을 다시 써서 톰캣이 애플리케이션만 다시 올리게 한다. JVM이 받지 않는 변경(메서드·필드 추가 등)은 그렇게 말하고 재배포를 권한다.
+- JMX는 `127.0.0.1`에만 연다.
 - 디버거는 `JPDA_OPTS`로 붙인다. 사용자의 `setenv`가 `CATALINA_OPTS`를 덮어써도 남는다.
 - 톰캣을 고르는 순서: 사용자가 고른 것 → 구성에 적힌 폴더 → IDE에 등록된 이름 → 이름에 든 버전 → 서블릿(`javax`/`jakarta`)에 맞는 가장 새것.
 
@@ -120,7 +123,7 @@ beanlens가 `127.0.0.1`의 빈 포트에서 기다리고 JVM이 접속해 온다
 - 실행할 때의 소스를 기억해 둔다. 그 뒤에 에이전트가 소스를 고쳐도 멈춘 줄을 지금 소스에서 찾아 보여주고, 줄 자체가 바뀌었으면 그렇다고 알린다.
 - Kotlin 인라인 함수 때문에 생긴 가짜 줄 번호는 `SourceDebugExtension`으로 되돌린다.
 
-제외: 식 평가, 조건부 중단점, 핫 스왑, 값 바꾸기.
+제외: 식 평가, 조건부 중단점, 값 바꾸기. 핫 스왑은 톰캣의 업데이트에서만 한다.
 
 ### 5.5.1 JDK 고르기 (`beanlens-core::run::jdk`, `run::java`)
 

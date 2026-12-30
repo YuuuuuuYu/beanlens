@@ -20,13 +20,14 @@ Instead of a list of changed files, it shows which API goes through which servic
 - **Java and Kotlin**, Gradle and Maven, multi-module. Projects are read without building or running them.
 - **Debugger**: set breakpoints in the source and step through. The stack shows controller → service → repository and folds proxies and libraries. Looking at a variable never calls a method, so it never triggers lazy loading.
 - **Run configurations**: reads Spring Boot, Application, Gradle, Maven, JUnit and Remote configurations from IntelliJ (`.idea`, `.run`) and Eclipse (`.launch`, workspace). Without any, it finds `@SpringBootApplication` and runs that.
-- **Tomcat**: runs and debugs WAR projects on an installed Tomcat, with the settings from IntelliJ, Smart Tomcat or an Eclipse server. Spring Boot projects never see it.
+- **Tomcat**: runs and debugs WAR projects on an installed Tomcat, with the settings from IntelliJ, Smart Tomcat or an Eclipse server. It starts without packaging a war, and pages and classes can be updated while it runs. Spring Boot projects never see it.
 - **Imports IDE settings**: if the project was used in IntelliJ or Eclipse, it lists the Java, run configurations, Gradle and Maven settings, encoding and shortcuts found there, and applies only what you pick.
 - **Git**: history of commits, files, folders and methods, comparing commits and branches, the last commit of each line, committing selected files, push and pull, switching branches, stash.
 - **Finds the right JDK**: looks up installed JDKs, including the ones registered in IntelliJ or Eclipse and ones unpacked onto a drive, and runs with the one that fits the project's Java and Gradle versions. No `JAVA_HOME` needed.
 - **Says why a run failed**: picks the reason out of the output, and jumps to the line of a compile error.
 - **Format**: a button appears only when lines an agent changed differ from your project's indentation or import order (`.editorconfig`, IntelliJ, Eclipse settings). It fixes just those lines. Spotless or ktlint from the build can be run too.
 - **Saves by itself**: like IntelliJ, when you pause, switch file or window, or run. A file an agent changed in the meantime is never overwritten; you are asked.
+- **Terminal shell**: finds the shells on the computer and lets you pick one. On Windows it follows the default profile of Windows Terminal.
 - **Logs**: right-click the terminal to clear, find, save to a file or run again, and go from a stack trace line to its source. The application, the build tool and the console are told the same encoding, so non-English text stays readable.
 - **Right-click menu**: compare changes, run a test, set a breakpoint, send a request, copy SQL, revert a file, or insert the location into a running agent.
 - **Your own shortcuts**: import the keys you changed in IntelliJ or Eclipse from the settings menu.
@@ -37,7 +38,8 @@ Instead of a list of changed files, it shows which API goes through which servic
 
 ## What it does not do yet
 
-- Expression evaluation, conditional breakpoints and hot swap.
+- Expression evaluation and conditional breakpoints.
+- Hot swap for Spring Boot and main-class runs. Method bodies can be swapped in applications on Tomcat.
 - Running servers other than Tomcat (Jetty, WildFly, WebLogic). You can attach the debugger to one that is already running.
 - Every rule of the IntelliJ/Eclipse formatters. Tidy fixes indentation and import order, and never splits or joins lines.
 - Sending files in API calls.
@@ -236,14 +238,40 @@ The choices are UTF-8, EUC-KR (CP949), Windows-1252 (ISO-8859-1), Windows-1251, 
 
 The working folder is the one in the run configuration. If it does not exist, the module folder is used and the first lines of the terminal say so.
 
+#### Terminal shell
+
+New terminals and the commands typed in the box run in the shell chosen here. Change it under settings → **Terminal shell**; a program that is not listed can be picked as a file.
+
+- **Windows**: looks for PowerShell, Windows PowerShell, Command Prompt, Git Bash and WSL. Unless you pick one, the default profile of Windows Terminal is used, or PowerShell without it. Up to 0.8.0 it was Command Prompt, so pick that one if your commands use cmd syntax such as `&`.
+- **Linux**: looks in `SHELL` and `/etc/shells`, and uses `SHELL` unless you pick one.
+
 #### Running on Tomcat
 
-If a Gradle or Maven module is packaged as a war and is not Spring Boot, a **Tomcat settings** button appears next to the run configuration. Tomcat folder, HTTP port, context path and VM options can be changed there.
+If a Gradle or Maven module is packaged as a war and is not Spring Boot, a **Tomcat settings** button appears next to the run configuration.
+
+| Section | What can be changed |
+|---|---|
+| Server | Tomcat folder, JDK, HTTP port, JMX port, VM options, environment variables (`NAME=value;NAME=value`) |
+| Deployment | context path, exploded (war exploded) or war file |
+| Before launch | whether to build, and Gradle tasks or Maven goals to run before that |
+| After launch | whether to open a browser, and at which address |
+| While running | what **Update** does, and what happens when you leave the window |
 
 - If your IDE has a Tomcat configuration, its values are the starting point and only your changes are kept here. The IDE's files are not touched.
 - Tomcat is looked up in your IDE's servers, `CATALINA_HOME` and the usual folders. Projects on `javax` get 9 or earlier, `jakarta` gets 10 or later.
 - The installation is not modified. A copy of its `conf` gets the port and the application. The application's `META-INF/context.xml` and Tomcat's `setenv` are applied.
-- Run again to pick up code changes. Eclipse projects without a build file cannot be deployed yet.
+- An exploded deployment neither builds a war nor copies files: the compiled folders and jars are mounted into Tomcat as they are. With settings that only `war` applies (overlays, filtering and the like), or on Tomcat 7, the war is built first and the terminal says why.
+- JMX accepts connections from this computer only.
+- Eclipse projects without a build file cannot be deployed yet.
+
+While the server is up, the **Update** button (ctrl-F10 in the IntelliJ style) applies what you changed. The arrow next to it offers each way.
+
+| Choice | What happens |
+|---|---|
+| Update resources | rebuilds the resources. Files in the `webapp` folder of an exploded deployment show up as soon as they are saved |
+| Update classes and resources | compiles, and **when started with debug** swaps the changed classes in. Added or removed methods and fields cannot be swapped, and it suggests a redeploy |
+| Redeploy | rebuilds and deploys the application again, leaving Tomcat up |
+| Restart server | stops and starts it. This is the default |
 
 The JDK is chosen in this order: the one your IDE uses for the project, the version in the build file, `JAVA_HOME`. The bottom line shows the version. Hover over it for the reason and location, and click it to change.
 
