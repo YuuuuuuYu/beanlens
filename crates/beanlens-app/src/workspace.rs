@@ -1129,23 +1129,47 @@ impl Workspace {
     /// 편집기의 내용을 정리한다. 되돌리기로 돌아갈 수 있다.
     fn tidy(&mut self, whole: bool, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(a), Some(m)) = (self.active, self.model.clone()) else { return };
-        let l = self.lang;
         let c = &mut self.codes[a];
         if c.readonly || c.removed {
             return;
         }
         (self.notice, self.hint, self.undo) = (None, None, None);
         c.show_diff = false;
-        let root = &m.project.root;
-        let text = c.editor.read(cx).value().to_string();
-        let rows = (!whole).then(|| rows_to_tidy(&m, &c.path, &c.disk, &text));
-        match tidy::file(root, &c.path, &text, rows.as_deref()) {
+        let (path, disk, text) = (c.path.clone(), c.disk.clone(), c.editor.read(cx).value().to_string());
+        let job = cx.background_executor().spawn(async move {
+            let rows = (!whole).then(|| rows_to_tidy(&m, &path, &disk, &text));
+            let new = tidy::file(&m.project.root, &path, &text, rows.as_deref());
+            (path, text, rows.is_some_and(|r| r.is_empty()), new)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (path, text, nothing, new) = job.await;
+            let _ = this.update_in(cx, |this, window, cx| this.put_tidied(path, text, nothing, new, window, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn put_tidied(
+        &mut self,
+        path: String,
+        text: String,
+        // 바뀐 줄이 없었다
+        nothing: bool,
+        new: Result<String, Failed>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 그사이에 더 고쳤거나 다른 파일로 옮겼으면 버린다. 친 글을 지우지 않는다.
+        let same = |c: &&Code| c.path == path && !c.removed && c.editor.read(cx).value().as_ref() == text;
+        let Some(c) = self.active.map(|a| &self.codes[a]).filter(same) else { return };
+        let l = self.lang;
+        match new {
             Ok(new) if new == text => {
-                let what = match rows {
-                    Some(r) if r.is_empty() => l.pick("바뀐 줄 없음", "No changed lines"),
-                    _ => l.pick("맞출 서식 없음", "Nothing to format"),
-                };
-                self.hint = Some(what.into());
+                self.hint = Some(if nothing {
+                    l.pick("바뀐 줄 없음", "No changed lines").into()
+                } else {
+                    l.pick("맞출 서식 없음", "Nothing to format").into()
+                });
             }
             Ok(new) => {
                 let n: u32 = tidy::changed_rows(&text, &new).iter().map(|r| r.end() - r.start() + 1).sum();
@@ -1160,12 +1184,10 @@ impl Workspace {
                     b.focus(window, cx);
                 }
                 self.hint = Some(match l {
-                    Lang::Ko => {
-                        format!("{n}줄 서식 맞춤")
-                    }
+                    Lang::Ko => format!("{n}줄 서식 맞춤"),
                     Lang::En => format!("Formatted {n} lines"),
                 });
-                self.undo = Some(Undo::Tidy(c.path.clone(), text.into()));
+                self.undo = Some(Undo::Tidy(path, text.into()));
                 self.untidy = 0;
             }
             Err(Failed::Syntax) => {
