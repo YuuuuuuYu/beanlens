@@ -3,7 +3,7 @@
 use super::debug::{CONTINUE, INTO, OUT, OVER, Session};
 use super::*;
 use beanlens_core::index::BeanKind;
-use beanlens_core::run::{RunKind, jdk};
+use beanlens_core::run::{RunKind, jdk, server::Update};
 use beanlens_debug::{Frame, Note, VarKind, Variable};
 use gpui_kit::component::Icon;
 use gpui_kit::component::menu::PopupMenu;
@@ -113,6 +113,41 @@ impl Workspace {
                 .on_click(cx.listener(move |t, _, w, cx| t.open_server(name.clone(), None, w, cx)))
         });
         let mut bar = h_flex().gap_1p5().items_center().child(picker).children(server);
+        if let Some((_, s)) = self.served_now() {
+            let busy = self.updating.is_some();
+            let ready = s.up && !busy;
+            let view = cx.entity();
+            let what = s.live.update;
+            bar = bar
+                .child(
+                    Button::new("update-server")
+                        .outline()
+                        .small()
+                        .icon(icon("refresh-cw").size(px(13.)).text_color(Tone::Teal.color(cx)))
+                        .label(if busy {
+                            l.pick("업데이트 중…", "Updating…")
+                        } else {
+                            l.pick("업데이트", "Update")
+                        })
+                        .disabled(!ready && what != Update::Restart)
+                        .tooltip_with_action(update_name(what, l).to_string(), &UpdateServer, Some(&self.key_context()))
+                        .on_click(cx.listener(|t, _, w, cx| t.update_server(None, w, cx))),
+                )
+                .child(Button::new("update-menu").outline().small().dropdown_caret(true).dropdown_menu(
+                    move |mut menu, _, _| {
+                        for a in [Update::Resources, Update::Classes, Update::Redeploy, Update::Restart] {
+                            let view = view.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(update_name(a, l))
+                                    .checked(a == what)
+                                    .disabled(!ready && a != Update::Restart)
+                                    .on_click(move |_, w, cx| view.update(cx, |t, cx| t.update_server(Some(a), w, cx))),
+                            );
+                        }
+                        menu
+                    },
+                ));
+        }
         if let Some(id) = running {
             bar = bar.child(
                 Button::new("stop-config")
@@ -555,6 +590,16 @@ fn method_name(l: Lang, f: &Frame) -> String {
 
 fn short(s: &str, n: usize) -> String {
     if s.chars().count() <= n { s.into() } else { s.chars().take(n).chain(['…']).collect() }
+}
+
+pub(super) fn update_name(a: Update, l: Lang) -> &'static str {
+    match a {
+        Update::Nothing => l.pick("아무것도 하지 않음", "Do nothing"),
+        Update::Resources => l.pick("화면·설정 파일만", "Update resources"),
+        Update::Classes => l.pick("클래스까지", "Update classes and resources"),
+        Update::Redeploy => l.pick("애플리케이션 재배포", "Redeploy"),
+        Update::Restart => l.pick("서버 재시작", "Restart server"),
+    }
 }
 
 #[cfg(test)]

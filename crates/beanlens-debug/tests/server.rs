@@ -158,6 +158,23 @@ fn start(l: &Launch) -> App {
 }
 
 impl App {
+    /// 끝까지 성공하기를 기다린다.
+    fn succeed(&mut self) {
+        let t = Instant::now();
+        loop {
+            while self.text().matches("\x1b[6n").count() > self.answered {
+                self.sup.write(self.id, b"\x1b[1;1R");
+                self.answered += 1;
+            }
+            match self.sup.jobs().into_iter().find(|j| j.id == self.id).unwrap().state {
+                JobState::Done(beanlens_run::End::Success) => return,
+                JobState::Done(end) => panic!("{end:?}\n{}", self.text()),
+                _ => assert!(t.elapsed() < Duration::from_secs(300), "끝나지 않는다\n{}", self.text()),
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn text(&self) -> String {
         String::from_utf8_lossy(&self.out.lock().unwrap()).into_owned()
     }
@@ -202,6 +219,40 @@ fn serves(p: &Project, t: &Tomcat, port: u16) {
     app.wait("톰캣로그 배송 시작");
 }
 
+/// 떠 있는 서버는 두고 다시 빌드한 다음 설정을 새로 적으면, 톰캣이 애플리케이션만 다시 올린다.
+fn redeploys(p: &Project, t: &Tomcat, port: u16) {
+    let c = config(p, t);
+    let work = p.root.join(".work");
+    let mut l = run::plan(&c, p, None, &work, Lang::Ko).unwrap();
+    l.each_list(|l| output::apply(l, UTF_8, p, &work)).unwrap();
+    let mut app = start(&l);
+    app.wait("Server startup in");
+    assert!(get(port, "/shop/hello").contains("[lib|"), "{}", app.text());
+
+    write(
+        &p.root,
+        &[(
+            "lib/src/main/java/com/shop/Lib.java",
+            "package com.shop;\npublic class Lib { public static String name() { return \"changed\"; } }\n",
+        )],
+    );
+    let live = l.live.clone().unwrap();
+    start(&Launch { steps: live.redeploy, about: vec![], browse: None, live: None }).succeed();
+    for f in &live.fill {
+        beanlens_run::redeploy(&util::fill_of(f)).unwrap();
+    }
+    let until = Instant::now() + Duration::from_secs(120);
+    loop {
+        // 다시 올리는 동안에는 404가 나오거나 끊길 수 있다.
+        let got = TcpStream::connect(("127.0.0.1", port)).map(|_| get(port, "/shop/hello")).unwrap_or_default();
+        if got.contains("[changed|") {
+            break;
+        }
+        assert!(Instant::now() < until, "다시 올라오지 않는다: {got}\n{}", app.text());
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
 #[test]
 fn a_gradle_war_runs_and_stops_at_a_breakpoint() {
     let Some(t) = tomcat() else { return };
@@ -230,6 +281,8 @@ fn a_gradle_war_runs_and_stops_at_a_breakpoint() {
     assert!(stop.frames[0].class.ends_with("Hello"), "{:?}", stop.frames[0]);
     dbg.send(Command::Continue);
     assert!(ask.join().unwrap().contains("[lib|"));
+    drop(app);
+    redeploys(&p, &t, free_again(port));
 }
 
 /// 필요한 것을 Maven Central에서 받으므로 CI에서만 돈다.
@@ -246,6 +299,17 @@ fn a_maven_war_runs() {
     assert!(made.contains("lib/target/classes") || made.contains(r"lib\target\classes"), "{made}");
     assert!(!made.contains("servlet-api"), "{made}");
     assert!(!p.root.join("web/target/storefront.war").exists());
+    redeploys(&p, &t, free_again(port));
+}
+
+/// 앞서 띄운 서버가 다 끝나 포트가 풀릴 때까지 기다린다.
+fn free_again(port: u16) -> u16 {
+    let until = Instant::now() + Duration::from_secs(60);
+    while TcpListener::bind(("127.0.0.1", port)).is_err() || TcpStream::connect(("127.0.0.1", port)).is_ok() {
+        assert!(Instant::now() < until, "포트가 풀리지 않는다");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    port
 }
 
 /// 톰캣이 읽은 설명 파일

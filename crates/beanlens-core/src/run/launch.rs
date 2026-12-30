@@ -1,7 +1,7 @@
 //! 실행 구성을 실제로 실행할 명령으로 푼다.
 
 use super::intellij::MODULE;
-use super::server::{self, Server, Tomcat};
+use super::server::{self, Server, Tomcat, Update};
 use super::{MainClass, RunConfig, RunKind, RunNote, TestSelect, locate, mask};
 use crate::project::{FileData, Project, module_of};
 use crate::text::Lang;
@@ -65,6 +65,44 @@ pub struct Launch {
     pub about: Vec<String>,
     /// 서버가 뜨면 브라우저로 열 주소
     pub browse: Option<String>,
+    /// 떠 있는 서버를 고친 것으로 바꿀 때 하는 일
+    pub live: Option<Live>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Live {
+    /// 업데이트를 누르면 할 것
+    pub update: Update,
+    /// 창을 벗어날 때 할 것
+    pub leave: Update,
+    /// 서버가 다 떴는지 물어볼 주소
+    pub address: Option<String>,
+    /// 화면과 설정 파일만 다시 만든다
+    pub resources: Vec<Step>,
+    /// 클래스까지 다시 만든다
+    pub classes: Vec<Step>,
+    /// 다시 올릴 것을 만든다. 끝나면 `fill`을 다시 적는다
+    pub redeploy: Vec<Step>,
+    /// 다시 적으면 톰캣이 애플리케이션을 다시 올린다
+    pub fill: Vec<Fill>,
+    /// 컴파일한 클래스가 놓이는 폴더. 참이면 톰캣이 그 폴더를 그대로 읽는다
+    pub watch: Vec<(PathBuf, bool)>,
+    /// war로 올린 것이 있어 다시 올려야만 바뀐다
+    pub packed: bool,
+}
+
+impl Launch {
+    /// 실행할 때의 단계에 한 것을 나중에 고칠 때의 단계에도 한다.
+    pub fn each_list<E>(&mut self, mut f: impl FnMut(&mut Launch) -> Result<(), E>) -> Result<(), E> {
+        f(self)?;
+        let Some(live) = &mut self.live else { return Ok(()) };
+        for steps in [&mut live.resources, &mut live.classes, &mut live.redeploy] {
+            let mut one = Launch { steps: std::mem::take(steps), about: vec![], browse: None, live: None };
+            f(&mut one)?;
+            *steps = one.steps;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,7 +213,7 @@ fn workdir(asked: Option<PathBuf>, instead: &Path, l: Lang, about: &mut Vec<Stri
 /// `debug`가 있으면 그 포트로 접속해 오게 한다. `work`는 스크립트와 중간 파일을 둘 폴더.
 pub fn plan(c: &RunConfig, p: &Project, debug: Option<u16>, work: &Path, l: Lang) -> Result<Launch, PlanError> {
     let mut about = vec![];
-    let mut browse = None;
+    let (mut browse, mut live) = (None, None);
     let c = &filled(c, p);
     let steps = match &c.kind {
         RunKind::Main(m) => main_class(c, m, p, debug, work, l, &mut about)?,
@@ -203,8 +241,8 @@ pub fn plan(c: &RunConfig, p: &Project, debug: Option<u16>, work: &Path, l: Lang
             vec![Step { argv, cwd: dir, env: c.env.clone(), tool: Tool::Maven, ..Default::default() }]
         }
         RunKind::Server(s) => {
-            let (steps, open) = web(c, s, p, debug, work, l, &mut about)?;
-            browse = open;
+            let (steps, open, again) = web(c, s, p, debug, work, l, &mut about)?;
+            (browse, live) = (open, Some(again));
             steps
         }
         RunKind::Test { select, vm } => tests(c, select, vm, p, debug, work)?,
@@ -216,7 +254,7 @@ pub fn plan(c: &RunConfig, p: &Project, debug: Option<u16>, work: &Path, l: Lang
         about.push(format!("{}: {}", l.pick("환경 변수", "environment"), names.join(", ")));
     }
     about.extend(c.notes.iter().map(|n| note(l, n)));
-    Ok(Launch { steps, about, browse })
+    Ok(Launch { steps, about, browse, live })
 }
 
 /// 모듈의 폴더로 적힌 자리를 채운다. 어느 칸에 적혀 있어도 풀리게 한다.
@@ -515,7 +553,18 @@ impl MavenBuild {
         Self { build, modules: vec![], package: false, list: false, optional: vec![] }
     }
 
-    fn step(self, env: &[(String, String)]) -> Step {
+    /// 다시 빌드하는 것 없이 `goal`까지만 한다.
+    fn only(&self, goal: &str, env: &[(String, String)]) -> Step {
+        let mut one = Self::new(&self.build);
+        one.modules = self.modules.clone();
+        let mut s = one.step(env);
+        if let Some(last) = s.argv.last_mut() {
+            *last = goal.into();
+        }
+        s
+    }
+
+    fn step(&self, env: &[(String, String)]) -> Step {
         let b = &self.build;
         let mut argv = b.program();
         let names: Vec<String> = self
@@ -540,7 +589,7 @@ impl MavenBuild {
         if self.package {
             argv.push("-DskipTests".into());
         }
-        Step { argv, cwd: self.build.root, env: env.to_vec(), tool: Tool::Maven, ..Default::default() }
+        Step { argv, cwd: b.root.clone(), env: env.to_vec(), tool: Tool::Maven, ..Default::default() }
     }
 }
 
@@ -567,7 +616,7 @@ fn web(
     work: &Path,
     l: Lang,
     about: &mut Vec<String>,
-) -> Result<(Vec<Step>, Option<String>), PlanError> {
+) -> Result<(Vec<Step>, Option<String>, Live), PlanError> {
     let io = |e: std::io::Error| PlanError::Io(e.to_string());
     let tomcat = s.home.as_deref().and_then(Tomcat::at).ok_or_else(|| PlanError::NoServer(s.named.clone()))?;
     let path = |p: &Path| p.to_string_lossy().into_owned();
@@ -615,6 +664,10 @@ fn web(
     let mut reused = false;
     // 뿌리 폴더마다 한 번에 빌드한다.
     let mut maven: Vec<MavenBuild> = vec![];
+    // 나중에 고칠 때 할 것. `again`은 건너뛴 것까지 모두 담는다.
+    let mut again: Vec<MavenBuild> = vec![];
+    let (mut gradle_again, mut gradle_resources) = (vec![], vec![]);
+    let mut served: Vec<PathBuf> = vec![];
     for (i, a) in s.apps.iter().enumerate() {
         let mut module = None;
         let mut mounts = String::new();
@@ -629,6 +682,9 @@ fn web(
             let b = a.module.as_ref().and_then(|m| server::build_of(p, m));
             let b = b.ok_or_else(|| PlanError::AppNotFound(a.name.clone()))?;
             module = Some(b.module.clone());
+            if !a.packed {
+                served.push(b.module.clone());
+            }
             // war로 묶거나 복사하지 않고, 컴파일한 폴더와 jar를 톰캣에 그대로 붙인다. 그럴 수 없으면 까닭을 알린다.
             let why = match () {
                 _ if a.packed => None,
@@ -685,15 +741,23 @@ fn web(
                     env.push(("BEANLENS_WAR".into(), path(&out)));
                     path(&out)
                 };
+                let gradle = |task: &str, env: Vec<(String, String)>| -> Result<Step, PlanError> {
+                    let mut argv = b.program();
+                    own_daemon(&mut argv, &[]);
+                    argv.extend(["--console=plain".into(), "--init-script".into(), script(work)?, task.into()]);
+                    Ok(Step { argv, cwd: b.root.clone(), env, tool: Tool::Gradle, ..Default::default() })
+                };
+                let mut resources = c.env.clone();
+                resources.push(("BEANLENS_MODULE".into(), path(&b.module)));
+                resources.push(("BEANLENS_RESOURCES".into(), "1".into()));
+                gradle_resources.push(gradle("beanlensResources", resources)?);
+                let step = gradle(if open || a.packed { "beanlensLayout" } else { "beanlensWar" }, env)?;
+                gradle_again.push(step.clone());
                 if keep && there {
                     reused = true;
                 } else {
                     let _ = std::fs::remove_file(&list);
-                    let mut argv = b.program();
-                    own_daemon(&mut argv, &[]);
-                    let task = if open || a.packed { "beanlensLayout" } else { "beanlensWar" };
-                    argv.extend(["--console=plain".into(), "--init-script".into(), script(work)?, task.into()]);
-                    steps.push(Step { argv, cwd: b.root.clone(), env, tool: Tool::Gradle, ..Default::default() });
+                    steps.push(step);
                 }
                 doc
             } else {
@@ -713,21 +777,25 @@ fn web(
                     parts.push(Part::Built { token: token.clone(), target, folder: !a.packed });
                     token
                 };
+                let pom = std::fs::read_to_string(b.module.join("pom.xml")).unwrap_or_default();
+                let add = |to: &mut Vec<MavenBuild>| {
+                    let at = to.iter().position(|m| m.build.root == b.root).unwrap_or_else(|| {
+                        to.push(MavenBuild::new(&b));
+                        to.len() - 1
+                    });
+                    to[at].modules.push(b.module.clone());
+                    if open {
+                        to[at].list = true;
+                        to[at].optional.extend(server::maven_optional(&pom));
+                    } else {
+                        to[at].package = true;
+                    }
+                };
+                add(&mut again);
                 if keep && there {
                     reused = true;
                 } else {
-                    let at = maven.iter().position(|m| m.build.root == b.root).unwrap_or_else(|| {
-                        maven.push(MavenBuild::new(&b));
-                        maven.len() - 1
-                    });
-                    maven[at].modules.push(b.module.clone());
-                    if open {
-                        let pom = std::fs::read_to_string(b.module.join("pom.xml")).unwrap_or_default();
-                        maven[at].list = true;
-                        maven[at].optional.extend(server::maven_optional(&pom));
-                    } else {
-                        maven[at].package = true;
-                    }
+                    add(&mut maven);
                 }
                 doc
             }
@@ -737,7 +805,7 @@ fn web(
         std::fs::write(&from, text).map_err(io)?;
         fill.push(Fill { from, to: descriptors.join(server::descriptor(&a.path)), parts });
     }
-    steps.extend(maven.into_iter().map(|m| m.step(&c.env)));
+    steps.extend(maven.iter().map(|m| m.step(&c.env)));
     if reused {
         about.push(
             l.pick("빌드하지 않고 앞서 만든 것을 올립니다", "Not building, deploying what was built before").into(),
@@ -748,13 +816,29 @@ fn web(
     if let Some(d) = &s.conf {
         about.push(format!("{}: {}", l.pick("톰캣 설정", "Tomcat configuration"), d.display()));
     }
-    let mut browse = None;
+    let mut first = None;
     if let Some(port) = done.port {
         let all: Vec<_> = s.apps.iter().map(|a| format!("http://localhost:{port}{}/", a.path)).collect();
         about.push(format!("{}: {}", l.pick("주소", "address"), all.join("  ")));
-        browse = all.first().cloned();
+        first = all.first().cloned();
     }
-    let browse = s.url.clone().or(browse).filter(|_| s.browse);
+    let browse = s.url.clone().or_else(|| first.clone()).filter(|_| s.browse);
+    let mut live = Live {
+        update: s.update.unwrap_or(Update::Restart),
+        leave: s.leave.unwrap_or(Update::Nothing),
+        address: s.url.clone().or_else(|| first.clone()),
+        resources: gradle_resources,
+        classes: gradle_again.clone(),
+        redeploy: gradle_again,
+        fill: vec![],
+        watch: outputs(p, &served),
+        packed: s.apps.iter().any(|a| a.ready.is_none() && a.packed),
+    };
+    for m in &again {
+        live.resources.push(m.only("process-resources", &c.env));
+        live.classes.push(m.only("compile", &c.env));
+        live.redeploy.push(m.step(&c.env));
+    }
     let mut vm = s.vm.clone();
     if let Some(port) = s.jmx {
         vm.extend(jmx(port));
@@ -840,6 +924,7 @@ fn web(
         argv
     };
     let cwd = c.cwd.clone().filter(|d| d.is_dir()).unwrap_or_else(|| tomcat.home.join("bin"));
+    live.fill = fill.clone();
     steps.push(Step {
         argv,
         cwd,
@@ -850,7 +935,26 @@ fn web(
         fill,
         ..Default::default()
     });
-    Ok((steps, browse))
+    Ok((steps, browse, live))
+}
+
+/// 모듈마다 컴파일한 클래스가 놓일 수 있는 폴더. `served`의 것은 톰캣이 그대로 읽는다.
+fn outputs(p: &Project, served: &[PathBuf]) -> Vec<(PathBuf, bool)> {
+    let modules: std::collections::BTreeSet<&str> = p
+        .files
+        .iter()
+        .filter(|f| matches!(f.data, FileData::Source(..)))
+        .filter_map(|f| f.path.find("src/").filter(|i| *i == 0 || f.path[..*i].ends_with('/')).map(|i| &f.path[..i]))
+        .collect();
+    let mut all = vec![];
+    for m in modules {
+        let dir = if m.is_empty() { p.root.clone() } else { p.root.join(m.trim_end_matches('/')) };
+        let own = served.contains(&dir);
+        for out in ["target/classes", "build/classes/java/main", "build/classes/kotlin/main"] {
+            all.push((dir.join(out), own));
+        }
+    }
+    all
 }
 
 /// JMX를 이 컴퓨터에서만 붙을 수 있게 연다. 비밀번호가 없으므로 밖에 열면 안 된다.

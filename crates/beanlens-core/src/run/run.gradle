@@ -175,6 +175,17 @@ if (value('LAYOUT') && moduleDir) {
         }
     }
 }
+// 떠 있는 서버에 반영할 화면과 설정 파일만 다시 만든다.
+if (value('RESOURCES') && moduleDir) {
+    def wanted = new File(moduleDir).canonicalFile
+    allprojects { p ->
+        if (p.projectDir.canonicalFile != wanted) return
+        p.afterEvaluate {
+            if (p.tasks.findByName('processResources') == null) return
+            p.tasks.create('beanlensResources') { t -> t.dependsOn 'processResources' }
+        }
+    }
+}
 // 톰캣에 올릴 웹 애플리케이션을 펼쳐 놓는다.
 if (value('WAR') && moduleDir) {
     def wanted = new File(moduleDir).canonicalFile

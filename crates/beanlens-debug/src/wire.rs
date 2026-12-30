@@ -368,6 +368,11 @@ impl Out {
         self.uint(v, n)
     }
 
+    pub fn bytes(mut self, v: &[u8]) -> Self {
+        self.b.extend_from_slice(v);
+        self
+    }
+
     pub fn string(self, s: &str) -> Self {
         let mut o = self.i32(s.len() as i32);
         o.b.extend(s.as_bytes());

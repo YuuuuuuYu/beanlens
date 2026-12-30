@@ -3,7 +3,7 @@
 use crate::smap::Smap;
 use crate::value::Fields;
 use crate::wire::{Conn, Error, In, Location, Msg, Out, Packet, PacketKind, Raw, Result, Sizes};
-use crate::{Breakpoint, Command, Depth, Event, Frame, Sink, Sources, Stop, VarKind, Variable};
+use crate::{Breakpoint, Command, Depth, Event, Frame, Refused, Sink, Sources, Stop, VarKind, Variable};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::rc::Rc;
@@ -312,9 +312,63 @@ impl<'a> Vm<'a> {
                 let vars = self.children(object).or_else(soft)?;
                 on(Event::Children { stop: *stop, object, vars });
             }
+            Command::Redefine(classes) => match self.redefine(&classes, on) {
+                Ok(n) => on(Event::Redefined(Ok(n))),
+                Err(e) if e.is_fatal() => return Err(e),
+                Err(Error::Vm(code)) => {
+                    // JDWP의 오류 번호 가운데 60~72는 새 class 파일을 받아들일 수 없다는 뜻이다.
+                    let why = if (63..=72).contains(&code) && code != 68 && code != 69 {
+                        Refused::Shape
+                    } else {
+                        Refused::Other(format!("JDWP {code}"))
+                    };
+                    on(Event::Redefined(Err(why)));
+                }
+                Err(e) => on(Event::Redefined(Err(Refused::Other(format!("{e:?}"))))),
+            },
             Command::Detach => {}
         }
         Ok(())
+    }
+
+    /// 하나라도 받아들일 수 없으면 아무것도 바뀌지 않는다.
+    fn redefine(&mut self, classes: &[(String, Vec<u8>)], on: &Sink) -> Result<usize> {
+        let mut found = vec![];
+        for (name, bytes) in classes {
+            let signature = format!("L{};", name.replace('.', "/"));
+            let b = self.ask(1, 2, self.out().string(&signature))?;
+            let mut i = self.input(&b);
+            for _ in 0..i.count()? {
+                let (_, id, _) = (i.u8()?, i.class()?, i.i32()?);
+                found.push((id, bytes));
+            }
+        }
+        if found.is_empty() {
+            return Ok(0);
+        }
+        let mut o = self.out().i32(found.len() as i32);
+        for (id, bytes) in &found {
+            o = o.class(*id).i32(bytes.len() as i32).bytes(bytes);
+        }
+        self.ask(1, 18, o)?;
+        // JVM은 바꾼 클래스의 중단점을 지운다. 새 줄 번호를 읽어 다시 건다.
+        for (id, _) in &found {
+            self.classes.remove(id);
+            let gone: Vec<_> = self.placed.keys().filter(|(_, c)| c == id).copied().collect();
+            for k in gone {
+                for r in self.placed.remove(&k).unwrap_or_default() {
+                    self.by_request.remove(&r);
+                    self.clear(BREAKPOINT, r)?;
+                }
+            }
+        }
+        for (c, tag) in self.loaded.clone() {
+            self.place_all(c, tag)?;
+        }
+        for b in self.wanted.clone() {
+            self.report(b.id, on);
+        }
+        Ok(found.len())
     }
 
     // ── 중단점 ──────────────────────────────────────────────

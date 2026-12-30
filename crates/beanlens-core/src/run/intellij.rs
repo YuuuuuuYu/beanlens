@@ -364,6 +364,13 @@ fn tomcat(c: &El, v: &mut Vars, env: &mut Vec<(String, String)>) -> server::Serv
     s.browse = c.option("OPEN_IN_BROWSER") == Some("true");
     s.url = c.option("OPEN_IN_BROWSER_URL").map(|u| v.expand(u.trim())).filter(|u| !u.is_empty());
     s.tasks = before_tasks(c, v);
+    s.update = c.option("UPDATING_POLICY").and_then(server::Update::named);
+    let on = |k: &str| c.option(k) == Some("true");
+    s.leave = match () {
+        _ if on("UPDATE_CLASSES_ON_FRAME_DEACTIVATION") => Some(server::Update::Classes),
+        _ if on("UPDATE_ON_FRAME_DEACTIVATION") => Some(server::Update::Resources),
+        _ => None,
+    };
     // 시작 방식은 실행, 디버그, 커버리지마다 따로 적힌다.
     if let Some(w) = c.all("ConfigurationWrapper").find(|w| w.attr("RunnerId") == Some("Run")) {
         for (k, x) in v.values(wrapper_env(w)) {

@@ -29,6 +29,14 @@ pub(crate) enum Missing {
     File(PathBuf, std::io::Error),
 }
 
+/// 다시 빌드한 뒤에 떠 있는 톰캣의 설정을 새로 적는다.
+pub fn redeploy(f: &Fill) -> Result<(), String> {
+    fill(f).map_err(|e| match e {
+        Missing::War(at) => format!("war: {}", at.display()),
+        Missing::File(at, e) => format!("{}: {e}", at.display()),
+    })
+}
+
 pub(crate) fn fill(f: &Fill) -> Result<(), Missing> {
     let failed = |p: &Path| {
         let p = p.to_path_buf();

@@ -65,6 +65,7 @@ actions!(
         StepInto,
         StepOut,
         StopConfigured,
+        UpdateServer,
         TidyChanged,
         SendRequest
     ]
@@ -116,6 +117,7 @@ fn bind_ide_keys(keys: &keymap::Keys, cx: &mut App) -> SharedString {
             Act::Tidy => Box::new(TidyChanged),
             Act::Find => Box::new(FocusFilter),
             Act::Refresh => Box::new(Refresh),
+            Act::Update => Box::new(UpdateServer),
         };
         let at = match act {
             // 멈춰 있을 때만 빼앗는다. 그 밖에는 터미널의 프로그램이 기능 키를 쓴다.
@@ -245,6 +247,11 @@ pub struct Workspace {
     drafts: HashMap<String, String>,
     /// 실행 구성마다 마지막으로 띄운 작업
     run_jobs: HashMap<String, JobId>,
+    /// 띄운 서버마다, 끄지 않고 바꿀 때 하는 일
+    served: HashMap<JobId, update::Served>,
+    updating: Option<update::Updating>,
+    /// 업데이트하다 실패해 남은 빌드 탭
+    update_tab: Option<JobId>,
     /// 실행 구성으로 띄운 작업과 디버그 여부
     launched: HashMap<JobId, (RunConfig, bool)>,
     /// 끝나는 대로 다시 띄울 작업
@@ -428,6 +435,7 @@ impl Workspace {
             cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
                     this.autosave(cx);
+                    this.update_on_leave(window, cx);
                 }
             }),
             cx.observe_window_appearance(window, |this, window, cx| {
@@ -479,6 +487,9 @@ impl Workspace {
             next_request: 0,
             drafts: HashMap::new(),
             run_jobs: HashMap::new(),
+            served: HashMap::new(),
+            updating: None,
+            update_tab: None,
             launched: HashMap::new(),
             again: HashSet::new(),
             why: HashMap::new(),
@@ -602,6 +613,8 @@ impl Workspace {
         self.debug = None;
         self.bps.clear();
         self.run_jobs.clear();
+        self.served.clear();
+        (self.updating, self.update_tab) = (None, None);
         (self.undo, self.untidy) = (None, 0);
         self.history = Default::default();
         (self.patch, self.sheet, self.java, self.marked) = (None, None, None, None);
@@ -1499,6 +1512,16 @@ impl Workspace {
 
     /// 작업을 맡기고 그 화면을 연다. `intro`는 터미널 맨 위에 흐리게 적는다.
     fn submit(&mut self, spec: JobSpec, intro: Option<&str>, window: &mut Window, cx: &mut Context<Self>) -> JobId {
+        let id = self.add_job(spec, intro, cx);
+        if self.settings.layout == Layout::Source {
+            self.set_layout(Layout::Split, window, cx);
+        }
+        self.show_job(id, window, cx);
+        id
+    }
+
+    /// 화면을 옮기지 않고 작업만 맡긴다.
+    fn add_job(&mut self, spec: JobSpec, intro: Option<&str>, cx: &mut Context<Self>) -> JobId {
         // 화면을 먼저 만들어야 첫 출력을 놓치지 않는다. 출력은 이 함수가 끝난 뒤에야 전달된다.
         let id = self.sup.submit(JobSpec { rows: START.0, cols: START.1, shell: self.shell(), ..spec });
         let term = cx.new(Terminal::new);
@@ -1520,10 +1543,6 @@ impl Workspace {
         })
         .detach();
         self.terms.insert(id, term);
-        if self.settings.layout == Layout::Source {
-            self.set_layout(Layout::Split, window, cx);
-        }
-        self.show_job(id, window, cx);
         id
     }
 
@@ -1572,6 +1591,7 @@ impl Workspace {
         }
         self.explain_failures(cx);
         self.finish_git_jobs(cx);
+        self.follow_update(cx);
         let ended = |id: &JobId| self.jobs.iter().any(|j| j.id == *id && j.is_done());
         if let Some(id) = self.again.iter().copied().find(ended) {
             self.again.remove(&id);
@@ -2002,6 +2022,8 @@ pub mod preview;
 mod request;
 #[path = "sheets.rs"]
 mod sheets;
+#[path = "update.rs"]
+mod update;
 #[path = "vcs.rs"]
 mod vcs;
 #[path = "vcs_view.rs"]

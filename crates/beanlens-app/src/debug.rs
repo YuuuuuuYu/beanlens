@@ -51,34 +51,19 @@ pub struct Session {
     pub _tasks: [Task<()>; 2],
 }
 
-/// 주소의 서버가 요청에 답하는지. 톰캣은 다 뜨기 전에도 접속은 받는다.
-fn answers(url: &str) -> bool {
-    use std::io::{Read as _, Write as _};
-    use std::net::{TcpStream, ToSocketAddrs as _};
-    let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
-    let (at, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let usual = if scheme == "https" { 443 } else { 80 };
-    let at = if at.contains(':') { at.to_string() } else { format!("{at}:{usual}") };
-    let wait = Duration::from_secs(2);
-    let Some(mut s) =
-        at.to_socket_addrs().ok().and_then(|mut a| a.find_map(|a| TcpStream::connect_timeout(&a, wait).ok()))
-    else {
-        return false;
-    };
-    // https는 접속되는 것까지만 본다.
-    if scheme == "https" {
-        return true;
+/// 계획의 것을 실행기의 것으로
+pub(super) fn step_of(s: &run::Step) -> Step {
+    Step {
+        argv: s.argv.clone(),
+        cwd: s.cwd.clone(),
+        env: s.env.clone(),
+        classpath: s.classpath.clone(),
+        classpath_files: s.classpath_files.clone(),
+        fill: s.fill.iter().map(fill_of).collect(),
     }
-    let ask = format!("GET /{path} HTTP/1.1\r\nHost: {at}\r\nConnection: close\r\n\r\n");
-    let mut first = [0; 5];
-    s.set_read_timeout(Some(wait)).is_ok()
-        && s.write_all(ask.as_bytes()).is_ok()
-        && s.read_exact(&mut first).is_ok()
-        && first == *b"HTTP/"
 }
 
-/// 계획의 것을 실행기의 것으로
-fn fill_of(f: &run::Fill) -> beanlens_run::Fill {
+pub(super) fn fill_of(f: &run::Fill) -> beanlens_run::Fill {
     use beanlens_run::Part;
     let part = |p: &run::Part| match p.clone() {
         run::Part::Built { token, target, folder } => Part::Built { token, target, folder },
@@ -301,26 +286,19 @@ impl Workspace {
             Ok(l) => l,
             Err(e) => return self.fail(run::error(self.lang, &e), cx),
         };
-        if let Some(o) = self.root.as_ref().and_then(|r| self.settings.ide.get(r)) {
-            ide::apply(&mut l, o);
-        }
-        jdk::apply(&mut l, &choice, self.lang);
         let out = output::charset_of(&c, self.output(), self.charset());
-        if let Err(e) = output::apply(&mut l, out, &m.project, &work) {
+        let ide = self.root.as_ref().and_then(|r| self.settings.ide.get(r));
+        let lang = self.lang;
+        if let Err(e) = l.each_list(|l| {
+            if let Some(o) = ide {
+                ide::apply(l, o);
+            }
+            jdk::apply(l, &choice, lang);
+            output::apply(l, out, &m.project, &work)
+        }) {
             return self.fail(run::error(self.lang, &e), cx);
         }
-        let steps: Vec<Step> = l
-            .steps
-            .iter()
-            .map(|s| Step {
-                argv: s.argv.clone(),
-                cwd: s.cwd.clone(),
-                env: s.env.clone(),
-                classpath: s.classpath.clone(),
-                classpath_files: s.classpath_files.clone(),
-                fill: s.fill.iter().map(fill_of).collect(),
-            })
-            .collect();
+        let steps = l.steps.iter().map(step_of).collect();
         let mut intro = String::new();
         for s in &l.steps {
             // 다른 JDK들의 자리는 길기만 하고 읽을 것이 없다.
@@ -332,8 +310,13 @@ impl Workspace {
         let code_page = output::code_page(out);
         let spec = JobSpec { title: c.name.clone(), cwd, steps, code_page, ..Default::default() };
         let id = self.submit(spec, Some(&intro), window, cx);
-        if let Some(url) = l.browse.clone() {
-            self.open_when_up(id, url, cx);
+        if let Some(live) = l.live.take() {
+            let address = live.address.clone();
+            self.served.insert(id, update::Served::new(live, code_page));
+            match address {
+                Some(url) => self.wait_until_up(id, url, l.browse.clone(), cx),
+                None => self.server_is_up(id, cx),
+            }
         }
         self.run_jobs.insert(c.name.clone(), id);
         self.launched.insert(id, (asked, debug));
@@ -345,30 +328,6 @@ impl Workspace {
         if let Some((d, rx)) = prepared {
             self.begin(d, rx, Some(id), c.name.clone(), window, cx);
         }
-    }
-
-    /// 서버가 답하면 브라우저를 연다. 띄우자마자 답하는 주소는 다른 서버의 것이라 열지 않는다.
-    fn open_when_up(&mut self, id: JobId, url: String, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            let mut first = true;
-            loop {
-                let asked = url.clone();
-                let answered = cx.background_executor().spawn(async move { answers(&asked) }).await;
-                if answered {
-                    if !first {
-                        let _ = this.update(cx, |_, cx| cx.open_url(&url));
-                    }
-                    return;
-                }
-                first = false;
-                cx.background_executor().timer(Duration::from_millis(700)).await;
-                let alive = this.update(cx, |t, _| t.jobs.iter().any(|j| j.id == id && !j.is_done()));
-                if !alive.unwrap_or(false) {
-                    return;
-                }
-            }
-        })
-        .detach();
     }
 
     /// 이 프로젝트에 직접 고른 JDK
@@ -507,25 +466,7 @@ impl Workspace {
                 }
             }
         });
-        let (root, paths): (PathBuf, Vec<String>) = match &self.model {
-            Some(m) => {
-                let source = |f: &&Arc<beanlens_core::project::FileFacts>| matches!(f.data, FileData::Source(..));
-                (m.project.root.clone(), m.project.files.iter().filter(source).map(|f| f.path.clone()).collect())
-            }
-            None => Default::default(),
-        };
-        let read = cx.background_executor().spawn(async move {
-            let text = |p: String| Some((beanlens_core::project::read_lossy(&root.join(&p))?, p));
-            paths.into_iter().filter_map(text).map(|(t, p)| (p, t)).collect::<HashMap<_, _>>()
-        });
-        let snapshot = cx.spawn(async move |this, cx| {
-            let all = read.await;
-            let _ = this.update(cx, |this, _| {
-                if let Some(d) = &mut this.debug {
-                    d.started_with = all;
-                }
-            });
-        });
+        let snapshot = self.read_sources(cx);
         self.debug = Some(Session {
             d,
             job,
@@ -547,9 +488,51 @@ impl Workspace {
         cx.notify();
     }
 
+    /// 지금 도는 코드의 소스를 기억한다. 그 뒤에 고쳐도 줄을 따라갈 수 있다.
+    fn read_sources(&self, cx: &mut Context<Self>) -> Task<()> {
+        let (root, paths): (PathBuf, Vec<String>) = match &self.model {
+            Some(m) => {
+                let source = |f: &&Arc<beanlens_core::project::FileFacts>| matches!(f.data, FileData::Source(..));
+                (m.project.root.clone(), m.project.files.iter().filter(source).map(|f| f.path.clone()).collect())
+            }
+            None => Default::default(),
+        };
+        let read = cx.background_executor().spawn(async move {
+            let text = |p: String| Some((beanlens_core::project::read_lossy(&root.join(&p))?, p));
+            paths.into_iter().filter_map(text).map(|(t, p)| (p, t)).collect::<HashMap<_, _>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let all = read.await;
+            let _ = this.update(cx, |this, _| {
+                if let Some(d) = &mut this.debug {
+                    d.started_with = all;
+                }
+            });
+        })
+    }
+
+    /// 도는 코드가 지금 소스의 것으로 바뀌었다. 중단점을 지금 줄로 다시 건다.
+    pub(super) fn breakpoints_match_the_source(&mut self, cx: &mut Context<Self>) {
+        if self.debug.is_none() {
+            return;
+        }
+        for b in &mut self.bps {
+            b.jvm_line = b.line;
+        }
+        self.send_breakpoints();
+        let again = self.read_sources(cx);
+        if let Some(d) = &mut self.debug {
+            d._tasks[1] = again;
+        }
+    }
+
     pub(super) fn on_debug(&mut self, e: Event, window: &mut Window, cx: &mut Context<Self>) {
+        if let Event::Redefined(r) = e {
+            return self.on_redefined(r, cx);
+        }
         let Some(d) = &mut self.debug else { return };
         match e {
+            Event::Redefined(_) => {}
             Event::Connected(_) => {
                 d.connected = true;
                 self.bps.iter_mut().for_each(|b| b.places = Some(0));
@@ -785,29 +768,5 @@ mod tests {
         let (old, new) = ("a();\nb();\nc();\n", "// 1\n// 2\na();\nB();\nc();\n");
         assert_eq!([1, 2, 3].map(|l| map_line(old, new, l)), [Some(3), None, Some(5)]);
         assert!(same_text("a\r\nb\r\n", "a\nb\n") && !same_text("a", "b"));
-    }
-}
-
-#[cfg(test)]
-mod browser_tests {
-    use std::io::{Read as _, Write as _};
-    use std::net::TcpListener;
-
-    #[test]
-    fn the_browser_waits_for_an_http_answer_not_just_a_connection() {
-        let server = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/shop/", server.local_addr().unwrap());
-        let serve = std::thread::spawn(move || {
-            // 처음 것은 답 없이 끊는다. 다 뜨기 전의 톰캣처럼.
-            drop(server.accept().unwrap());
-            let mut s = server.accept().unwrap().0;
-            let mut asked = [0; 14];
-            s.read_exact(&mut asked).unwrap();
-            s.write_all(b"HTTP/1.1 404 Not Found\r\n\r\n").unwrap();
-            asked
-        });
-        assert!(!super::answers(&url));
-        assert!(super::answers(&url));
-        assert_eq!(&serve.join().unwrap(), b"GET /shop/ HTT");
     }
 }

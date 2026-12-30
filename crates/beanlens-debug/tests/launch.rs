@@ -260,7 +260,7 @@ fn korean_logs_arrive_intact_from_java() {
     let mut argv: Vec<String> = vec!["java".into(), "com.shop.Talk".into()];
     argv.extend(args.map(String::from));
     let step = run::Step { argv, cwd: root.clone(), classpath: vec![root.join("out")], ..Default::default() };
-    let l = Launch { steps: vec![step], about: vec![], browse: None };
+    let l = Launch { steps: vec![step], about: vec![], browse: None, live: None };
     let p = Project { root: root.clone(), ..Default::default() };
     let text = run_in(l.clone(), &p, UTF_8);
     assert!(SAID.iter().all(|s| text.contains(s)), "{text}");

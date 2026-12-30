@@ -11,7 +11,7 @@ mod worker;
 
 pub use agent::is_agent;
 pub use command::{StartError, Step, classpath_jar};
-pub use fill::{Fill, Part};
+pub use fill::{Fill, Part, redeploy};
 pub use shell::{Kind as ShellKind, Shell, installed as shells, usual as usual_shell};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};

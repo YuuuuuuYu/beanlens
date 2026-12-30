@@ -35,6 +35,38 @@ pub struct Server {
     pub skip_build: bool,
     /// 빌드하기 전에 할 Gradle 작업이나 Maven 골
     pub tasks: Vec<String>,
+    /// 업데이트를 누르면 할 것. 정한 것이 없으면 다시 시작한다
+    pub update: Option<Update>,
+    /// 창을 벗어날 때 할 것. 정한 것이 없으면 아무것도 하지 않는다
+    pub leave: Option<Update>,
+}
+
+/// 떠 있는 서버를 고친 것으로 바꾸는 방법
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Update {
+    Nothing,
+    /// 화면과 설정 파일만
+    Resources,
+    /// 클래스까지. 디버그 중이면 바꿔 끼운다
+    Classes,
+    /// 애플리케이션만 다시 올린다
+    Redeploy,
+    /// 서버를 다시 시작한다
+    Restart,
+}
+
+impl Update {
+    /// IDE가 적는 이름. `update-classes-and-resources`, `redeploy-artifacts`처럼 생겼다
+    pub fn named(s: &str) -> Option<Self> {
+        let has = |w: &str| s.contains(w);
+        match () {
+            _ if has("restart") => Some(Self::Restart),
+            _ if has("redeploy") => Some(Self::Redeploy),
+            _ if has("classes") => Some(Self::Classes),
+            _ if has("resources") => Some(Self::Resources),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -73,6 +105,8 @@ pub struct Saved {
     pub tasks: Option<String>,
     /// `이름=값;이름=값`. 실행 구성의 환경 변수에 더한다
     pub env: Option<String>,
+    pub update: Option<Update>,
+    pub leave: Option<Update>,
 }
 
 /// `이름=값;이름=값`. 값에 든 `;`는 `\;`로 적는다.
@@ -389,6 +423,8 @@ pub fn resolve(c: &mut RunConfig, p: &Project, saved: Option<&Saved>, found: &[T
         if let Some(t) = &o.tasks {
             s.tasks = super::split_args(t, false);
         }
+        s.update = o.update.or(s.update);
+        s.leave = o.leave.or(s.leave);
         for (k, v) in o.env.iter().flat_map(|e| env_pairs(e)) {
             c.env.retain(|(n, _)| *n != k);
             c.env.push((k, v));

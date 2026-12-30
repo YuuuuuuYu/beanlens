@@ -356,6 +356,48 @@ fn attaches_and_detaches() {
     assert!(child.wait().unwrap().success() && rest.contains("done 4"), "{rest}");
 }
 
+/// 떠 있는 JVM의 클래스를 새 것으로 바꿔 끼우면 다음 호출부터 새 코드가 돌고, 중단점은 그대로 남는다.
+#[test]
+fn classes_are_swapped_in_while_running() {
+    if !have("javac") {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let source = |price: &str, more: &str| {
+        format!(
+            "package com.shop;\npublic class Swap {{\n    static int price() {{\n        return {price};\n    }}\n    {more}\n    public static void main(String[] args) {{\n        int sum = 0;\n        for (int i = 0; i < 3; i++) sum = sum * 1000 + price();\n        System.out.println(\"sum \" + sum);\n    }}\n}}\n"
+        )
+    };
+    let built = |name: &str, text: String| {
+        let out = d.path().join(name);
+        let src = out.join("Swap.java");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(&src, text).unwrap();
+        let ok = Process::new("javac").args(["-g", "-d"]).arg(&out).arg(&src).status().unwrap();
+        assert!(ok.success());
+        out
+    };
+    let (old, new) = (built("old", source("1", "")), built("new", source("2", "")));
+    let more = built("more", source("3", "static void added() {}"));
+    let class =
+        |dir: &Path| vec![("com.shop.Swap".to_string(), std::fs::read(dir.join("com/shop/Swap.class")).unwrap())];
+
+    let at = Breakpoint { id: 1, package: "com.shop".into(), file: "Swap.java".into(), line: 4 };
+    let mut r = start(&old, "com.shop.Swap", vec![at]);
+    r.stop();
+    // 메서드를 더한 것은 받아들이지 않고, 아무것도 바뀌지 않는다.
+    r.d.send(Command::Redefine(class(&more)));
+    assert_eq!(r.next(), Event::Redefined(Err(Refused::Shape)));
+    r.bound.clear();
+    r.d.send(Command::Redefine(class(&new)));
+    assert_eq!(r.next(), Event::Redefined(Ok(1)));
+    assert_eq!(r.bound, [(1, 1)], "중단점을 다시 건다");
+    assert_eq!(top(&r.go()), ("Swap.price".to_string(), 4));
+    r.go();
+    // 첫 호출은 바꾸기 전에 시작한 것이라 옛 코드로 끝난다.
+    assert!(r.finish().contains("sum 1002002"));
+}
+
 #[test]
 fn a_wrong_address_is_reported() {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();

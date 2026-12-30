@@ -1,10 +1,11 @@
 //! 화면 위에 뜨는 창: IDE 설정 가져오기, 커밋, 새 브랜치.
 
+use super::debug_view::update_name;
 use super::*;
 use beanlens_core::run::RunKind;
 use beanlens_core::run::ide::{self, Ide, Offer, Options};
 use beanlens_core::run::jdk::{self, Jdk};
-use beanlens_core::run::server::{self, Saved, Tomcat};
+use beanlens_core::run::server::{self, Saved, Tomcat, Update};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Textarea;
 use look::icon;
@@ -37,6 +38,8 @@ pub struct ServerSheet {
     pub tasks: Entity<InputState>,
     pub browse: bool,
     pub url: Entity<InputState>,
+    pub update: Update,
+    pub leave: Update,
     /// IDE에 적힌 그대로의 값. 이것과 다른 것만 저장한다
     pub written: server::Server,
     /// 저장하면 이어서 실행할지. 참이면 디버그
@@ -278,6 +281,8 @@ impl Workspace {
                     tasks,
                     browse: now.browse,
                     url,
+                    update: now.update.unwrap_or(Update::Restart),
+                    leave: now.leave.unwrap_or(Update::Nothing),
                     written: old.clone(),
                     then,
                     error: None,
@@ -367,6 +372,8 @@ impl Workspace {
             build: (s.build == old.skip_build).then_some(s.build),
             tasks: (tasks != server::join_args(&old.tasks)).then_some(tasks),
             env: Some(env).filter(|e| !e.is_empty()),
+            update: Some(s.update).filter(|u| *u != old.update.unwrap_or(Update::Restart)),
+            leave: Some(s.leave).filter(|u| *u != old.leave.unwrap_or(Update::Nothing)),
         };
         let (name, then) = (s.name.clone(), s.then);
         let all = self.settings.servers.entry(root).or_default();
@@ -511,6 +518,28 @@ impl Workspace {
                 .child(div().w(px(110.)).flex_none().child(b))
                 .child(div().flex_1().min_w_0().child(Input::new(i).small()))
         };
+        let pick_update = |id: &'static str,
+                           among: &'static [Update],
+                           on: Update,
+                           set: fn(&mut ServerSheet, Update),
+                           cx: &mut Context<Self>| {
+            let mut bar =
+                TabBar::new(id).segmented().small().selected_index(among.iter().position(|a| *a == on).unwrap_or(0));
+            for a in among {
+                bar = bar.child(Tab::new().label(update_name(*a, l)));
+            }
+            h_flex()
+                .child(bar.on_click(cx.listener(move |t, at: &usize, _, cx| {
+                    if let Some(a) = among.get(*at).copied() {
+                        t.server_sheet(|s| set(s, a), cx)
+                    }
+                })))
+                .into_any_element()
+        };
+        const PRESS: &[Update] = &[Update::Resources, Update::Classes, Update::Redeploy, Update::Restart];
+        const LEAVE: &[Update] = &[Update::Nothing, Update::Resources, Update::Classes];
+        let press = pick_update("server-update", PRESS, s.update, |s, a| s.update = a, cx);
+        let leave = pick_update("server-leave", LEAVE, s.leave, |s, a| s.leave = a, cx);
         v_flex()
             .child(self.sheet_head(
                 "server",
@@ -537,7 +566,10 @@ impl Workspace {
                     .child(part(l.pick("실행 전", "Before launch")))
                     .child(with_box(build, &s.tasks))
                     .child(part(l.pick("실행 후", "After launch")))
-                    .child(with_box(browse, &s.url)),
+                    .child(with_box(browse, &s.url))
+                    .child(part(l.pick("떠 있는 동안", "While running")))
+                    .child(row(l.pick("업데이트", "Update").into(), press))
+                    .child(row(l.pick("창을 벗어날 때", "On leaving").into(), leave)),
             )
             .children(
                 s.error

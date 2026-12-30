@@ -39,6 +39,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|t, _: &RunConfigured, w, cx| t.run_selected(false, w, cx)))
             .on_action(cx.listener(|t, _: &DebugConfigured, w, cx| t.run_selected(true, w, cx)))
             .on_action(cx.listener(Self::stop_selected))
+            .on_action(cx.listener(Self::update_selected))
             .on_action(cx.listener(|t, _: &TidyChanged, w, cx| t.tidy(false, w, cx)))
             .on_action(cx.listener(Self::toggle_at_cursor))
             .on_action(cx.listener(|t, _: &Continue, _, cx| t.debug_step(debug::CONTINUE, cx)))

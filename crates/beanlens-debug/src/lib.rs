@@ -48,7 +48,17 @@ pub enum Command {
     Children {
         object: u64,
     },
+    /// 떠 있는 채로 클래스를 새 것으로 바꿔 끼운다(핫스왑). `com.shop.Order$Item` 같은 이름과 class 파일의 내용
+    Redefine(Vec<(String, Vec<u8>)>),
     Detach,
+}
+
+/// 바꿔 끼우지 못한 까닭
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    /// 메서드나 필드를 더하거나 빼는 것처럼 JVM이 바꿔 끼울 수 없는 변경
+    Shape,
+    Other(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +82,8 @@ pub enum Event {
         object: u64,
         vars: Vec<Variable>,
     },
+    /// 바꿔 끼운 클래스의 수. 아직 읽지 않은 클래스는 세지 않는다. 다음에 읽을 때 새 것을 읽는다
+    Redefined(std::result::Result<usize, Refused>),
     /// 연결된 JVM이 끝났다. 기다리는 방식이면 다음 JVM을 계속 기다린다
     Disconnected,
     /// 더 이상 쓸 수 없다

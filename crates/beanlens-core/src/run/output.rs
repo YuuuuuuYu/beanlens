@@ -161,6 +161,7 @@ mod tests {
             ],
             about: vec![],
             browse: None,
+            live: None,
         };
         apply(&mut l, UTF_8, &Project::default(), d.path()).unwrap();
         let env = |i: usize, k: &str| {

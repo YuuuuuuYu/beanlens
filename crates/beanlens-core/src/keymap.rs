@@ -23,10 +23,11 @@ pub enum Act {
     Tidy,
     Find,
     Refresh,
+    Update,
 }
 
 impl Act {
-    pub const ALL: [Act; 12] = [
+    pub const ALL: [Act; 13] = [
         Act::Run,
         Act::Debug,
         Act::Stop,
@@ -39,6 +40,7 @@ impl Act {
         Act::Tidy,
         Act::Find,
         Act::Refresh,
+        Act::Update,
     ];
 
     fn intellij(self) -> &'static str {
@@ -55,6 +57,7 @@ impl Act {
             Act::Tidy => "ReformatCode",
             Act::Find => "GotoFile",
             Act::Refresh => "Synchronize",
+            Act::Update => "UpdateRunningApplication",
         }
     }
 
@@ -73,6 +76,7 @@ impl Act {
             Act::Tidy => ("org.eclipse.jdt.ui.edit.text.java.format", "javaEditorScope"),
             Act::Find => ("org.eclipse.ui.navigate.openResource", "window"),
             Act::Refresh => ("org.eclipse.ui.file.refresh", "window"),
+            Act::Update => ("org.eclipse.wst.server.publish", "window"),
         }
     }
 }
@@ -89,7 +93,7 @@ pub type Keys = Vec<(Act, Vec<String>)>;
 
 /// 두 IDE의 기본 단축키
 pub fn preset(p: Preset, mac: bool) -> Keys {
-    let table: [(Act, &str, &str); 12] = match p {
+    let table: [(Act, &str, &str); 13] = match p {
         // 앞은 Windows와 Linux, 뒤는 macOS. 여럿이면 `|`로 나눈다.
         Preset::IntelliJ => [
             (Act::Run, "shift-f10", "ctrl-r|shift-f10"),
@@ -104,6 +108,7 @@ pub fn preset(p: Preset, mac: bool) -> Keys {
             (Act::Tidy, "ctrl-alt-l", "alt-cmd-l"),
             (Act::Find, "ctrl-shift-n", "shift-cmd-o"),
             (Act::Refresh, "ctrl-alt-y", "alt-cmd-y"),
+            (Act::Update, "ctrl-f10", "cmd-f10"),
         ],
         Preset::Eclipse => [
             (Act::Run, "ctrl-f11", "shift-cmd-f11"),
@@ -118,6 +123,7 @@ pub fn preset(p: Preset, mac: bool) -> Keys {
             (Act::Tidy, "ctrl-shift-f", "shift-cmd-f"),
             (Act::Find, "ctrl-shift-r", "shift-cmd-r"),
             (Act::Refresh, "f5", "f5"),
+            (Act::Update, "ctrl-alt-p", "alt-cmd-p"),
         ],
     };
     table.iter().map(|(a, pc, m)| (*a, if mac { m } else { pc }.split('|').map(str::to_string).collect())).collect()

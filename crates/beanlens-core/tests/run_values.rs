@@ -3,7 +3,7 @@
 
 use beanlens_core::index::Index;
 use beanlens_core::project::Project;
-use beanlens_core::run::server::{self, Saved, Tomcat};
+use beanlens_core::run::server::{self, Saved, Tomcat, Update};
 use beanlens_core::run::{Launch, Part, PlanError, RunConfigs, RunKind, RunNote, find, jdk, plan};
 use beanlens_core::text::Lang;
 use std::path::Path;
@@ -304,6 +304,45 @@ fn server_options_come_from_the_ide_and_can_be_changed() {
     let l = plan(&two, &p, None, &work, Lang::Ko).unwrap();
     assert_eq!(l.steps.len(), 1, "{:?}", l.steps);
     assert!(l.about.iter().any(|a| a.contains("빌드하지 않고")), "{:?}", l.about);
+}
+
+#[test]
+fn a_running_server_can_be_updated_without_building_what_it_does_not_need() {
+    let d = tempfile::tempdir().unwrap();
+    let configs = r##"<configuration name="local" type="#com.intellij.j2ee.web.tomcat.TomcatRunConfigurationFactory" factoryName="Local">
+<option name="UPDATING_POLICY" value="update-classes-and-resources" /><option name="UPDATE_ON_FRAME_DEACTIVATION" value="true" />
+<deployment><artifact name="web:war exploded"><settings><option name="CONTEXT_PATH" value="/shop" /></settings></artifact></deployment></configuration>"##;
+    write(
+        &d.path().join("shop"),
+        &[
+            ("web/pom.xml", WAR),
+            ("web/src/main/java/A.java", "class A {}"),
+            (".idea/workspace.xml", &intellij(configs)),
+        ],
+    );
+    let (p, c) = open(&d.path().join("shop"));
+    let found = [tomcat(d.path(), "9.0.98")];
+    let mut one = c.configs[0].clone();
+    server::resolve(&mut one, &p, None, &found);
+    let l = plan(&one, &p, None, &d.path().join("work"), Lang::Ko).unwrap();
+    let live = l.live.as_ref().unwrap();
+    assert_eq!((live.update, live.leave, live.packed), (Update::Classes, Update::Resources, false));
+    let last = |s: &[beanlens_core::run::Step]| s.last().unwrap().argv.last().unwrap().clone();
+    assert_eq!(last(&live.resources), "process-resources");
+    assert_eq!(last(&live.classes), "compile");
+    assert!(live.redeploy[0].argv.iter().any(|a| a == "dependency:build-classpath"), "{:?}", live.redeploy[0].argv);
+    assert_eq!(live.fill, l.steps.last().unwrap().fill);
+    let classes = d.path().join("shop/web/target/classes");
+    assert!(live.watch.contains(&(classes, true)), "{:?}", live.watch);
+
+    let saved = Saved { update: Some(Update::Redeploy), build: Some(false), ..Default::default() };
+    let mut two = c.configs[0].clone();
+    server::resolve(&mut two, &p, Some(&saved), &found);
+    write(&d.path().join("shop/web/target"), &[("beanlens-classpath.txt", ""), ("classes/a.class", "")]);
+    let l = plan(&two, &p, None, &d.path().join("work"), Lang::Ko).unwrap();
+    let live = l.live.as_ref().unwrap();
+    assert_eq!(l.steps.len(), 1, "빌드는 건너뛴다");
+    assert_eq!((live.update, live.redeploy.len()), (Update::Redeploy, 1), "다시 올릴 때는 빌드한다");
 }
 
 #[test]

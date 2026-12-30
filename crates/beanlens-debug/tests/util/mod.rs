@@ -168,7 +168,7 @@ pub fn get<'a>(v: &'a [Variable], n: &str) -> &'a Variable {
     v.iter().find(|x| x.name == n).unwrap_or_else(|| panic!("{n} 없음: {v:#?}"))
 }
 
-fn fill_of(f: &beanlens_core::run::Fill) -> beanlens_run::Fill {
+pub fn fill_of(f: &beanlens_core::run::Fill) -> beanlens_run::Fill {
     use beanlens_core::run::Part as From;
     use beanlens_run::Part;
     let part = |p: &From| match p.clone() {
