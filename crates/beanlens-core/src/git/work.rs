@@ -72,6 +72,7 @@ pub fn state(root: &Path) -> Option<State> {
 
 /// 사용자의 설정과 훅을 그대로 쓴다. 물어볼 수 없는 자리라 입력은 막는다.
 fn own(root: &Path, args: &[&str]) -> Result<String, String> {
+    super::check_thread();
     let mut c = Command::new(program());
     c.current_dir(root).args(args).env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
     #[cfg(windows)]

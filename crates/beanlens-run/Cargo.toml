@@ -1,6 +1,6 @@
 [package]
 name = "beanlens-run"
-description = "Runs agents and commands with limits on count, memory and time"
+description = "Runs agents and commands in terminals and cleans up after them"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

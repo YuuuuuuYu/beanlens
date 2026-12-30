@@ -67,6 +67,8 @@ pub struct CommitSheet {
     pub amend: bool,
     /// 고치기를 켜기 전에 쓰던 글
     draft: String,
+    /// 마지막 커밋의 메시지
+    last: String,
 }
 
 pub struct BranchSheet {
@@ -379,24 +381,32 @@ impl Workspace {
     /// 지금 파일에서 고른 메서드나 줄의 히스토리. 마지막 커밋에서의 줄로 바꿔 묻는다.
     pub(super) fn lines_history(&mut self, g: &Goto, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone() else { return };
-        let one = [g.path.clone()];
-        let old = git::contents(&root, "HEAD", &one).ok().and_then(|mut m| m.remove(&g.path)).unwrap_or_default();
-        let new = beanlens_core::project::read_lossy(&root.join(&g.path)).unwrap_or_default();
-        let mapped = |l: u32| debug::map_line(&new, &old, l);
-        // 처음과 끝에서 가장 가까운, 마지막 커밋에도 있는 줄
-        let start = (g.line..=g.end_line).find_map(mapped);
-        let end = (g.line..=g.end_line).rev().find_map(mapped);
-        match start.zip(end) {
-            Some(lines) => {
-                let scope = Scope { path: Some(g.path.clone()), lines: Some(lines), rev: None };
-                self.show_history(scope, window, cx);
-            }
-            None => {
-                let why = self.t("아직 커밋하지 않은 코드입니다", "Not committed yet");
-                self.notice = Some(why.into());
-                cx.notify();
-            }
-        }
+        let (path, first, last) = (g.path.clone(), g.line, g.end_line);
+        let job = cx.background_executor().spawn(async move {
+            let one = [path];
+            let old = git::contents(&root, "HEAD", &one).ok().and_then(|mut m| m.remove(&one[0])).unwrap_or_default();
+            let new = beanlens_core::project::read_lossy(&root.join(&one[0])).unwrap_or_default();
+            let mapped = |l: u32| debug::map_line(&new, &old, l);
+            // 처음과 끝에서 가장 가까운, 마지막 커밋에도 있는 줄
+            let start = (first..=last).find_map(mapped);
+            let [path] = one;
+            Some((path, start?, (first..=last).rev().find_map(mapped)?))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let found = job.await;
+            let _ = this.update_in(cx, |this, window, cx| match found {
+                Some((path, start, end)) => {
+                    let scope = Scope { path: Some(path), lines: Some((start, end)), rev: None };
+                    this.show_history(scope, window, cx);
+                }
+                None => {
+                    let why = this.t("아직 커밋하지 않은 코드입니다", "Not committed yet");
+                    this.notice = Some(why.into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     // ── 커밋 ────────────────────────────────────────────────
@@ -407,26 +417,33 @@ impl Workspace {
         if self.settings.layout == Layout::Command {
             self.set_layout(Layout::Split, window, cx);
         }
-        let files = match git::changed(&root, "HEAD") {
-            Ok(f) => f.into_iter().map(|f| (f.path, nav::file_status(f.status), true)).collect(),
-            Err(e) => {
-                self.notice = Some(e);
-                return cx.notify();
-            }
-        };
-        let hint = self.t("커밋 메시지", "Commit message").to_string();
-        let message = cx.new(|cx| TextareaState::new(window, cx).placeholder(hint));
-        message.update(cx, |m, cx| m.focus(window, cx));
-        self.sheet = Some(Sheet::Commit(CommitSheet { files, message, amend: false, draft: String::new() }));
-        cx.notify();
+        let job = cx.background_executor().spawn(async move { to_commit(&root) });
+        cx.spawn_in(window, async move |this, cx| {
+            let found = job.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match found {
+                    Ok((files, last)) => {
+                        let hint = this.t("커밋 메시지", "Commit message").to_string();
+                        let message = cx.new(|cx| TextareaState::new(window, cx).placeholder(hint));
+                        message.update(cx, |m, cx| m.focus(window, cx));
+                        let files = files.into_iter().map(|f| (f.path, nav::file_status(f.status), true)).collect();
+                        let sheet = CommitSheet { files, message, amend: false, draft: String::new(), last };
+                        this.sheet = Some(Sheet::Commit(sheet));
+                    }
+                    Err(e) => this.notice = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 커밋할 파일을 고르는 동안에도 파일이 바뀐다. 고른 것은 그대로 두고 목록만 맞춘다.
     pub(super) fn follow_commit_files(&mut self, cx: &mut Context<Self>) {
         let (Some(root), Some(Sheet::Commit(_))) = (self.root.clone(), &self.sheet) else { return };
-        let job = cx.background_executor().spawn(async move { git::changed(&root, "HEAD") });
+        let job = cx.background_executor().spawn(async move { to_commit(&root) });
         cx.spawn(async move |this, cx| {
-            let Ok(files) = job.await else { return };
+            let Ok((files, last)) = job.await else { return };
             let _ = this.update(cx, |this, cx| {
                 let Some(Sheet::Commit(s)) = &mut this.sheet else { return };
                 let off: HashSet<String> = s.files.iter().filter(|f| !f.2).map(|f| f.0.clone()).collect();
@@ -434,7 +451,7 @@ impl Workspace {
                     let on = !off.contains(&f.path);
                     (f.path, nav::file_status(f.status), on)
                 };
-                s.files = files.into_iter().map(keep).collect();
+                (s.files, s.last) = (files.into_iter().map(keep).collect(), last);
                 cx.notify();
             });
         })
@@ -442,12 +459,11 @@ impl Workspace {
     }
 
     pub(super) fn toggle_amend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let last = self.root.as_ref().map(|r| work::last_message(r)).unwrap_or_default();
         let Some(Sheet::Commit(s)) = &mut self.sheet else { return };
         s.amend = !s.amend;
         let now = s.message.read(cx).value().to_string();
         let text = if s.amend {
-            let text = if now.trim().is_empty() { last } else { now.clone() };
+            let text = if now.trim().is_empty() { s.last.clone() } else { now.clone() };
             s.draft = now;
             text
         } else {
@@ -503,18 +519,17 @@ impl Workspace {
         let intro: String =
             steps.iter().map(|s| format!("$ {}\n", beanlens_core::run::command_line(&s_short(s)))).collect();
         let steps = steps.into_iter().map(|argv| Step { argv, cwd: root.clone(), ..Default::default() }).collect();
-        let spec = JobSpec { title, cwd: root, steps, kind: JobKind::Command, ..Default::default() };
+        let spec = JobSpec { title, cwd: root, steps, ..Default::default() };
         let id = self.submit(spec, Some(&intro), window, cx);
         self.git_jobs.insert(id, done);
     }
 
     /// 잘 끝난 git 작업을 정리한다.
     pub(super) fn finish_git_jobs(&mut self, cx: &mut Context<Self>) {
-        let ended = |j: &&JobInfo| matches!(j.state, JobState::Done(_));
         let done: Vec<(JobId, bool)> = self
             .jobs
             .iter()
-            .filter(ended)
+            .filter(|j| j.is_done())
             .filter(|j| self.git_jobs.contains_key(&j.id))
             .map(|j| (j.id, matches!(j.state, JobState::Done(End::Success))))
             .collect();
@@ -666,21 +681,28 @@ impl Workspace {
         if name.is_empty() {
             return;
         }
-        match work::create(&root, &name, b.from.as_ref().map(|c| c.id.as_str())) {
-            Ok(()) => {
-                self.sheet = None;
-                self.notice = None;
-                self.hint = Some(match self.lang {
-                    Lang::Ko => format!("새 브랜치를 만들고 옮겼습니다: {name}"),
-                    Lang::En => format!("Created and switched to {name}"),
-                });
-                self.after_git(window, cx);
-            }
-            Err(e) => {
-                b.error = Some(e);
-                cx.notify();
-            }
-        }
+        let (from, new) = (b.from.as_ref().map(|c| c.id.clone()), name.clone());
+        let job = cx.background_executor().spawn(async move { work::create(&root, &new, from.as_deref()) });
+        cx.spawn_in(window, async move |this, cx| {
+            let made = job.await;
+            let _ = this.update_in(cx, |this, window, cx| match (made, &mut this.sheet) {
+                (Ok(()), _) => {
+                    this.sheet = None;
+                    this.notice = None;
+                    this.hint = Some(match this.lang {
+                        Lang::Ko => format!("새 브랜치를 만들고 옮겼습니다: {name}"),
+                        Lang::En => format!("Created and switched to {name}"),
+                    });
+                    this.after_git(window, cx);
+                }
+                (Err(e), Some(Sheet::Branch(b))) => {
+                    b.error = Some(e);
+                    cx.notify();
+                }
+                (Err(_), _) => {}
+            });
+        })
+        .detach();
     }
 
     pub(super) fn stash(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -692,6 +714,11 @@ impl Workspace {
         let f = if back { work::unstash } else { work::stash };
         self.quick_git(done.to_string(), f, window, cx);
     }
+}
+
+/// 커밋할 수 있는 파일과 마지막 커밋의 메시지
+fn to_commit(root: &std::path::Path) -> Result<(Vec<git::ChangedFile>, String), String> {
+    Ok((git::changed(root, "HEAD")?, work::last_message(root)))
 }
 
 /// 화면에 보일 명령. 프로그램의 자리와 임시 파일의 이름은 뺀다.

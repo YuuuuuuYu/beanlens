@@ -27,7 +27,11 @@ pub struct Code {
     pub readonly: bool,
     pub removed: bool,
     pub marks: Rc<Marks>,
+    /// 바뀐 줄을 찾는 일. 새로 시작하면 앞의 것은 버린다
+    pub marking: Option<Task<()>>,
     pub diff: Option<Entity<DiffState>>,
+    /// 비교할 것을 찾는 일
+    pub diffing: Option<Task<()>>,
     pub show_diff: bool,
     /// 마크다운과 SVG는 미리보기가 있다
     pub preview: Option<Preview>,

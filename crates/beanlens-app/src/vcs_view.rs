@@ -2,7 +2,7 @@
 
 use super::vcs::{Patch, now};
 use super::*;
-use beanlens_core::git::history::Scope;
+use beanlens_core::git::history::{self, Scope};
 use beanlens_core::git::work::Pull;
 use gpui_kit::component::menu::PopupMenu;
 use look::icon;
@@ -405,10 +405,14 @@ impl Workspace {
                     .label(text)
                     .tooltip(l.pick("커밋 보기", "Show commit").to_string())
                     .on_click(cx.listener(move |t, _, w, cx| {
-                        let found = t.root.as_ref().and_then(|r| beanlens_core::git::history::find(r, &k.id));
-                        if let Some(c) = found {
-                            t.show_commit(c, Some(path.clone()), w, cx);
-                        }
+                        let Some(root) = t.root.clone() else { return };
+                        let (id, path) = (k.id.clone(), path.clone());
+                        let job = cx.background_executor().spawn(async move { history::find(&root, &id) });
+                        cx.spawn_in(w, async move |t, cx| {
+                            let Some(c) = job.await else { return };
+                            let _ = t.update_in(cx, |t, w, cx| t.show_commit(c, Some(path), w, cx));
+                        })
+                        .detach();
                     })),
             )
             .into_any_element(),

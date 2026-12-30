@@ -223,9 +223,9 @@ fn tool_says(out: &str) -> Option<String> {
     (!short.is_empty()).then_some(if short.len() < text.len() { format!("{short}…") } else { short })
 }
 
-/// 프로그램을 띄우지도 못했을 때
-pub fn not_started(l: Lang, error: &str) -> Option<String> {
-    let tool = [("gradle", "Gradle", "gradlew"), ("mvn", "Maven", "mvnw")].into_iter().find(|t| error.contains(t.0))?;
+/// `program`을 띄우지도 못했을 때. 이름만 적힌 것은 프로젝트에 래퍼가 없어 컴퓨터에 설치된 것을 찾은 것이다.
+pub fn not_started(l: Lang, program: &str) -> Option<String> {
+    let tool = [("gradle", "Gradle", "gradlew"), ("mvn", "Maven", "mvnw")].into_iter().find(|t| program == t.0)?;
     Some(match l {
         Lang::Ko => format!("프로젝트에 {} 파일이 없고 이 컴퓨터에 {}도 설치되어 있지 않습니다", tool.2, tool.1),
         Lang::En => format!("The project has no {} and {} is not installed on this computer", tool.2, tool.1),

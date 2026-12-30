@@ -31,7 +31,7 @@ impl Render for Workspace {
                 t.load(w, cx);
             }))
             .on_action(cx.listener(|t, _: &FocusFilter, w, cx| t.filter.update(cx, |f, cx| f.focus(w, cx))))
-            .on_action(cx.listener(|t, _: &NewTerminal, w, cx| t.start_job(String::new(), JobKind::Command, w, cx)))
+            .on_action(cx.listener(|t, _: &NewTerminal, w, cx| t.start_job(String::new(), w, cx)))
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::toggle_diff))
             .on_action(cx.listener(Self::pick_folder))
@@ -60,9 +60,20 @@ impl Render for Workspace {
     }
 }
 
-fn mb(b: u64) -> String {
+pub(super) fn mb(b: u64) -> String {
     let m = b as f64 / 1_048_576.;
     if m >= 1024. { format!("{:.1}GB", m / 1024.) } else { format!("{m:.0}MB") }
+}
+
+fn start_error(l: Lang, e: &StartError) -> String {
+    match e {
+        StartError::NoProgram => l.pick("실행할 프로그램이 없습니다", "no program to run").into(),
+        StartError::NoFolder(p) => format!("{}: {}", l.pick("폴더가 없습니다", "no such folder"), p.display()),
+        StartError::NoWar(p) => {
+            format!("{}: {}", l.pick("빌드했지만 war가 없습니다", "the build made no war"), p.display())
+        }
+        StartError::File(..) | StartError::Program(..) | StartError::System(_) => e.to_string(),
+    }
 }
 
 fn clock(d: Duration) -> String {
@@ -249,7 +260,7 @@ impl Workspace {
                         )
                     })
                     .separator();
-                let (look, mb, min, api) = (s.look, s.memory_budget_mb, s.agent_minutes, s.api_call);
+                let (look, mb, api) = (s.look, s.memory_budget_mb, s.api_call);
                 let (rooted, output_view) = (this.root.is_some(), view.clone());
                 let (imported, view, place_view) = (s.imported.map(|i| i.name), view.clone(), view.clone());
                 menu.submenu(l.pick("화면", "Appearance"), window, cx, move |m, _, _| {
@@ -297,17 +308,12 @@ impl Workspace {
                         menu::output_items(&output_view, m, cx)
                     })
                 })
-                .submenu(l.pick("에이전트 제한", "Agent limits"), window, cx, move |m, _, _| {
-                    m.label(l.pick("메모리 예산(전체)", "Memory budget (total)"))
-                        .item(limit(l.pick("제한 없음", "No limit"), mb.is_none(), |s| s.memory_budget_mb = None))
+                .submenu(l.pick("메모리 예산", "Memory budget"), window, cx, move |m, _, _| {
+                    m.label(l.pick("작업이 이만큼 쓰고 있으면 시작할 때 묻기", "Ask before starting when jobs use"))
+                        .item(limit(l.pick("묻지 않음", "Never ask"), mb.is_none(), |s| s.memory_budget_mb = None))
                         .item(limit("2GB", mb == Some(2048), |s| s.memory_budget_mb = Some(2048)))
                         .item(limit("4GB", mb == Some(4096), |s| s.memory_budget_mb = Some(4096)))
                         .item(limit("8GB", mb == Some(8192), |s| s.memory_budget_mb = Some(8192)))
-                        .separator()
-                        .label(l.pick("시간 상한(하나당)", "Time limit (each)"))
-                        .item(limit(l.pick("제한 없음", "No limit"), min.is_none(), |s| s.agent_minutes = None))
-                        .item(limit(l.pick("30분", "30 minutes"), min == Some(30), |s| s.agent_minutes = Some(30)))
-                        .item(limit(l.pick("2시간", "2 hours"), min == Some(120), |s| s.agent_minutes = Some(120)))
                 })
                 .submenu(l.pick("아이콘", "Icons"), window, cx, move |m, _, _| legend(l, m))
                 .submenu(l.pick("추가 기능", "Extras"), window, cx, move |m, _, _| {
@@ -953,9 +959,8 @@ impl Workspace {
     fn short_state(&self, s: &JobState) -> &'static str {
         let l = self.lang;
         match s {
-            JobState::Waiting(_) => l.pick("대기", "waiting"),
             JobState::Running => l.pick("실행 중", "running"),
-            JobState::Ending(_) => l.pick("정리 중", "stopping"),
+            JobState::Ending => l.pick("정리 중", "stopping"),
             JobState::Done(End::Success) => l.pick("끝남", "done"),
             JobState::Done(End::Stopped) => l.pick("멈춤", "stopped"),
             JobState::Done(_) => l.pick("실패", "failed"),
@@ -964,16 +969,14 @@ impl Workspace {
 
     fn job_state(&self, s: &JobState) -> String {
         match s {
-            JobState::Waiting(WaitReason::Slot) => self.t("차례 대기", "waiting for a slot").into(),
-            JobState::Waiting(WaitReason::Memory) => self.t("메모리 대기", "waiting for memory").into(),
             JobState::Running => self.t("실행 중", "running").into(),
-            JobState::Ending(_) => self.t("정리 중", "cleaning up").into(),
+            JobState::Ending => self.t("정리 중", "cleaning up").into(),
             JobState::Done(End::Success) => self.t("끝남", "done").into(),
             JobState::Done(End::Failed(c)) => format!("{} ({c})", self.t("실패", "failed")),
             JobState::Done(End::Stopped) => self.t("멈춤", "stopped").into(),
-            JobState::Done(End::MemoryLimit) => self.t("메모리 상한을 넘어 끝냄", "ended: memory limit").into(),
-            JobState::Done(End::TimeLimit) => self.t("시간 상한을 넘어 끝냄", "ended: time limit").into(),
-            JobState::Done(End::CouldNotStart(e)) => format!("{}: {e}", self.t("시작하지 못함", "could not start")),
+            JobState::Done(End::CouldNotStart(e)) => {
+                format!("{}: {}", self.t("시작하지 못함", "could not start"), start_error(self.lang, e))
+            }
         }
     }
 
@@ -982,7 +985,7 @@ impl Workspace {
         match self.launched.get(&j.id) {
             Some((_, true)) => ("debug", Tone::Orange),
             Some((_, false)) => ("play", Tone::Green),
-            None if j.kind == JobKind::Agent => ("bot", Tone::Violet),
+            None if j.agent => ("bot", Tone::Violet),
             None => ("terminal", Tone::Gray),
         }
     }
@@ -1083,7 +1086,7 @@ impl Workspace {
             )
             .child(
                 button("empty-terminal", "terminal", Tone::Gray, l.pick("새 터미널", "New terminal"), cx)
-                    .on_click(cx.listener(|t, _, w, cx| t.start_job(String::new(), JobKind::Command, w, cx))),
+                    .on_click(cx.listener(|t, _, w, cx| t.start_job(String::new(), w, cx))),
             )
             .into_any_element()
     }
@@ -1094,28 +1097,26 @@ impl Workspace {
         let failed = current.as_ref().and_then(|j| self.why_banner(j, cx));
         let nothing = current.is_none().then(|| self.commands_empty(cx));
         let banners = if self.settings.layout == Layout::Command { self.banners(cx) } else { vec![] };
-        let wide = self.is_wide(Pane::Commands);
         let grip = self.grip(Pane::Commands, cx);
         let t = cx.theme();
         let (muted, border, back) = (t.muted_foreground, t.border, t.background);
         let l = self.lang;
-        let n = self.settings.max_agents;
         let tabs = self
             .jobs
             .iter()
             .map(|j| {
                 let id = j.id;
                 let on = self.job == Some(id) && !self.request.as_ref().is_some_and(|r| r.shown);
-                let done = matches!(j.state, JobState::Done(_));
+                let done = j.is_done();
                 let (picture, tone) = self.job_icon(j);
                 let (state, live) = match &j.state {
                     JobState::Running => (Tone::Green, true),
-                    JobState::Waiting(_) | JobState::Ending(_) => (Tone::Orange, true),
+                    JobState::Ending => (Tone::Orange, true),
                     JobState::Done(End::Success | End::Stopped) => (Tone::Gray, false),
                     JobState::Done(_) => (Tone::Red, true),
                 };
                 h_flex()
-                    .id(("job", id as usize))
+                    .id(("job", id.get()))
                     .px_2()
                     .h(px(28.))
                     .gap_1p5()
@@ -1131,7 +1132,7 @@ impl Workspace {
                     .child(div().truncate().child(j.title.clone()))
                     .when(live, |d| d.child(look::chip(self.short_state(&j.state), state, cx)))
                     .child(
-                        Button::new(("close", id as usize))
+                        Button::new(("close", id.get()))
                             .ghost()
                             .xsmall()
                             .icon(if done {
@@ -1154,23 +1155,19 @@ impl Workspace {
                     )
             })
             .collect::<Vec<_>>();
-        let agent = self.kind == JobKind::Agent;
         let info = current.as_ref().map(|j| {
             let mut v = vec![self.job_state(&j.state)];
             if j.processes > 0 {
                 v.push(format!("{} {}", self.t("메모리", "memory"), mb(j.memory)));
                 v.push(format!("{} {}", self.t("프로세스", "processes"), j.processes));
             }
-            if !matches!(j.state, JobState::Waiting(_)) {
-                v.push(clock(j.elapsed));
-            }
+            v.push(clock(j.elapsed));
             v.join("   ")
         });
-        let term = self.job.and_then(|id| self.terms.get(&id)).filter(|_| {
-            !current
-                .as_ref()
-                .is_some_and(|j| matches!(j.state, JobState::Waiting(_) | JobState::Done(End::CouldNotStart(_))))
-        });
+        let term = self
+            .job
+            .and_then(|id| self.terms.get(&id))
+            .filter(|_| !current.as_ref().is_some_and(|j| matches!(j.state, JobState::Done(End::CouldNotStart(_)))));
         let mut panel = v_flex().size_full().bg(t.sidebar);
         panel = panel.child(
             h_flex()
@@ -1214,7 +1211,7 @@ impl Workspace {
                             &NewTerminal,
                             Some("Workspace"),
                         )
-                        .on_click(cx.listener(|t, _, w, cx| t.start_job(String::new(), JobKind::Command, w, cx))),
+                        .on_click(cx.listener(|t, _, w, cx| t.start_job(String::new(), w, cx))),
                 ),
         );
         // 소스를 숨기면 안내를 볼 곳이 여기뿐이다.
@@ -1246,76 +1243,21 @@ impl Workspace {
                     .child(current.as_ref().map(|j| self.job_state(&j.state)).unwrap_or_default()),
             }
         }));
-        let kinds =
-            [(self.t("에이전트", "Agent"), "bot", Tone::Violet), (self.t("명령", "Command"), "terminal", Tone::Blue)];
-        let entry = if wide { h_flex().gap_4().items_center() } else { v_flex().gap_1p5() };
-        let entry = entry
+        let entry = h_flex()
             .p_2()
+            .gap_2()
+            .items_center()
             .border_t_1()
             .border_color(border)
+            .child(div().flex_1().min_w_0().child(Input::new(&self.command).small()))
             .child(
-                h_flex()
-                    .when(wide, |d| d.flex_1().min_w_0())
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        TabBar::new("kind")
-                            .segmented()
-                            .small()
-                            .selected_index(if agent { 0 } else { 1 })
-                            .children(kinds.iter().enumerate().map(|(i, (n, p, tone))| {
-                                let color = if (i == 0) == agent { tone.color(cx) } else { muted };
-                                tab(small(p).text_color(color), n.to_string())
-                            }))
-                            .on_click(cx.listener(|t, i: &usize, w, cx| {
-                                t.kind = [JobKind::Agent, JobKind::Command][*i];
-                                t.placeholders(w, cx);
-                                cx.notify();
-                            })),
-                    )
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.command).small()))
-                    .child(
-                        Button::new("run")
-                            .primary()
-                            .small()
-                            .icon(small("arrow-right"))
-                            .label(self.t("시작", "Start").to_string())
-                            .on_click(cx.listener(|t, _, w, cx| t.run_command(w, cx))),
-                    ),
-            )
-            .children(agent.then(|| {
-                h_flex()
-                    .h(px(20.))
-                    .gap_1()
-                    .items_center()
-                    .text_size(px(12.))
-                    .text_color(muted)
-                    .child(self.t("동시 실행", "Agents at once").to_string())
-                    .child(
-                        Button::new("fewer")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Minus)
-                            .disabled(n <= 1)
-                            .on_click(cx.listener(move |t, _, _, cx| t.set_agents(n - 1, cx))),
-                    )
-                    .child(
-                        div()
-                            .min_w(px(16.))
-                            .text_center()
-                            .font_semibold()
-                            .text_color(t.foreground)
-                            .child(n.to_string()),
-                    )
-                    .child(
-                        Button::new("more-agents")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Plus)
-                            .disabled(n >= 32)
-                            .on_click(cx.listener(move |t, _, _, cx| t.set_agents(n + 1, cx))),
-                    )
-            }));
+                Button::new("run")
+                    .primary()
+                    .small()
+                    .icon(small("arrow-right"))
+                    .label(self.t("시작", "Start").to_string())
+                    .on_click(cx.listener(|t, _, w, cx| t.run_command(w, cx))),
+            );
         panel.child(entry).into_any_element()
     }
 
@@ -1337,19 +1279,10 @@ impl Workspace {
             }
             None => d,
         });
-        let agents = self
-            .jobs
-            .iter()
-            .filter(|j| j.kind == JobKind::Agent && !matches!(j.state, JobState::Done(_) | JobState::Waiting(_)))
-            .count();
-        let waiting = self.jobs.iter().filter(|j| matches!(j.state, JobState::Waiting(_))).count();
-        let right = (self.running() + waiting > 0).then(|| {
-            let mut v = vec![format!("{} {agents}/{}", self.t("에이전트", "agents"), self.settings.max_agents)];
-            if waiting > 0 {
-                v.push(format!("{} {waiting}", self.t("대기", "waiting")));
-            }
-            v.push(format!("{} {}", self.t("작업 메모리", "job memory"), mb(self.sup.total_memory())));
-            v.join("   ")
+        let running = self.running();
+        let right = (running > 0).then(|| {
+            let (jobs, memory) = (self.t("실행 중", "running"), self.t("작업 메모리", "job memory"));
+            format!("{jobs} {running}   {memory} {}", mb(self.job_memory()))
         });
         h_flex()
             .h(px(26.))

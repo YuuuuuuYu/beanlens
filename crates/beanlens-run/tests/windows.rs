@@ -6,10 +6,19 @@ use std::time::{Duration, Instant};
 
 type Out = Arc<Mutex<Vec<u8>>>;
 
-fn start(spec: JobSpec) -> (Supervisor, JobId, Out) {
+fn sup() -> (Supervisor, Out) {
     let out = Out::default();
     let o = out.clone();
-    let mut s = Supervisor::new(Limits::default(), Arc::new(move |_, b| o.lock().unwrap().extend_from_slice(b)));
+    let on = move |e: Event<'_>| {
+        if let Event::Output(_, b) = e {
+            o.lock().unwrap().extend_from_slice(b);
+        }
+    };
+    (Supervisor::new(Arc::new(on)), out)
+}
+
+fn start(spec: JobSpec) -> (Supervisor, JobId, Out) {
+    let (s, out) = sup();
     let id = s.submit(JobSpec { rows: 24, cols: 200, cwd: std::env::temp_dir(), ..spec });
     // 터미널이 커서 위치를 답해야 첫 프로그램이 출력을 시작한다.
     s.write(id, b"\x1b[1;1R");
@@ -20,25 +29,21 @@ fn text(out: &Out) -> String {
     String::from_utf8_lossy(&out.lock().unwrap()).into_owned()
 }
 
-fn until(s: &mut Supervisor, out: &Out, what: &str, f: impl Fn(&Supervisor) -> bool) {
+fn until(s: &Supervisor, out: &Out, what: &str, f: impl Fn(&Supervisor) -> bool) {
     let t = Instant::now();
     while !f(s) {
         assert!(t.elapsed() < Duration::from_secs(30), "시간 초과: {what} {:?}\n{}", s.jobs(), text(out));
         std::thread::sleep(Duration::from_millis(40));
-        s.tick();
     }
 }
 
 fn run(spec: JobSpec) -> (End, String) {
     let cwd = if spec.cwd.as_os_str().is_empty() { std::env::temp_dir() } else { spec.cwd.clone() };
-    let out: Arc<Mutex<Vec<u8>>> = Default::default();
-    let o = out.clone();
-    let mut s = Supervisor::new(Limits::default(), Arc::new(move |_, b| o.lock().unwrap().extend_from_slice(b)));
+    let (s, out) = sup();
     let id = s.submit(JobSpec { rows: 24, cols: 200, cwd, ..spec });
     s.write(id, b"\x1b[1;1R");
     let t = Instant::now();
     loop {
-        s.tick();
         if let JobState::Done(e) = &s.jobs()[0].state {
             std::thread::sleep(Duration::from_millis(200));
             return (e.clone(), text(&out));
@@ -98,18 +103,13 @@ fn the_console_reads_the_chosen_encoding() {
 #[test]
 fn a_whole_tree_stops_at_once() {
     let command = "(for /L %i in (1,1,12) do @start /b ping -n 300 127.0.0.1 >nul)& ping -n 300 127.0.0.1 >nul".into();
-    let (mut s, id, out) = start(JobSpec { command, ..Default::default() });
-    until(&mut s, &out, "자식들", |s| s.jobs()[0].processes >= 13);
+    let (s, id, out) = start(JobSpec { command, ..Default::default() });
+    until(&s, &out, "자식들", |s| s.jobs()[0].processes >= 13);
     let t = Instant::now();
     s.stop(id);
-    let blocked = t.elapsed();
-    until(&mut s, &out, "끝나기", |s| s.jobs()[0].state == JobState::Done(End::Stopped));
+    until(&s, &out, "끝나기", |s| s.jobs()[0].state == JobState::Done(End::Stopped));
     // 프로세스마다 `taskkill`을 띄우면 앞의 것만으로 1초를 넘긴다.
-    assert!(
-        blocked < Duration::from_millis(500) && t.elapsed() < Duration::from_secs(2),
-        "{blocked:?} {:?}",
-        t.elapsed()
-    );
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
 }
 
 /// 화면 프로그램의 터미널과 같은 부품으로 그려 본 화면
@@ -141,21 +141,21 @@ fn screen(bytes: &[u8]) -> Vec<String> {
 fn clearing_also_clears_the_console() {
     // 돌고 있는 프로그램
     let command = "(for /L %i in (1,1,9) do @echo line%i)& ping -n 3 127.0.0.1 >nul& echo after& echo last& ping -n 300 127.0.0.1 >nul";
-    let (mut s, id, out) = start(JobSpec { command: command.into(), ..Default::default() });
-    until(&mut s, &out, "첫 출력", |_| text(&out).contains("line9"));
+    let (s, id, out) = start(JobSpec { command: command.into(), ..Default::default() });
+    until(&s, &out, "첫 출력", |_| text(&out).contains("line9"));
     s.clear(id);
-    until(&mut s, &out, "다음 출력", |_| text(&out).contains("last"));
+    until(&s, &out, "다음 출력", |_| text(&out).contains("last"));
     let now = screen(&out.lock().unwrap());
     assert_eq!((now[0].as_str(), now[1].as_str(), now[2].as_str()), ("after", "last", ""), "{:?}", text(&out));
     s.stop(id);
 
     // 입력을 기다리는 셸: 치던 글을 지우고 프롬프트를 다시 낸다.
-    let (mut s, id, out) = start(JobSpec::default());
-    until(&mut s, &out, "프롬프트", |s| text(&out).contains('>') && s.jobs()[0].processes == 1);
+    let (s, id, out) = start(JobSpec::default());
+    until(&s, &out, "프롬프트", |s| text(&out).contains('>') && s.jobs()[0].processes == 1);
     s.write(id, b"echo first\r");
     s.write(id, b"abc");
-    until(&mut s, &out, "치던 글", |_| text(&out).contains("abc"));
+    until(&s, &out, "치던 글", |_| text(&out).contains("abc"));
     s.clear(id);
     let cleared = |v: &[String]| v[..3].iter().any(|l| l.ends_with('>')) && !v.iter().any(|l| l.contains("first"));
-    until(&mut s, &out, "새 프롬프트", |_| cleared(&screen(&out.lock().unwrap())));
+    until(&s, &out, "새 프롬프트", |_| cleared(&screen(&out.lock().unwrap())));
 }

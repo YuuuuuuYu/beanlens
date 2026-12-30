@@ -66,15 +66,11 @@ pub struct Settings {
     pub look: Look,
     /// `ko`, `en`. 없으면 시스템 언어
     pub lang: Option<String>,
-    pub max_agents: usize,
-    /// 모든 작업을 합친 메모리 예산(MB)
+    /// 모든 작업을 합친 메모리 예산(MB). 이미 넘었으면 시작하기 전에 묻는다
     pub memory_budget_mb: Option<u64>,
-    /// 에이전트 하나의 메모리 상한(MB). 넘으면 끝낸다
-    pub agent_memory_mb: Option<u64>,
-    /// 에이전트 하나의 시간 상한(분). 넘으면 끝낸다
-    pub agent_minutes: Option<u64>,
-    /// 마지막으로 실행한 에이전트 명령
-    pub agent_command: String,
+    /// 마지막으로 실행한 명령
+    #[serde(alias = "agent_command")]
+    pub command: String,
     pub recent: Vec<PathBuf>,
     /// 고르지 않았으면 프로젝트에 있는 IDE 설정을 보고 정한다
     pub keys: Option<Keys>,
@@ -108,11 +104,8 @@ impl Default for Settings {
             changes_by: ChangesBy::default(),
             look: Look::default(),
             lang: None,
-            max_agents: 1,
             memory_budget_mb: None,
-            agent_memory_mb: None,
-            agent_minutes: None,
-            agent_command: String::new(),
+            command: String::new(),
             recent: vec![],
             keys: None,
             imported: None,
@@ -153,7 +146,6 @@ impl Settings {
             .and_then(|f| std::fs::read(f).ok())
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        s.max_agents = s.max_agents.clamp(1, 32);
         s.panes = s.panes.checked();
         s
     }
@@ -199,8 +191,9 @@ mod tests {
 
     #[test]
     fn old_or_partial_files_still_load() {
-        let s: Settings = serde_json::from_str(r#"{"layout":"command","unknown":1}"#).unwrap();
-        assert_eq!((s.layout, s.max_agents, s.auto_save), (Layout::Command, 1, true));
+        let old = r#"{"layout":"command","max_agents":3,"agent_minutes":30,"agent_command":"claude"}"#;
+        let s: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!((s.layout, s.command.as_str(), s.auto_save), (Layout::Command, "claude", true));
         let again: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(s, again);
     }

@@ -56,7 +56,7 @@ impl Workspace {
 
     /// 지금 돌고 있는 에이전트. 보고 있는 것이 먼저다.
     fn live_agent(&self) -> Option<JobId> {
-        let live = |j: &&JobInfo| j.kind == JobKind::Agent && j.state == JobState::Running;
+        let live = |j: &&JobInfo| j.agent && j.state == JobState::Running;
         let mut all = self.jobs.iter().filter(live).map(|j| j.id);
         all.clone().find(|id| Some(*id) == self.job).or_else(|| all.next_back())
     }
@@ -297,7 +297,7 @@ pub(super) fn file_items(
                 view,
                 "terminal",
                 l.pick("여기서 터미널 열기", "Open terminal here"),
-                Rc::new(move |t, w, cx| t.start_job_in(dir.clone(), String::new(), JobKind::Command, w, cx)),
+                Rc::new(move |t, w, cx| t.start_job_in(dir.clone(), String::new(), w, cx)),
             ),
         );
     }
@@ -609,7 +609,7 @@ pub(super) fn terminal_menu(
     if again || alive {
         menu = menu.separator();
     }
-    if again && (alive || matches!(job.state, JobState::Done(_))) {
+    if again && (alive || job.is_done()) {
         menu = menu.item(item(
             view,
             "rotate-cw",

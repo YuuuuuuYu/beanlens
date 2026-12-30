@@ -7,10 +7,9 @@ use beanlens_core::index::Index;
 use beanlens_core::project::{Project, canonical};
 use beanlens_core::run::{self, Launch, RunKind, output, why};
 use beanlens_core::text::Lang;
-use beanlens_run::{JobState, Limits, Supervisor};
+use beanlens_run::JobState;
 use std::path::Path;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use util::{spec, write};
 
@@ -104,9 +103,7 @@ fn run_in(mut l: Launch, p: &Project, e: Charset) -> String {
 }
 
 fn run_with(l: &Launch, code_page: Option<u32>) -> Vec<u8> {
-    let out: Arc<Mutex<Vec<u8>>> = Default::default();
-    let o = out.clone();
-    let mut sup = Supervisor::new(Limits::default(), Arc::new(move |_, b| o.lock().unwrap().extend_from_slice(b)));
+    let (sup, out) = util::supervisor();
     let mut spec = spec(l);
     spec.code_page = code_page;
     // Windows에서는 새 프로세스가 레지스트리에 적힌 환경을 받는다. 시험이 정한 Gradle과 자바를 쓰게 한다.
@@ -117,7 +114,6 @@ fn run_with(l: &Launch, code_page: Option<u32>) -> Vec<u8> {
     let t = Instant::now();
     let mut answered = false;
     while !matches!(sup.jobs().iter().find(|j| j.id == id).unwrap().state, JobState::Done(_)) {
-        sup.tick();
         // Windows의 터미널은 커서가 어디 있는지 묻고 답을 기다린다. 화면에서는 터미널 부품이 답한다.
         if !answered && out.lock().unwrap().windows(4).any(|w| w == b"\x1b[6n") {
             sup.write(id, b"\x1b[1;1R");

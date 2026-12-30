@@ -16,7 +16,7 @@ use beanlens_core::run::{RunConfig, RunKind, jdk, output, server};
 use beanlens_core::style;
 use beanlens_core::text::Lang;
 use beanlens_core::tidy::{self, Failed};
-use beanlens_run::{End, JobId, JobInfo, JobKind, JobSpec, JobState, Limits, Supervisor, WaitReason};
+use beanlens_run::{End, Event as JobEvent, JobId, JobInfo, JobSpec, JobState, StartError, Supervisor};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::{Diff, DiffFile, DiffLinePosition, DiffSide, DiffState};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState, TabSize};
@@ -181,6 +181,13 @@ struct Java {
 
 type Rows = Rc<RefCell<HashMap<SharedString, Row>>>;
 
+/// 작업을 돌보는 스레드들이 화면에 보내는 것
+#[derive(Clone)]
+struct News {
+    output: async_channel::Sender<(JobId, Vec<u8>)>,
+    changed: async_channel::Sender<()>,
+}
+
 pub struct Workspace {
     settings: Settings,
     lang: Lang,
@@ -218,9 +225,8 @@ pub struct Workspace {
     job: Option<JobId>,
     job_tabs: ScrollHandle,
     command: Entity<InputState>,
-    kind: JobKind,
-    /// 작업이 있는 동안 상태를 살핀다
-    ticker: Option<Task<()>>,
+    /// 작업의 소식이 오는 길
+    news: News,
     bps: Vec<debug::Bp>,
     next_bp: u64,
     debug: Option<debug::Session>,
@@ -264,7 +270,7 @@ pub struct Workspace {
     watch_task: Option<Task<()>>,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
-    _output: Task<()>,
+    _tasks: [Task<()>; 2],
 }
 
 #[derive(Default)]
@@ -288,6 +294,12 @@ impl Pending {
     }
 }
 
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        self.end_jobs();
+    }
+}
+
 impl Focusable for Workspace {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -300,35 +312,36 @@ impl Workspace {
         let lang = settings.language();
         apply_look(settings.look, window, cx);
         let filter = cx.new(|cx| InputState::new(window, cx));
-        let command = cx.new(|cx| InputState::new(window, cx).default_value(settings.agent_command.clone()));
+        let command = cx.new(|cx| InputState::new(window, cx).default_value(settings.command.clone()));
         let tree = cx.new(|cx| TreeState::new(cx));
 
         // 출력이 화면보다 빨리 쏟아지면 읽기 쪽이 기다린다. 메모리가 한없이 늘지 않는다.
-        let (tx, rx) = async_channel::bounded::<(JobId, Vec<u8>)>(64);
-        let limits = limits_of(&settings);
-        let sup = Supervisor::new(
-            limits,
-            Arc::new(move |id, b| {
-                // 테스트용 실행기는 다른 스레드가 깨우는 것을 허용하지 않는다.
-                if cfg!(test) {
-                    return;
-                }
-                let _ = tx.send_blocking((id, b.to_vec()));
-            }),
-        );
-        let output = cx.spawn_in(window, async move |this, cx| {
-            while let Ok(first) = rx.recv().await {
+        let (output, outputs) = async_channel::bounded(64);
+        // 상태는 마지막 것만 알면 된다. 출력이 밀려 있어도 작업을 돌보는 쪽은 기다리지 않는다.
+        let (changed, changes) = async_channel::bounded(1);
+        let news = News { output, changed };
+        let to = news.clone();
+        let sup = Supervisor::new(Arc::new(move |e| {
+            // 테스트용 실행기는 다른 스레드가 깨우는 것을 허용하지 않는다.
+            if cfg!(test) {
+                return;
+            }
+            match e {
+                JobEvent::Output(id, b) => drop(to.output.send_blocking((id, b.to_vec()))),
+                JobEvent::Changed => drop(to.changed.try_send(())),
+            }
+        }));
+        let show = cx.spawn(async move |this, cx| {
+            while let Ok(first) = outputs.recv().await {
                 let mut batch = vec![first];
                 while batch.len() < 32
-                    && let Ok(x) = rx.try_recv()
+                    && let Ok(x) = outputs.try_recv()
                 {
                     batch.push(x);
                 }
                 let ok = this.update(cx, |this, cx| {
                     for (id, b) in batch {
-                        if b.is_empty() {
-                            this.tick(cx);
-                        } else if let Some(t) = this.terms.get(&id) {
+                        if let Some(t) = this.terms.get(&id) {
                             t.update(cx, |t, cx| t.output(&b, cx));
                         }
                     }
@@ -340,6 +353,12 @@ impl Workspace {
                 cx.background_executor().timer(Duration::from_millis(4)).await;
             }
         });
+        let follow =
+            cx.spawn(
+                async move |this, cx| {
+                    while changes.recv().await.is_ok() && this.update(cx, |this, cx| this.follow_jobs(cx)).is_ok() {}
+                },
+            );
 
         let subs = vec![
             cx.subscribe_in(&filter, window, |this, _, e: &InputEvent, _, cx| {
@@ -393,7 +412,7 @@ impl Workspace {
             cx.on_app_quit(|this, _| {
                 // 멈춰 있는 프로그램은 종료 신호를 처리하지 못한다. 먼저 풀어 준다.
                 this.debug = None;
-                this.sup.shutdown();
+                this.end_jobs();
                 async {}
             }),
             // 다른 프로그램으로 넘어가면 저장한다. 터미널이나 IDE에서 바로 고친 내용이 보인다.
@@ -439,8 +458,7 @@ impl Workspace {
             job: None,
             job_tabs: ScrollHandle::new(),
             command,
-            kind: JobKind::Agent,
-            ticker: None,
+            news,
             bps: vec![],
             next_bp: 0,
             debug: None,
@@ -472,7 +490,7 @@ impl Workspace {
             focus: cx.focus_handle(),
             settings,
             _subs: subs,
-            _output: output,
+            _tasks: [show, follow],
         };
         this.placeholders(window, cx);
         this.apply_keys(cx);
@@ -495,11 +513,8 @@ impl Workspace {
         }
         .to_string();
         self.filter.update(cx, |s, cx| s.set_placeholder(f, window, cx));
-        let c = match self.kind {
-            JobKind::Agent => self.t("claude", "claude"),
-            JobKind::Command => self.t("./gradlew test", "./gradlew test"),
-        }
-        .to_string();
+        let c = self.t("명령이나 에이전트: ./gradlew test, claude", "A command or an agent: ./gradlew test, claude");
+        let c = c.to_string();
         self.command.update(cx, |s, cx| s.set_placeholder(c, window, cx));
     }
 
@@ -799,7 +814,7 @@ impl Workspace {
         // 어느 줄을 찾아왔으면 그 줄이 보이는 코드로 연다.
         let c = &mut self.codes[ix];
         c.view = if c.preview.is_none() || g.line > 1 || g.end_line > g.line { View::Code } else { self.settings.view };
-        self.refresh_marks(ix);
+        self.refresh_marks(ix, cx);
         self.mark_debug();
         let c = &mut self.codes[ix];
         *c.marks.unit.borrow_mut() = (g.end_line > g.line).then_some(g.line..g.end_line + 1);
@@ -881,36 +896,57 @@ impl Workspace {
             readonly: encoding.is_none(),
             removed,
             marks,
+            marking: None,
             diff: None,
+            diffing: None,
             show_diff: false,
             blame: None,
             _watch: watch,
         }
     }
 
-    fn refresh_marks(&self, ix: usize) {
-        let c = &self.codes[ix];
-        let Some(m) = &self.model else { return };
-        let lines = match &m.review {
-            Ok(r) if !c.removed => {
-                git::patch(&m.project.root, &r.base, &c.path, 0).map(|p| git::marks(&p)).unwrap_or_default()
-            }
-            _ => vec![],
-        };
-        *c.marks.lines.borrow_mut() = lines.into_iter().collect();
+    /// 바뀐 줄을 찾아 표시한다. git을 띄우는 일이라 뒤에서 하고, 그동안 앞의 표시를 그대로 둔다.
+    fn refresh_marks(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(m) = self.model.clone() else { return };
+        let c = &mut self.codes[ix];
+        if c.removed || m.review.is_err() {
+            c.marking = None;
+            return c.marks.lines.borrow_mut().clear();
+        }
+        let (path, marks) = (c.path.clone(), c.marks.clone());
+        let job = cx.background_executor().spawn(async move {
+            let base = &m.review.as_ref().ok()?.base;
+            git::patch(&m.project.root, base, &path, 0).ok().map(|p| git::marks(&p))
+        });
+        c.marking = Some(cx.spawn(async move |this, cx| {
+            *marks.lines.borrow_mut() = job.await.unwrap_or_default().into_iter().collect();
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }));
     }
 
+    /// 비교 화면을 지금 파일에 맞춘다.
     fn update_diff(&mut self, cx: &mut Context<Self>) {
-        let mode = self.diff_mode();
         let Some(c) = self.active.map(|a| &mut self.codes[a]) else { return };
         if !c.show_diff {
-            c.diff = None;
+            (c.diff, c.diffing) = (None, None);
             return;
         }
-        let Some(m) = &self.model else { return };
-        let Ok(r) = &m.review else { return };
-        let patch = git::patch(&m.project.root, &r.base, &c.path, 4).unwrap_or_default();
-        let files = DiffFile::parse(&patch).unwrap_or_default();
+        let Some(m) = self.model.clone() else { return };
+        let path = c.path.clone();
+        let job = cx.background_executor().spawn(async move {
+            let base = &m.review.as_ref().ok()?.base;
+            DiffFile::parse(&git::patch(&m.project.root, base, &path, 4).ok()?).ok()
+        });
+        let path = c.path.clone();
+        c.diffing = Some(cx.spawn(async move |this, cx| {
+            let files = job.await.unwrap_or_default();
+            let _ = this.update(cx, |this, cx| this.show_diff_files(&path, files, cx));
+        }));
+    }
+
+    fn show_diff_files(&mut self, path: &str, files: Vec<DiffFile>, cx: &mut Context<Self>) {
+        let mode = self.diff_mode();
+        let Some(c) = self.codes.iter_mut().find(|c| c.path == path && c.show_diff) else { return };
         match &c.diff {
             Some(d) => d.update(cx, |d, cx| d.set_files(files, cx)),
             None => c.diff = Some(cx.new(|cx| DiffState::new(files, cx).with_mode(mode))),
@@ -924,6 +960,7 @@ impl Workspace {
                 }
             });
         }
+        cx.notify();
     }
 
     /// 디스크가 바뀌었을 때 열린 파일을 맞춘다. 고치던 내용은 절대 버리지 않는다.
@@ -931,7 +968,7 @@ impl Workspace {
         let Some(m) = self.model.clone() else { return };
         let declared = self.charset();
         for i in 0..self.codes.len() {
-            self.refresh_marks(i);
+            self.refresh_marks(i, cx);
             let c = &mut self.codes[i];
             if c.removed {
                 continue;
@@ -1192,12 +1229,18 @@ impl Workspace {
             if answer.await != Ok(0) {
                 return;
             }
+            // 고치던 것을 저장하려고 기다리고 있었다면 되돌린 다음에 덮어쓰지 않게 멈춘다.
+            let _ = this.update(cx, |this, _| this.save_timer = None);
+            let (at, file) = (root.clone(), path.clone());
+            let job = cx.background_executor().spawn(async move {
+                let before = std::fs::read(at.join(&file)).ok();
+                git::restore(&at, &base, &file).map(|()| before)
+            });
+            let done = job.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.save_timer = None;
-                let before = std::fs::read(root.join(&path)).ok();
                 let declared = this.charset();
-                match git::restore(&root, &base, &path) {
-                    Ok(()) => {
+                match done {
+                    Ok(before) => {
                         // 고치던 내용도 함께 버린다. 디스크의 새 내용을 다시 읽는다.
                         if let Some(c) = this.codes.iter_mut().find(|c| c.path == path && !c.removed) {
                             (c.dirty, c.conflict) = (false, false);
@@ -1230,34 +1273,54 @@ impl Workspace {
 
     // ── 명령 ────────────────────────────────────────────────
 
+    /// 아래 칸에 적은 것을 실행한다. 정해 둔 메모리를 이미 넘었으면 한 번 묻는다.
     fn run_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.command.read(cx).value().trim().to_string();
         if text.is_empty() {
             return;
         }
-        if self.kind == JobKind::Agent {
-            self.settings.agent_command = text.clone();
+        if self.settings.command != text {
+            self.settings.command = text.clone();
             self.settings.save();
         }
-        self.start_job(text, self.kind, window, cx);
+        let (used, l) = (self.job_memory(), self.lang);
+        let Some(budget) = self.settings.memory_budget_mb.map(|m| m * 1024 * 1024).filter(|b| used > *b) else {
+            return self.start_job(text, window, cx);
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &match l {
+                Lang::Ko => format!("작업이 이미 메모리를 {} 쓰고 있습니다. 그래도 시작할까요?", view::mb(used)),
+                Lang::En => format!("Jobs already use {} of memory. Start anyway?", view::mb(used)),
+            },
+            Some(&match l {
+                Lang::Ko => format!("{text}\n설정에서 정한 메모리 예산: {}", view::mb(budget)),
+                Lang::En => format!("{text}\nMemory budget in Settings: {}", view::mb(budget)),
+            }),
+            &[l.pick("시작", "Start"), l.pick("취소", "Cancel")],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update_in(cx, |this, window, cx| this.start_job(text, window, cx));
+            }
+        })
+        .detach();
     }
 
-    fn start_job(&mut self, command: String, kind: JobKind, window: &mut Window, cx: &mut Context<Self>) {
+    /// 돌고 있는 작업이 쓰는 메모리의 합
+    fn job_memory(&self) -> u64 {
+        self.jobs.iter().map(|j| j.memory).sum()
+    }
+
+    fn start_job(&mut self, command: String, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(cwd) = self.root.clone() {
-            self.start_job_in(cwd, command, kind, window, cx);
+            self.start_job_in(cwd, command, window, cx);
         }
     }
 
-    fn start_job_in(
-        &mut self,
-        cwd: PathBuf,
-        command: String,
-        kind: JobKind,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn start_job_in(&mut self, cwd: PathBuf, command: String, window: &mut Window, cx: &mut Context<Self>) {
         self.autosave(cx);
-        let agent = kind == JobKind::Agent;
         let title = match command.split_whitespace().next() {
             Some(_) => command.chars().take(40).collect(),
             None => self.t("터미널", "Terminal").to_string(),
@@ -1266,9 +1329,6 @@ impl Workspace {
             title,
             command,
             cwd,
-            kind,
-            memory_limit: self.settings.agent_memory_mb.filter(|_| agent).map(|m| m * 1024 * 1024),
-            time_limit: self.settings.agent_minutes.filter(|_| agent).map(|m| Duration::from_secs(m * 60)),
             // 고르지 않았으면 사용자의 터미널과 똑같이 둔다.
             code_page: self.output().and_then(output::code_page),
             ..Default::default()
@@ -1303,8 +1363,6 @@ impl Workspace {
             self.set_layout(Layout::Split, window, cx);
         }
         self.show_job(id, window, cx);
-        self.tick(cx);
-        self.keep_ticking(cx);
         id
     }
 
@@ -1324,7 +1382,7 @@ impl Workspace {
     }
 
     fn close_job(&mut self, id: JobId, window: &mut Window, cx: &mut Context<Self>) {
-        let done = self.jobs.iter().any(|j| j.id == id && matches!(j.state, JobState::Done(_)));
+        let done = self.jobs.iter().any(|j| j.id == id && j.is_done());
         if self.debug.as_ref().is_some_and(|d| d.job == Some(id)) {
             self.end_debug(cx);
         }
@@ -1336,9 +1394,8 @@ impl Workspace {
             self.why.remove(&id);
         } else {
             self.sup.stop(id);
-            self.keep_ticking(cx);
         }
-        self.tick(cx);
+        self.follow_jobs(cx);
         if done && self.job == Some(id) {
             match self.jobs.last().map(|j| j.id) {
                 Some(next) => self.show_job(next, window, cx),
@@ -1350,16 +1407,16 @@ impl Workspace {
         }
     }
 
-    fn tick(&mut self, cx: &mut Context<Self>) {
-        self.sup.tick();
+    /// 작업의 상태가 달라질 때마다 화면을 맞춘다. 도는 작업이 있으면 메모리와 시간 때문에 1초마다 온다.
+    fn follow_jobs(&mut self, cx: &mut Context<Self>) {
         self.jobs = self.sup.jobs();
         let job = self.debug.as_ref().and_then(|d| d.job);
-        if job.is_some_and(|id| self.jobs.iter().any(|j| j.id == id && matches!(j.state, JobState::Done(_)))) {
+        if job.is_some_and(|id| self.jobs.iter().any(|j| j.id == id && j.is_done())) {
             self.end_debug(cx);
         }
         self.explain_failures(cx);
         self.finish_git_jobs(cx);
-        let ended = |id: &JobId| self.jobs.iter().any(|j| j.id == *id && matches!(j.state, JobState::Done(_)));
+        let ended = |id: &JobId| self.jobs.iter().any(|j| j.id == *id && j.is_done());
         if let Some(id) = self.again.iter().copied().find(ended) {
             self.again.remove(&id);
             let this = cx.weak_entity();
@@ -1437,7 +1494,10 @@ impl Workspace {
             }
             match &j.state {
                 JobState::Done(End::CouldNotStart(e)) => {
-                    let text = not_started(self.lang, e);
+                    let text = match e {
+                        StartError::Program(p, _) => not_started(self.lang, p),
+                        _ => None,
+                    };
                     self.why.insert(j.id, text.map(|text| Why { text, at: None, jdk: false }));
                 }
                 JobState::Done(End::Failed(_)) => {
@@ -1460,30 +1520,10 @@ impl Workspace {
         }
     }
 
-    /// 작업이 있을 때만 상태를 살핀다. 쉬고 있을 때는 아무 일도 하지 않는다. 부를 때마다 박자를 새로 시작해서,
-    /// 방금 멈춘 작업이 앞서 정해 둔 1초를 기다리지 않게 한다.
-    fn keep_ticking(&mut self, cx: &mut Context<Self>) {
-        self.ticker = Some(cx.spawn(async move |this, cx| {
-            loop {
-                let wait = this.update(cx, |this, cx| {
-                    this.tick(cx);
-                    let ending = this.jobs.iter().any(|j| matches!(j.state, JobState::Ending(_)));
-                    this.sup.is_active().then(|| Duration::from_millis(if ending { 40 } else { 1000 }))
-                });
-                match wait {
-                    Ok(Some(d)) => cx.background_executor().timer(d).await,
-                    _ => break,
-                }
-            }
-        }));
-    }
-
-    fn set_agents(&mut self, n: usize, cx: &mut Context<Self>) {
-        self.settings.max_agents = n.clamp(1, 32);
-        self.settings.save();
-        self.sup.set_limits(limits_of(&self.settings));
-        self.tick(cx);
-        self.keep_ticking(cx);
+    /// 남은 작업을 모두 끝낸다. 화면이 더 읽지 않을 출력을 기다리느라 멈추지 않게 길을 먼저 닫는다.
+    fn end_jobs(&mut self) {
+        self.news.output.close();
+        self.sup.shutdown();
     }
 
     // ── 배치와 설정 ─────────────────────────────────────────
@@ -1519,7 +1559,6 @@ impl Workspace {
         if !self.settings.api_call {
             self.request = None;
         }
-        self.sup.set_limits(limits_of(&self.settings));
         apply_look(self.settings.look, window, cx);
         self.placeholders(window, cx);
         self.rebuild(cx);
@@ -1726,10 +1765,6 @@ fn name_of(p: &std::path::Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
 }
 
-fn limits_of(s: &Settings) -> Limits {
-    Limits { max_agents: s.max_agents, memory_budget: s.memory_budget_mb.map(|m| m * 1024 * 1024) }
-}
-
 fn apply_look(look: Look, window: &mut Window, cx: &mut App) {
     let dark = match look {
         Look::Light => false,
@@ -1822,7 +1857,7 @@ use sheets::Sheet;
 
 #[cfg(test)]
 mod tests {
-    use super::{JobKind, Layout, NavTab, Workspace, bind_keys};
+    use super::{Layout, NavTab, Workspace, bind_keys};
     use gpui_kit::{Entity, Focusable as _, TestAppContext, VisualTestContext};
     use std::path::Path;
 
@@ -1844,7 +1879,7 @@ mod tests {
     fn shortcuts_work_after_the_focused_side_is_hidden(cx: &mut TestAppContext) {
         let (w, cx) = open(cx);
         let layout = |cx: &mut VisualTestContext| w.read_with(cx, |w, _| w.settings.layout);
-        cx.update(|window, cx| w.update(cx, |w, cx| w.start_job("sleep 20".into(), JobKind::Command, window, cx)));
+        cx.update(|window, cx| w.update(cx, |w, cx| w.start_job("sleep 20".into(), window, cx)));
         cx.run_until_parked();
         // 터미널에 포커스가 있는 채로 소스만 보기
         for (key, want) in [("1", Layout::Source), ("2", Layout::Command), ("3", Layout::Split), ("1", Layout::Source)]
@@ -1902,24 +1937,42 @@ mod tests {
         });
     }
 
+    /// 명령과 에이전트는 한 칸에서 시작하고 서로 기다리지 않는다. 정해 둔 메모리를 넘었을 때만 한 번 묻는다.
     #[gpui_kit::test]
-    fn agents_wait_their_turn(cx: &mut TestAppContext) {
+    fn agents_and_commands_start_from_one_place(cx: &mut TestAppContext) {
         let (w, cx) = open(cx);
-        cx.update(|window, cx| {
-            w.update(cx, |w, cx| {
-                for _ in 0..3 {
-                    w.start_job("sleep 20".into(), JobKind::Agent, window, cx);
-                }
-                assert_eq!(w.running(), 1);
-                w.set_agents(2, cx);
-                assert_eq!(w.running(), 2);
-                w.set_agents(0, cx);
-                assert_eq!(w.settings.max_agents, 1);
-                assert_eq!(w.running(), 2, "줄여도 하던 일은 멈추지 않는다");
-                w.sup.shutdown();
-                assert_eq!(w.tab, NavTab::Changes);
-            })
+        let start = |cx: &mut VisualTestContext, command: &str| {
+            cx.update(|window, cx| {
+                w.update(cx, |w, cx| {
+                    w.command.update(cx, |c, cx| c.set_value(command.to_string(), window, cx));
+                    w.run_command(window, cx);
+                })
+            });
+            cx.run_until_parked();
+        };
+        let started = |cx: &mut VisualTestContext| w.read_with(cx, |w, _| w.jobs.len());
+        for c in ["sleep 20", "claude --version", "sleep 21"] {
+            start(cx, c);
+        }
+        assert_eq!(started(cx), 3);
+        let agents = w.read_with(cx, |w, _| w.jobs.iter().map(|j| j.agent).collect::<Vec<_>>());
+        assert_eq!(agents, [false, true, false]);
+        assert_eq!(w.read_with(cx, |w, _| w.settings.command.clone()), "sleep 21");
+
+        w.update(cx, |w, _| {
+            w.settings.memory_budget_mb = Some(1);
+            w.jobs[0].memory = 5 * 1024 * 1024;
         });
+        start(cx, "sleep 22");
+        assert!(cx.has_pending_prompt() && started(cx) == 3, "묻는 동안에는 시작하지 않는다");
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert_eq!(started(cx), 3);
+        start(cx, "sleep 22");
+        cx.simulate_prompt_answer("Start");
+        cx.run_until_parked();
+        assert_eq!(started(cx), 4);
+        w.update(cx, |w, _| w.sup.shutdown());
     }
 
     const SERVICE: &str = "src/main/java/com/shop/order/OrderServiceImpl.java";
@@ -2517,9 +2570,10 @@ mod tests {
             Some(super::Sheet::Commit(s)) => s.files.iter().map(|f| (f.0.clone(), f.2)).collect::<Vec<_>>(),
             _ => vec![],
         };
+        cx.update(|window, cx| w.update(cx, |w, cx| w.open_commit_sheet(window, cx)));
+        cx.run_until_parked();
         cx.update(|window, cx| {
             w.update(cx, |w, cx| {
-                w.open_commit_sheet(window, cx);
                 let Some(super::Sheet::Commit(s)) = &mut w.sheet else { panic!() };
                 s.files[1].2 = false;
                 // 설명이 없으면 커밋하지 않는다.

@@ -208,7 +208,7 @@ impl Workspace {
     pub(super) fn config_job(&self) -> Option<JobId> {
         let name = &self.config()?.name;
         let id = *self.run_jobs.get(name)?;
-        self.jobs.iter().any(|j| j.id == id && !matches!(j.state, JobState::Done(_))).then_some(id)
+        self.jobs.iter().any(|j| j.id == id && !j.is_done()).then_some(id)
     }
 
     pub(super) fn run_selected(&mut self, debug: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -301,8 +301,7 @@ impl Workspace {
         l.about.iter().for_each(|a| intro.push_str(&format!("  {a}\n")));
         let cwd = l.steps.first().map(|s| s.cwd.clone()).unwrap_or_else(|| m.project.root.clone());
         let code_page = output::code_page(out);
-        let spec =
-            JobSpec { title: c.name.clone(), cwd, steps, kind: JobKind::Command, code_page, ..Default::default() };
+        let spec = JobSpec { title: c.name.clone(), cwd, steps, code_page, ..Default::default() };
         let id = self.submit(spec, Some(&intro), window, cx);
         self.run_jobs.insert(c.name.clone(), id);
         self.launched.insert(id, (asked, debug));
@@ -372,11 +371,10 @@ impl Workspace {
         .detach();
     }
 
-    /// 실패한 실행을 같은 방식으로 다시 한다.
     /// 같은 것을 다시 띄운다. 아직 떠 있으면 멈추고, 포트가 풀리도록 다 끝난 다음에 띄운다.
     pub(super) fn run_again(&mut self, id: JobId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(j) = self.jobs.iter().find(|j| j.id == id).cloned() else { return };
-        if !matches!(j.state, JobState::Done(_)) {
+        if !j.is_done() {
             self.again.insert(id);
             if j.state == JobState::Running {
                 self.close_job(id, window, cx);
@@ -387,7 +385,7 @@ impl Workspace {
         self.close_job(id, window, cx);
         match launched {
             Some((c, debug)) => self.run_config(c, debug, window, cx),
-            None => self.start_job(j.command, j.kind, window, cx),
+            None => self.start_job(j.command, window, cx),
         }
     }
 

@@ -24,6 +24,20 @@ pub struct ChangedFile {
     pub status: FileStatus,
 }
 
+thread_local! {
+    static KEEP_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 이 스레드에서 git을 띄우면 개발용 빌드가 바로 알린다. 저장소가 크거나 바이러스 검사가 끼어들면 git 하나가 수백 ms를
+/// 잡아먹으므로, 화면을 그리는 스레드에서 부른다.
+pub fn keep_off_this_thread() {
+    KEEP_OFF.set(true);
+}
+
+fn check_thread() {
+    debug_assert!(!KEEP_OFF.get(), "화면을 그리는 스레드에서 git을 띄웠다");
+}
+
 /// 설치했지만 `PATH`에 없는 때가 있다. 흔한 자리에서 찾는다.
 fn program() -> String {
     static P: OnceLock<String> = OnceLock::new();
@@ -47,6 +61,7 @@ fn program() -> String {
 
 /// 저장소 설정이 다른 프로그램을 실행시키지 않게 막는다.
 fn git(root: &Path) -> Command {
+    check_thread();
     let mut c = Command::new(program());
     c.current_dir(root)
         .args(["-c", "core.fsmonitor=false", "-c", "core.quotepath=false", "-c", "core.pager=cat"])

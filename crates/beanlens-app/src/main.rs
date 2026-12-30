@@ -56,6 +56,7 @@ fn main() {
                 .any(|f| d.join(f).is_file())
         }),
     };
+    beanlens_core::git::keep_off_this_thread();
     application().with_assets(assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
         workspace::bind_keys(cx);

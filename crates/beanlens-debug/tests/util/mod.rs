@@ -7,7 +7,7 @@ use beanlens_core::project::Project;
 use beanlens_core::run::{self, Launch, output};
 use beanlens_core::text::Lang;
 use beanlens_debug::*;
-use beanlens_run::{JobId, JobSpec, JobState, Limits, Supervisor};
+use beanlens_run::{JobId, JobSpec, JobState, Supervisor};
 use std::path::Path;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
@@ -18,7 +18,7 @@ pub struct Session {
     pub rx: Receiver<Event>,
     pub sup: Supervisor,
     pub job: JobId,
-    pub out: Arc<Mutex<String>>,
+    pub out: Out,
     pub limit: Duration,
 }
 
@@ -82,6 +82,20 @@ pub fn breakpoint(root: &Path, id: u64, path: &str, name: &str) -> Breakpoint {
     Breakpoint { id, package, file: path.rsplit('/').next().unwrap().into(), line }
 }
 
+pub type Out = Arc<Mutex<Vec<u8>>>;
+
+/// 작업의 출력을 모으는 실행기
+pub fn supervisor() -> (Supervisor, Out) {
+    let out = Out::default();
+    let o = out.clone();
+    let on = move |e: beanlens_run::Event<'_>| {
+        if let beanlens_run::Event::Output(_, b) = e {
+            o.lock().unwrap().extend_from_slice(b);
+        }
+    };
+    (Supervisor::new(Arc::new(on)), out)
+}
+
 pub fn debug(root: &Path, config: &str, bps: Vec<Breakpoint>, limit: Duration) -> Session {
     let p = Project::open(root).unwrap();
     let configs = run::find(&p, &Index::build(&p), None);
@@ -94,12 +108,7 @@ pub fn debug(root: &Path, config: &str, bps: Vec<Breakpoint>, limit: Duration) -
     let work = root.join(".work");
     let mut l = run::plan(c, &p, Some(port), &work, Lang::Ko).unwrap();
     output::apply(&mut l, UTF_8, &p, &work).unwrap();
-    let out: Arc<Mutex<String>> = Default::default();
-    let o = out.clone();
-    let mut sup = Supervisor::new(
-        Limits::default(),
-        Arc::new(move |_, b| o.lock().unwrap().push_str(&String::from_utf8_lossy(b))),
-    );
+    let (sup, out) = supervisor();
     let job = sup.submit(spec(&l));
     Session { d, rx, sup, job, out, limit }
 }
@@ -110,13 +119,12 @@ impl Session {
     }
 
     pub fn text(&self) -> String {
-        self.out.lock().unwrap().clone()
+        String::from_utf8_lossy(&self.out.lock().unwrap()).into_owned()
     }
 
     pub fn event<T>(&mut self, what: &str, f: impl Fn(&Event) -> Option<T>) -> T {
         let t = Instant::now();
         loop {
-            self.sup.tick();
             if let Ok(e) = self.rx.recv_timeout(Duration::from_millis(100))
                 && let Some(x) = f(&e)
             {
@@ -149,7 +157,6 @@ impl Session {
     pub fn wait_text(&mut self, want: &str) {
         let t = Instant::now();
         while !self.text().contains(want) {
-            self.sup.tick();
             assert!(t.elapsed() < self.limit, "'{want}'가 나오지 않는다 {:?}\n{}", self.state(), self.text());
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -158,7 +165,6 @@ impl Session {
     pub fn wait_done(&mut self) -> JobState {
         let t = Instant::now();
         while !matches!(self.state(), JobState::Done(_)) {
-            self.sup.tick();
             assert!(t.elapsed() < self.limit, "{}", self.text());
             std::thread::sleep(Duration::from_millis(50));
         }

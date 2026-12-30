@@ -9,7 +9,7 @@ use beanlens_core::run::server::{self, Tomcat};
 use beanlens_core::run::{self, Launch, RunConfig, output};
 use beanlens_core::text::Lang;
 use beanlens_debug::*;
-use beanlens_run::{JobId, JobState, Limits, Supervisor};
+use beanlens_run::{JobId, JobState, Supervisor};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -142,9 +142,7 @@ struct App {
 }
 
 fn start(l: &Launch) -> App {
-    let out: Arc<Mutex<Vec<u8>>> = Default::default();
-    let o = out.clone();
-    let mut sup = Supervisor::new(Limits::default(), Arc::new(move |_, b| o.lock().unwrap().extend_from_slice(b)));
+    let (sup, out) = util::supervisor();
     let mut spec = spec(l);
     spec.code_page = output::code_page(UTF_8);
     // Windows에서는 새 프로세스가 레지스트리에 적힌 환경을 받는다. 시험이 정한 것을 쓰게 한다.
@@ -166,7 +164,6 @@ impl App {
     fn wait(&mut self, what: &str) {
         let t = Instant::now();
         while !self.text().contains(what) {
-            self.sup.tick();
             // Windows의 터미널은 단계마다 커서 자리를 물은 다음 답을 기다린다.
             while self.text().matches("\x1b[6n").count() > self.answered {
                 self.sup.write(self.id, b"\x1b[1;1R");
