@@ -2815,7 +2815,7 @@ mod tests {
             w.update(cx, |w, cx| {
                 let Some(super::Sheet::Server(s)) = &w.sheet else { panic!("창이 떠야 한다") };
                 assert_eq!(s.vm.read(cx).value().as_ref(), "\"-Da=b c\"");
-                let (port, path) = (s.port.clone(), s.apps[0].1.clone());
+                let (port, path) = (s.port.clone(), s.apps[0].path.clone());
                 assert_eq!(path.read(cx).value().as_ref(), "/shop");
                 port.update(cx, |p, cx| p.set_value("80a", window, cx));
                 w.save_server(false, window, cx);

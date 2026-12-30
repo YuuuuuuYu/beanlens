@@ -51,6 +51,32 @@ pub struct Session {
     pub _tasks: [Task<()>; 2],
 }
 
+/// 주소의 서버가 요청에 답하는지. 톰캣은 다 뜨기 전에도 접속은 받는다.
+fn answers(url: &str) -> bool {
+    use std::io::{Read as _, Write as _};
+    use std::net::{TcpStream, ToSocketAddrs as _};
+    let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
+    let (at, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let usual = if scheme == "https" { 443 } else { 80 };
+    let at = if at.contains(':') { at.to_string() } else { format!("{at}:{usual}") };
+    let wait = Duration::from_secs(2);
+    let Some(mut s) =
+        at.to_socket_addrs().ok().and_then(|mut a| a.find_map(|a| TcpStream::connect_timeout(&a, wait).ok()))
+    else {
+        return false;
+    };
+    // https는 접속되는 것까지만 본다.
+    if scheme == "https" {
+        return true;
+    }
+    let ask = format!("GET /{path} HTTP/1.1\r\nHost: {at}\r\nConnection: close\r\n\r\n");
+    let mut first = [0; 5];
+    s.set_read_timeout(Some(wait)).is_ok()
+        && s.write_all(ask.as_bytes()).is_ok()
+        && s.read_exact(&mut first).is_ok()
+        && first == *b"HTTP/"
+}
+
 /// 계획의 것을 실행기의 것으로
 fn fill_of(f: &run::Fill) -> beanlens_run::Fill {
     use beanlens_run::Part;
@@ -306,6 +332,9 @@ impl Workspace {
         let code_page = output::code_page(out);
         let spec = JobSpec { title: c.name.clone(), cwd, steps, code_page, ..Default::default() };
         let id = self.submit(spec, Some(&intro), window, cx);
+        if let Some(url) = l.browse.clone() {
+            self.open_when_up(id, url, cx);
+        }
         self.run_jobs.insert(c.name.clone(), id);
         self.launched.insert(id, (asked, debug));
         let unsaved = self.unsaved();
@@ -316,6 +345,30 @@ impl Workspace {
         if let Some((d, rx)) = prepared {
             self.begin(d, rx, Some(id), c.name.clone(), window, cx);
         }
+    }
+
+    /// 서버가 답하면 브라우저를 연다. 띄우자마자 답하는 주소는 다른 서버의 것이라 열지 않는다.
+    fn open_when_up(&mut self, id: JobId, url: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let mut first = true;
+            loop {
+                let asked = url.clone();
+                let answered = cx.background_executor().spawn(async move { answers(&asked) }).await;
+                if answered {
+                    if !first {
+                        let _ = this.update(cx, |_, cx| cx.open_url(&url));
+                    }
+                    return;
+                }
+                first = false;
+                cx.background_executor().timer(Duration::from_millis(700)).await;
+                let alive = this.update(cx, |t, _| t.jobs.iter().any(|j| j.id == id && !j.is_done()));
+                if !alive.unwrap_or(false) {
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 
     /// 이 프로젝트에 직접 고른 JDK
@@ -732,5 +785,29 @@ mod tests {
         let (old, new) = ("a();\nb();\nc();\n", "// 1\n// 2\na();\nB();\nc();\n");
         assert_eq!([1, 2, 3].map(|l| map_line(old, new, l)), [Some(3), None, Some(5)]);
         assert!(same_text("a\r\nb\r\n", "a\nb\n") && !same_text("a", "b"));
+    }
+}
+
+#[cfg(test)]
+mod browser_tests {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    #[test]
+    fn the_browser_waits_for_an_http_answer_not_just_a_connection() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/shop/", server.local_addr().unwrap());
+        let serve = std::thread::spawn(move || {
+            // 처음 것은 답 없이 끊는다. 다 뜨기 전의 톰캣처럼.
+            drop(server.accept().unwrap());
+            let mut s = server.accept().unwrap().0;
+            let mut asked = [0; 14];
+            s.read_exact(&mut asked).unwrap();
+            s.write_all(b"HTTP/1.1 404 Not Found\r\n\r\n").unwrap();
+            asked
+        });
+        assert!(!super::answers(&url));
+        assert!(super::answers(&url));
+        assert_eq!(&serve.join().unwrap(), b"GET /shop/ HTT");
     }
 }

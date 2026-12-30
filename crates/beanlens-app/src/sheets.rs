@@ -13,7 +13,7 @@ pub enum Sheet {
     Import(ImportSheet),
     Commit(vcs::CommitSheet),
     Branch(vcs::BranchSheet),
-    Server(ServerSheet),
+    Server(Box<ServerSheet>),
 }
 
 /// 톰캣 설정
@@ -26,14 +26,29 @@ pub struct ServerSheet {
     /// 사용자가 이 폴더를 골랐다. 아니면 저절로 정해진 것이다
     pub picked: bool,
     pub port: Entity<InputState>,
-    /// 애플리케이션의 이름과 주소
-    pub apps: Vec<(String, Entity<InputState>)>,
+    pub jdks: Vec<Jdk>,
+    /// 직접 고른 JRE. 없으면 IDE나 프로젝트의 것
+    pub jre: Option<PathBuf>,
+    pub jmx: Entity<InputState>,
     pub vm: Entity<InputState>,
-    /// 바꾸기 전의 값: 포트, 주소들, VM 옵션
-    pub written: (Option<u16>, Vec<String>, String),
+    pub env: Entity<InputState>,
+    pub apps: Vec<SheetApp>,
+    pub build: bool,
+    pub tasks: Entity<InputState>,
+    pub browse: bool,
+    pub url: Entity<InputState>,
+    /// IDE에 적힌 그대로의 값. 이것과 다른 것만 저장한다
+    pub written: server::Server,
     /// 저장하면 이어서 실행할지. 참이면 디버그
     pub then: Option<bool>,
     pub error: Option<String>,
+}
+
+pub struct SheetApp {
+    pub name: String,
+    pub path: Entity<InputState>,
+    /// war 파일로 올릴지. 만들어진 파일을 그대로 올리는 것은 고를 것이 없다
+    pub packed: Option<bool>,
 }
 
 /// 가져올 수 있는 것들
@@ -193,42 +208,80 @@ impl Workspace {
         let Some(m) = self.model.clone() else { return };
         let Some(c) = m.configs.configs.iter().find(|c| c.name == name).cloned() else { return };
         let saved = self.saved_server(&name).cloned();
+        let root = self.root.clone();
         let job = cx.background_executor().spawn(async move {
             let found = server::installed(&m.project.root);
+            let jdks = jdk::Machine::read(root.as_deref()).installed;
             let mut now = c.clone();
             server::resolve(&mut now, &m.project, saved.as_ref(), &found);
-            (c, now, found, saved)
+            (c, now, found, jdks, saved)
         });
         cx.spawn_in(window, async move |this, cx| {
-            let (c, now, found, saved) = job.await;
+            let (c, now, found, jdks, saved) = job.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                let ide_env: Vec<&str> = c.env.iter().map(|(k, _)| k.as_str()).collect();
                 let (RunKind::Server(old), RunKind::Server(now)) = (&c.kind, &now.kind) else { return };
                 let l = this.lang;
+                let saved = saved.unwrap_or_default();
                 let input = |v: String, hint: &str, window: &mut Window, cx: &mut Context<Self>| {
                     let hint = hint.to_string();
                     cx.new(|cx| InputState::new(window, cx).placeholder(hint).default_value(v))
                 };
-                let port = now.port.map(|p| p.to_string()).unwrap_or_default();
-                let as_written = l.pick("server.xml", "server.xml");
-                let port = input(port, as_written, window, cx);
+                let number = |n: Option<u16>| n.map(|p| p.to_string()).unwrap_or_default();
+                let port = input(number(now.port), l.pick("server.xml에 적힌 대로", "As in server.xml"), window, cx);
+                let jmx = input(number(now.jmx), l.pick("끔", "Off"), window, cx);
                 let shown = |p: &str| if p.is_empty() { "/".to_string() } else { p.to_string() };
-                let apps = now.apps.iter().map(|a| (a.name.clone(), input(shown(&a.path), "/", window, cx))).collect();
+                let apps = now
+                    .apps
+                    .iter()
+                    .map(|a| SheetApp {
+                        name: a.name.clone(),
+                        path: input(shown(&a.path), "/", window, cx),
+                        packed: a.ready.is_none().then_some(a.packed),
+                    })
+                    .collect();
                 let vm = input(server::join_args(&now.vm), "-Xmx1g -Dspring.profiles.active=local", window, cx);
-                let written = (old.port, old.apps.iter().map(|a| a.path.clone()).collect(), server::join_args(&old.vm));
+                let env_hint = if ide_env.is_empty() {
+                    "SPRING_PROFILES_ACTIVE=local;DB_HOST=localhost".to_string()
+                } else {
+                    // IDE에 적힌 값은 비밀일 수 있어 이름만 보여준다.
+                    format!("{}: {}", l.pick("IDE의 것에 더합니다", "Added to the IDE's"), ide_env.join(", "))
+                };
+                let env = input(saved.env.clone().unwrap_or_default(), &env_hint, window, cx);
+                let tasks = input(
+                    server::join_args(&now.tasks),
+                    l.pick("추가로 할 Gradle 작업이나 Maven 골", "Extra Gradle tasks or Maven goals"),
+                    window,
+                    cx,
+                );
+                let url = input(
+                    now.url.clone().unwrap_or_default(),
+                    l.pick("비우면 첫 애플리케이션의 주소", "Empty: the first application's address"),
+                    window,
+                    cx,
+                );
                 let home = now.home.as_ref().and_then(|h| Tomcat::at(h));
-                let picked = saved.as_ref().is_some_and(|s| s.home.is_some() && s.home == now.home);
-                this.sheet = Some(Sheet::Server(ServerSheet {
+                let picked = saved.home.is_some() && saved.home == now.home;
+                this.sheet = Some(Sheet::Server(Box::new(ServerSheet {
                     name,
                     found,
                     home,
                     picked,
                     port,
-                    apps,
+                    jdks,
+                    jre: saved.java_home.clone(),
+                    jmx,
                     vm,
-                    written,
+                    env,
+                    apps,
+                    build: !now.skip_build,
+                    tasks,
+                    browse: now.browse,
+                    url,
+                    written: old.clone(),
                     then,
                     error: None,
-                }));
+                })));
                 cx.notify();
             });
         })
@@ -277,32 +330,43 @@ impl Workspace {
         let l = self.lang;
         let Some(root) = self.root.clone() else { return };
         let Some(Sheet::Server(s)) = &mut self.sheet else { return };
-        let port = s.port.read(cx).value().trim().to_string();
-        let port = match port.parse::<u16>() {
-            Ok(p) if p > 0 => Some(p),
-            _ if port.is_empty() => None,
-            _ => {
-                s.error =
-                    Some(l.pick("포트는 1부터 65535까지의 숫자입니다", "The port is a number from 1 to 65535").into());
-                return cx.notify();
-            }
+        let read = |i: &Entity<InputState>| i.read(cx).value().trim().to_string();
+        let number = |text: String| match text.parse::<u16>() {
+            Ok(p) if p > 0 => Ok(Some(p)),
+            _ if text.is_empty() => Ok(None),
+            _ => Err(()),
+        };
+        let (Ok(port), Ok(jmx)) = (number(read(&s.port)), number(read(&s.jmx))) else {
+            s.error = Some(l.pick("포트는 1부터 65535까지의 숫자입니다", "A port is a number from 1 to 65535").into());
+            return cx.notify();
         };
         if run && s.home.is_none() {
             s.error = Some(l.pick("톰캣 폴더를 먼저 고르세요", "Pick a Tomcat folder first").into());
             return cx.notify();
         }
-        let vm = s.vm.read(cx).value().trim().to_string();
-        let (old_port, old_paths, old_vm) = &s.written;
-        let paths = s.apps.iter().zip(old_paths).filter_map(|((n, i), old)| {
-            let p = server::context(i.read(cx).value().as_ref());
-            (p != *old).then(|| (n.clone(), p))
+        let old = &s.written;
+        let paths = s.apps.iter().zip(&old.apps).filter_map(|(a, o)| {
+            let p = server::context(&read(&a.path));
+            (p != o.path).then(|| (a.name.clone(), p))
         });
+        let packed = s.apps.iter().zip(&old.apps).filter_map(|(a, o)| {
+            let p = a.packed?;
+            (p != o.packed).then(|| (a.name.clone(), p))
+        });
+        let (vm, url, tasks, env) = (read(&s.vm), read(&s.url), read(&s.tasks), read(&s.env));
         let saved = Saved {
             home: s.home.as_ref().filter(|_| s.picked).map(|t| t.home.clone()),
-            port: port.filter(|p| Some(*p) != *old_port),
+            port: port.filter(|p| Some(*p) != old.port),
             paths: paths.collect(),
-            packed: Default::default(),
-            vm: (vm != *old_vm).then_some(vm),
+            packed: packed.collect(),
+            vm: (vm != server::join_args(&old.vm)).then_some(vm),
+            java_home: s.jre.clone(),
+            jmx: (jmx != old.jmx).then_some(jmx.unwrap_or(0)),
+            browse: (s.browse != old.browse).then_some(s.browse),
+            url: (url != old.url.clone().unwrap_or_default()).then_some(url),
+            build: (s.build == old.skip_build).then_some(s.build),
+            tasks: (tasks != server::join_args(&old.tasks)).then_some(tasks),
+            env: Some(env).filter(|e| !e.is_empty()),
         };
         let (name, then) = (s.name.clone(), s.then);
         let all = self.settings.servers.entry(root).or_default();
@@ -325,17 +389,30 @@ impl Workspace {
         }
     }
 
+    /// 고치고 있는 톰캣 설정
+    fn server_sheet(&mut self, f: impl FnOnce(&mut ServerSheet), cx: &mut Context<Self>) {
+        if let Some(Sheet::Server(s)) = &mut self.sheet {
+            f(s);
+        }
+        cx.notify();
+    }
+
     fn server_body(&self, s: &ServerSheet, cx: &mut Context<Self>) -> AnyElement {
         let l = self.lang;
+        let muted = cx.theme().muted_foreground;
+        let part = |name: &str| {
+            div().px_5().pt_3().pb_1().text_size(px(11.5)).font_semibold().text_color(muted).child(name.to_string())
+        };
         let row = |name: String, body: AnyElement| {
             h_flex()
                 .px_5()
-                .py_1p5()
+                .py_1()
                 .gap_3()
                 .items_center()
                 .child(div().w(px(110.)).flex_none().font_semibold().child(name))
                 .child(div().flex_1().min_w_0().child(body))
         };
+        let text = |name: &str, i: &Entity<InputState>| row(name.to_string(), Input::new(i).small().into_any_element());
         let view = cx.entity();
         let found = s.found.clone();
         let at = s.home.clone();
@@ -367,11 +444,73 @@ impl Workspace {
                     )
                 },
             );
+        let auto = l.pick("IDE나 프로젝트의 JDK", "The IDE's or project's JDK");
+        let jre = match &s.jre {
+            Some(h) => match s.jdks.iter().find(|j| j.home == *h) {
+                Some(j) => format!("JDK {}   {}", j.version, h.display()),
+                None => h.display().to_string(),
+            },
+            None => auto.to_string(),
+        };
+        let (view, jdks, chosen) = (cx.entity(), s.jdks.clone(), s.jre.clone());
+        let jre = Button::new("pick-jre").outline().small().max_w_full().label(jre).dropdown_caret(true).dropdown_menu(
+            move |menu, _, _| {
+                let pick = |home: Option<PathBuf>| {
+                    let view = view.clone();
+                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        view.update(cx, |w, cx| w.server_sheet(|s| s.jre = home.clone(), cx))
+                    }
+                };
+                let mut menu = menu.max_h(px(360.)).scrollable(true);
+                menu = menu.item(PopupMenuItem::new(auto).checked(chosen.is_none()).on_click(pick(None))).separator();
+                for j in jdks.iter().rev() {
+                    let name = format!("JDK {}   {}", j.version, j.home.display());
+                    let on = chosen.as_ref() == Some(&j.home);
+                    menu = menu.item(PopupMenuItem::new(name).checked(on).on_click(pick(Some(j.home.clone()))));
+                }
+                menu
+            },
+        );
         let one = s.apps.len() == 1;
-        let apps = s.apps.iter().map(|(n, i)| {
-            let name = if one { l.pick("컨텍스트 경로", "Context path").to_string() } else { n.clone() };
-            row(name, Input::new(i).small().into_any_element())
-        });
+        let mut apps = vec![];
+        for (i, a) in s.apps.iter().enumerate() {
+            if !one {
+                apps.push(div().px_5().pt_1().font_semibold().child(a.name.clone()));
+            }
+            apps.push(text(l.pick("컨텍스트 경로", "Context path"), &a.path));
+            if let Some(packed) = a.packed {
+                let kinds = TabBar::new(("artifact", i))
+                    .segmented()
+                    .small()
+                    .selected_index(usize::from(packed))
+                    .child(Tab::new().label(l.pick("펼친 채 (war exploded)", "Exploded (war exploded)")))
+                    .child(Tab::new().label(l.pick("war 파일", "war file")))
+                    .on_click(cx.listener(move |t, at: &usize, _, cx| {
+                        let packed = *at == 1;
+                        t.server_sheet(|s| s.apps[i].packed = Some(packed), cx)
+                    }));
+                apps.push(row(l.pick("아티팩트", "Artifact").into(), h_flex().child(kinds).into_any_element()));
+            }
+        }
+        let checked =
+            |id: &'static str, name: &str, on: bool, set: fn(&mut ServerSheet, bool), cx: &mut Context<Self>| {
+                Checkbox::new(id)
+                    .checked(on)
+                    .label(name.to_string())
+                    .on_click(cx.listener(move |t, on: &bool, _, cx| t.server_sheet(|s| set(s, *on), cx)))
+            };
+        let build = checked("server-build", l.pick("빌드", "Build"), s.build, |s, on| s.build = on, cx);
+        let browse =
+            checked("server-browse", l.pick("브라우저 열기", "Open browser"), s.browse, |s, on| s.browse = on, cx);
+        let with_box = |b: Checkbox, i: &Entity<InputState>| {
+            h_flex()
+                .px_5()
+                .py_1()
+                .gap_3()
+                .items_center()
+                .child(div().w(px(110.)).flex_none().child(b))
+                .child(div().flex_1().min_w_0().child(Input::new(i).small()))
+        };
         v_flex()
             .child(self.sheet_head(
                 "server",
@@ -382,16 +521,28 @@ impl Workspace {
             ))
             .child(
                 v_flex()
+                    .id("server-rows")
+                    .max_h(px(520.))
+                    .overflow_y_scroll()
                     .pb_3()
+                    .child(part(l.pick("서버", "Server")))
                     .child(row(l.pick("톰캣", "Tomcat").into(), pick.into_any_element()))
-                    .child(row(l.pick("HTTP 포트", "HTTP port").into(), Input::new(&s.port).small().into_any_element()))
+                    .child(row("JRE".into(), jre.into_any_element()))
+                    .child(text(l.pick("HTTP 포트", "HTTP port"), &s.port))
+                    .child(text(l.pick("JMX 포트", "JMX port"), &s.jmx))
+                    .child(text(l.pick("VM 옵션", "VM options"), &s.vm))
+                    .child(text(l.pick("환경 변수", "Environment"), &s.env))
+                    .child(part(l.pick("배포", "Deployment")))
                     .children(apps)
-                    .child(row(l.pick("VM 옵션", "VM options").into(), Input::new(&s.vm).small().into_any_element()))
-                    .children(
-                        s.error
-                            .clone()
-                            .map(|e| div().px_5().pt_1().text_size(px(12.5)).text_color(Tone::Red.color(cx)).child(e)),
-                    ),
+                    .child(part(l.pick("실행 전", "Before launch")))
+                    .child(with_box(build, &s.tasks))
+                    .child(part(l.pick("실행 후", "After launch")))
+                    .child(with_box(browse, &s.url)),
+            )
+            .children(
+                s.error
+                    .clone()
+                    .map(|e| div().px_5().py_1().text_size(px(12.5)).text_color(Tone::Red.color(cx)).child(e)),
             )
             .child(
                 self.sheet_foot(cx)

@@ -160,6 +160,7 @@ mod tests {
                 step(Tool::None, &["java", "-Dfile.encoding=MS949", "com.shop.App"]),
             ],
             about: vec![],
+            browse: None,
         };
         apply(&mut l, UTF_8, &Project::default(), d.path()).unwrap();
         let env = |i: usize, k: &str| {

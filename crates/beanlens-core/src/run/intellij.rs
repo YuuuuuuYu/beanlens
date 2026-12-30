@@ -175,10 +175,12 @@ fn dotenv(t: &str) -> Vec<(String, String)> {
 }
 
 /// 실행하기 전에 하라고 적어 둔 일 가운데 옮기지 못하는 것. 빌드는 늘 하므로 뺀다.
-fn before(c: &El, notes: &mut Vec<RunNote>) {
+fn before(c: &El, server: bool, notes: &mut Vec<RunNote>) {
     for o in c.all("method").flat_map(|m| m.all("option")).filter(|o| o.attr("enabled") == Some("true")) {
         let n = o.attr("name").unwrap_or("");
-        if !matches!(n, "Make" | "MakeProject" | "BuildArtifacts" | "") {
+        // 톰캣 구성에서는 Gradle 작업과 Maven 골을 빌드 전에 한다.
+        let ours = server && matches!(n, "Gradle.BeforeRunTask" | "Maven.BeforeRunTask");
+        if !ours && !matches!(n, "Make" | "MakeProject" | "BuildArtifacts" | "") {
             let what = ["tasks", "goal", "run_configuration_name", "actionId"].iter().find_map(|k| o.attr(k));
             notes.push(RunNote::BeforeLaunch(what.unwrap_or(n).trim().to_string()));
         }
@@ -199,7 +201,8 @@ fn config(c: &El, root: &Path, macros: &BTreeMap<String, String>) -> Option<RunC
         env.retain(|(n, _)| n != k);
         env.push((k.to_string(), v.value(e.attr("value").unwrap_or(""))));
     }
-    before(c, &mut v.notes);
+    let server = ty.ends_with(".TomcatRunConfigurationFactory") || ty == "com.poratu.idea.plugins.tomcat";
+    before(c, server, &mut v.notes);
     let mut cwd = c.option("WORKING_DIRECTORY").and_then(|d| v.folder(d));
     let kind = match ty {
         "SpringBootApplicationConfigurationType"
@@ -358,6 +361,9 @@ fn tomcat(c: &El, v: &mut Vars, env: &mut Vec<(String, String)>) -> server::Serv
             v.notes.push(RunNote::NamedJdk(j.to_string()));
         }
     }
+    s.browse = c.option("OPEN_IN_BROWSER") == Some("true");
+    s.url = c.option("OPEN_IN_BROWSER_URL").map(|u| v.expand(u.trim())).filter(|u| !u.is_empty());
+    s.tasks = before_tasks(c, v);
     // 시작 방식은 실행, 디버그, 커버리지마다 따로 적힌다.
     if let Some(w) = c.all("ConfigurationWrapper").find(|w| w.attr("RunnerId") == Some("Run")) {
         for (k, x) in v.values(wrapper_env(w)) {
@@ -369,6 +375,18 @@ fn tomcat(c: &El, v: &mut Vars, env: &mut Vec<(String, String)>) -> server::Serv
         }
     }
     s
+}
+
+/// 실행 전에 하도록 적은 Gradle 작업과 Maven 골
+fn before_tasks(c: &El, v: &mut Vars) -> Vec<String> {
+    let on = c.all("method").flat_map(|m| m.all("option")).filter(|o| o.attr("enabled") == Some("true"));
+    on.filter_map(|o| match o.attr("name")? {
+        "Gradle.BeforeRunTask" => o.attr("tasks"),
+        "Maven.BeforeRunTask" => o.attr("goal"),
+        _ => None,
+    })
+    .flat_map(|t| v.args(Some(t)))
+    .collect()
 }
 
 /// 시작 탭에 적은 환경 변수. 버전마다 적는 모양이 달라 이름과 값이 짝지어 있으면 받아들인다.
@@ -396,6 +414,7 @@ fn smart_tomcat(c: &El, v: &mut Vars, env: &mut Vec<(String, String)>) -> server
         named: info.and_then(|i| i.option("name")).map(str::to_string),
         home: info.and_then(|i| i.option("path")).and_then(|p| v.folder(p)),
         vm: v.args(c.option("vmOptions")),
+        tasks: before_tasks(c, v),
         port: number("port"),
         apps: vec![server::App {
             name: c.all("module").find_map(|m| m.attr("name")).unwrap_or("").to_string(),

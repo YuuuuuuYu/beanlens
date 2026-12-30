@@ -63,6 +63,8 @@ pub struct Launch {
     pub steps: Vec<Step>,
     /// 사용자에게 보여줄 설명. 비밀 값은 가려져 있다
     pub about: Vec<String>,
+    /// 서버가 뜨면 브라우저로 열 주소
+    pub browse: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,6 +175,7 @@ fn workdir(asked: Option<PathBuf>, instead: &Path, l: Lang, about: &mut Vec<Stri
 /// `debug`가 있으면 그 포트로 접속해 오게 한다. `work`는 스크립트와 중간 파일을 둘 폴더.
 pub fn plan(c: &RunConfig, p: &Project, debug: Option<u16>, work: &Path, l: Lang) -> Result<Launch, PlanError> {
     let mut about = vec![];
+    let mut browse = None;
     let c = &filled(c, p);
     let steps = match &c.kind {
         RunKind::Main(m) => main_class(c, m, p, debug, work, l, &mut about)?,
@@ -199,7 +202,11 @@ pub fn plan(c: &RunConfig, p: &Project, debug: Option<u16>, work: &Path, l: Lang
             }
             vec![Step { argv, cwd: dir, env: c.env.clone(), tool: Tool::Maven, ..Default::default() }]
         }
-        RunKind::Server(s) => web(c, s, p, debug, work, l, &mut about)?,
+        RunKind::Server(s) => {
+            let (steps, open) = web(c, s, p, debug, work, l, &mut about)?;
+            browse = open;
+            steps
+        }
         RunKind::Test { select, vm } => tests(c, select, vm, p, debug, work)?,
         RunKind::Attach { .. } => return Err(PlanError::IsAttach),
         RunKind::Unsupported(n) => return Err(PlanError::Unsupported(n.clone())),
@@ -209,7 +216,7 @@ pub fn plan(c: &RunConfig, p: &Project, debug: Option<u16>, work: &Path, l: Lang
         about.push(format!("{}: {}", l.pick("환경 변수", "environment"), names.join(", ")));
     }
     about.extend(c.notes.iter().map(|n| note(l, n)));
-    Ok(Launch { steps, about })
+    Ok(Launch { steps, about, browse })
 }
 
 /// 모듈의 폴더로 적힌 자리를 채운다. 어느 칸에 적혀 있어도 풀리게 한다.
@@ -560,7 +567,7 @@ fn web(
     work: &Path,
     l: Lang,
     about: &mut Vec<String>,
-) -> Result<Vec<Step>, PlanError> {
+) -> Result<(Vec<Step>, Option<String>), PlanError> {
     let io = |e: std::io::Error| PlanError::Io(e.to_string());
     let tomcat = s.home.as_deref().and_then(Tomcat::at).ok_or_else(|| PlanError::NoServer(s.named.clone()))?;
     let path = |p: &Path| p.to_string_lossy().into_owned();
@@ -601,7 +608,11 @@ fn web(
     let descriptors = conf.join(&done.engine).join(&done.host);
 
     let mut steps: Vec<Step> = vec![];
+    if !s.tasks.is_empty() {
+        steps.push(before_launch(c, s, p)?);
+    }
     let mut fill = vec![];
+    let mut reused = false;
     // 뿌리 폴더마다 한 번에 빌드한다.
     let mut maven: Vec<MavenBuild> = vec![];
     for (i, a) in s.apps.iter().enumerate() {
@@ -650,52 +661,75 @@ fn web(
                 own: b.root.clone(),
                 copies: copies.clone(),
             };
+            // 앞서 만든 것이 모두 있을 때만 빌드를 건너뛴다.
+            let keep = s.skip_build;
             if b.gradle {
-                let mut argv = b.program();
-                own_daemon(&mut argv, &[]);
-                let task = if open || a.packed { "beanlensLayout" } else { "beanlensWar" };
-                argv.extend(["--console=plain".into(), "--init-script".into(), script(work)?, task.into()]);
+                let kind = if a.packed { "-war" } else { "" };
+                let name = a.module.as_deref().unwrap_or("").replace(['/', '\\'], ".");
+                let list = base.join("apps").join(format!("app-{name}{kind}.txt"));
+                let out = base.join("apps").join(i.to_string());
+                let there = if open || a.packed { list.is_file() } else { out.join("WEB-INF").is_dir() };
                 let mut env = c.env.clone();
                 env.push(("BEANLENS_MODULE".into(), path(&b.module)));
-                let list = base.join("apps").join(format!("{i}.txt"));
-                let _ = std::fs::remove_file(&list);
                 let doc = if open {
                     env.push(("BEANLENS_LAYOUT".into(), path(&list)));
                     mounts = format!("@beanlens-res-{i}@");
-                    parts.push(mounted(list, vec![]));
+                    parts.push(mounted(list.clone(), vec![]));
                     webapp()?
                 } else if a.packed {
                     env.push(("BEANLENS_LAYOUT".into(), path(&list)));
                     env.push(("BEANLENS_PACKED".into(), "1".into()));
-                    parts.push(Part::Named { token: token.clone(), list });
+                    parts.push(Part::Named { token: token.clone(), list: list.clone() });
                     token
                 } else {
-                    let out = base.join("apps").join(i.to_string());
                     env.push(("BEANLENS_WAR".into(), path(&out)));
                     path(&out)
                 };
-                steps.push(Step { argv, cwd: b.root.clone(), env, tool: Tool::Gradle, ..Default::default() });
+                if keep && there {
+                    reused = true;
+                } else {
+                    let _ = std::fs::remove_file(&list);
+                    let mut argv = b.program();
+                    own_daemon(&mut argv, &[]);
+                    let task = if open || a.packed { "beanlensLayout" } else { "beanlensWar" };
+                    argv.extend(["--console=plain".into(), "--init-script".into(), script(work)?, task.into()]);
+                    steps.push(Step { argv, cwd: b.root.clone(), env, tool: Tool::Gradle, ..Default::default() });
+                }
                 doc
             } else {
                 let target = b.module.join("target");
-                let at = maven.iter().position(|m| m.build.root == b.root).unwrap_or_else(|| {
-                    maven.push(MavenBuild::new(&b));
-                    maven.len() - 1
-                });
-                maven[at].modules.push(b.module.clone());
-                if open {
-                    let pom = std::fs::read_to_string(b.module.join("pom.xml")).unwrap_or_default();
-                    maven[at].list = true;
-                    maven[at].optional.extend(server::maven_optional(&pom));
+                let classes = target.join("classes");
+                let there = if open {
+                    target.join(LIST).is_file() && classes.is_dir()
+                } else {
+                    !super::files_in(&target, ".war").is_empty()
+                };
+                let doc = if open {
                     mounts = format!("@beanlens-res-{i}@");
-                    parts.push(mounted(target.join(LIST), vec![target.join("classes")]));
+                    parts.push(mounted(target.join(LIST), vec![classes]));
                     webapp()?
                 } else {
                     // 만들어지는 파일의 이름은 pom을 다 풀어야 알 수 있다. 빌드한 뒤에 찾는다.
-                    maven[at].package = true;
                     parts.push(Part::Built { token: token.clone(), target, folder: !a.packed });
                     token
+                };
+                if keep && there {
+                    reused = true;
+                } else {
+                    let at = maven.iter().position(|m| m.build.root == b.root).unwrap_or_else(|| {
+                        maven.push(MavenBuild::new(&b));
+                        maven.len() - 1
+                    });
+                    maven[at].modules.push(b.module.clone());
+                    if open {
+                        let pom = std::fs::read_to_string(b.module.join("pom.xml")).unwrap_or_default();
+                        maven[at].list = true;
+                        maven[at].optional.extend(server::maven_optional(&pom));
+                    } else {
+                        maven[at].package = true;
+                    }
                 }
+                doc
             }
         };
         let text = server::context_xml(server::own_context(a, module.as_deref()).as_deref(), &doc, &mounts);
@@ -704,14 +738,27 @@ fn web(
         fill.push(Fill { from, to: descriptors.join(server::descriptor(&a.path)), parts });
     }
     steps.extend(maven.into_iter().map(|m| m.step(&c.env)));
+    if reused {
+        about.push(
+            l.pick("빌드하지 않고 앞서 만든 것을 올립니다", "Not building, deploying what was built before").into(),
+        );
+    }
 
     about.push(format!("{}  {}", tomcat.label(), tomcat.home.display()));
     if let Some(d) = &s.conf {
         about.push(format!("{}: {}", l.pick("톰캣 설정", "Tomcat configuration"), d.display()));
     }
+    let mut browse = None;
     if let Some(port) = done.port {
         let all: Vec<_> = s.apps.iter().map(|a| format!("http://localhost:{port}{}/", a.path)).collect();
         about.push(format!("{}: {}", l.pick("주소", "address"), all.join("  ")));
+        browse = all.first().cloned();
+    }
+    let browse = s.url.clone().or(browse).filter(|_| s.browse);
+    let mut vm = s.vm.clone();
+    if let Some(port) = s.jmx {
+        vm.extend(jmx(port));
+        about.push(format!("JMX: localhost:{port}"));
     }
     if !s.vm.is_empty() {
         let shown: Vec<_> = s.vm.iter().map(|a| mask(a)).collect();
@@ -758,7 +805,7 @@ fn web(
     let mut classpath = vec![];
     let argv = if script.is_file() {
         // 설치 폴더의 `setenv`까지 그대로 적용되도록 톰캣의 스크립트로 띄운다.
-        let opts: Vec<String> = value(&c.env, "JAVA_OPTS").into_iter().chain([options(&s.vm)]).collect();
+        let opts: Vec<String> = value(&c.env, "JAVA_OPTS").into_iter().chain([options(&vm)]).collect();
         env.push(("JAVA_OPTS".into(), opts.join(" ").trim().to_string()));
         let mut argv = if cfg!(windows) || executable(&script) { vec![] } else { vec!["sh".to_string()] };
         argv.push(path(&script));
@@ -785,7 +832,7 @@ fn web(
             argv.push(format!("-Djava.util.logging.config.file={}", logging.display()));
             argv.push("-Djava.util.logging.manager=org.apache.juli.ClassLoaderLogManager".into());
         }
-        argv.extend(s.vm.iter().cloned());
+        argv.extend(vm);
         argv.push(format!("-Dcatalina.home={}", tomcat.home.display()));
         argv.push(format!("-Dcatalina.base={}", base.display()));
         argv.push(format!("-Djava.io.tmpdir={}", base.join("temp").display()));
@@ -803,7 +850,33 @@ fn web(
         fill,
         ..Default::default()
     });
-    Ok(steps)
+    Ok((steps, browse))
+}
+
+/// JMX를 이 컴퓨터에서만 붙을 수 있게 연다. 비밀번호가 없으므로 밖에 열면 안 된다.
+fn jmx(port: u16) -> [String; 7] {
+    [
+        "-Dcom.sun.management.jmxremote".to_string(),
+        format!("-Dcom.sun.management.jmxremote.port={port}"),
+        format!("-Dcom.sun.management.jmxremote.rmi.port={port}"),
+        "-Dcom.sun.management.jmxremote.host=127.0.0.1".to_string(),
+        "-Djava.rmi.server.hostname=127.0.0.1".to_string(),
+        "-Dcom.sun.management.jmxremote.authenticate=false".to_string(),
+        "-Dcom.sun.management.jmxremote.ssl=false".to_string(),
+    ]
+}
+
+/// 빌드하기 전에 하라고 적은 작업
+fn before_launch(c: &RunConfig, s: &Server, p: &Project) -> Result<Step, PlanError> {
+    let module = s.apps.iter().find_map(|a| a.module.as_ref());
+    let b = module.and_then(|m| server::build_of(p, m)).or_else(|| Build::of(&p.root)).ok_or(PlanError::NoBuildFile)?;
+    let mut argv = b.program();
+    if b.gradle {
+        own_daemon(&mut argv, &s.tasks);
+    }
+    argv.extend(s.tasks.iter().cloned());
+    let tool = if b.gradle { Tool::Gradle } else { Tool::Maven };
+    Ok(Step { argv, cwd: b.root, env: c.env.clone(), tool, ..Default::default() })
 }
 
 fn system_java() -> String {

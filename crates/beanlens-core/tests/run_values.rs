@@ -264,6 +264,49 @@ fn an_intellij_tomcat_is_found_by_its_registered_name() {
 }
 
 #[test]
+fn server_options_come_from_the_ide_and_can_be_changed() {
+    let d = tempfile::tempdir().unwrap();
+    let configs = r##"<configuration name="local" type="#com.intellij.j2ee.web.tomcat.TomcatRunConfigurationFactory" factoryName="Local">
+<option name="OPEN_IN_BROWSER" value="true" /><option name="OPEN_IN_BROWSER_URL" value="http://localhost:8080/shop/home" />
+<deployment><artifact name="web:war exploded"><settings><option name="CONTEXT_PATH" value="/shop" /></settings></artifact></deployment>
+<method v="2"><option name="Make" enabled="true" /><option name="Maven.BeforeRunTask" enabled="true" file="$PROJECT_DIR$/pom.xml" goal="clean generate-sources" /></method></configuration>"##;
+    write(&d.path().join("shop"), &[("web/pom.xml", WAR), (".idea/workspace.xml", &intellij(configs))]);
+    let (p, c) = open(&d.path().join("shop"));
+    let found = [tomcat(d.path(), "9.0.98")];
+    let work = d.path().join("work");
+    let mut one = c.configs[0].clone();
+    assert_eq!(one.notes, [], "빌드 전 작업은 그대로 한다");
+    server::resolve(&mut one, &p, None, &found);
+    let l = plan(&one, &p, None, &work, Lang::Ko).unwrap();
+    assert_eq!(l.browse.as_deref(), Some("http://localhost:8080/shop/home"));
+    assert!(l.steps[0].argv.join(" ").ends_with("clean generate-sources"), "{:?}", l.steps[0].argv);
+    assert_eq!(l.steps.len(), 3);
+
+    // 앞서 만든 것이 없으면 건너뛰라고 해도 빌드한다.
+    let saved = Saved {
+        build: Some(false),
+        tasks: Some(String::new()),
+        jmx: Some(1099),
+        url: Some(String::new()),
+        env: Some("A=1;B=two words".into()),
+        ..Default::default()
+    };
+    let mut two = c.configs[0].clone();
+    server::resolve(&mut two, &p, Some(&saved), &found);
+    let l = plan(&two, &p, None, &work, Lang::Ko).unwrap();
+    assert_eq!(l.steps.len(), 2);
+    assert_eq!(l.browse.as_deref(), Some("http://localhost:8080/shop/"), "주소를 비우면 첫 애플리케이션");
+    assert_eq!(env(&l, 1, "A"), Some("1"));
+    assert_eq!(env(&l, 1, "B"), Some("two words"));
+    let opts = env(&l, 1, "JAVA_OPTS").unwrap();
+    assert!(opts.contains("jmxremote.port=1099") && opts.contains("jmxremote.host=127.0.0.1"), "{opts}");
+    write(&d.path().join("shop/web/target"), &[("beanlens-classpath.txt", ""), ("classes/a.class", "")]);
+    let l = plan(&two, &p, None, &work, Lang::Ko).unwrap();
+    assert_eq!(l.steps.len(), 1, "{:?}", l.steps);
+    assert!(l.about.iter().any(|a| a.contains("빌드하지 않고")), "{:?}", l.about);
+}
+
+#[test]
 fn an_eclipse_server_brings_its_own_configuration() {
     let d = tempfile::tempdir().unwrap();
     let t = tomcat(d.path(), "8.0.37");

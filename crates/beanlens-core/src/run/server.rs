@@ -25,6 +25,16 @@ pub struct Server {
     pub vm: Vec<String>,
     pub java_home: Option<PathBuf>,
     pub apps: Vec<App>,
+    /// JMX를 이 컴퓨터에만 열 포트
+    pub jmx: Option<u16>,
+    /// 뜨면 브라우저를 연다
+    pub browse: bool,
+    /// 열 주소. 없으면 첫 애플리케이션
+    pub url: Option<String>,
+    /// 빌드하지 않고 앞서 만든 것을 올린다
+    pub skip_build: bool,
+    /// 빌드하기 전에 할 Gradle 작업이나 Maven 골
+    pub tasks: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -54,6 +64,30 @@ pub struct Saved {
     /// 애플리케이션의 이름과, war 파일로 올릴지
     pub packed: BTreeMap<String, bool>,
     pub vm: Option<String>,
+    pub java_home: Option<PathBuf>,
+    /// 0이면 끈다
+    pub jmx: Option<u16>,
+    pub browse: Option<bool>,
+    pub url: Option<String>,
+    pub build: Option<bool>,
+    pub tasks: Option<String>,
+    /// `이름=값;이름=값`. 실행 구성의 환경 변수에 더한다
+    pub env: Option<String>,
+}
+
+/// `이름=값;이름=값`. 값에 든 `;`는 `\;`로 적는다.
+pub fn env_pairs(text: &str) -> Vec<(String, String)> {
+    let mut parts = vec![String::new()];
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&';') => parts.last_mut().into_iter().for_each(|p| p.extend(chars.next())),
+            ';' => parts.push(String::new()),
+            _ => parts.last_mut().into_iter().for_each(|p| p.push(c)),
+        }
+    }
+    let one = |p: &String| p.split_once('=').map(|(k, v)| (k.trim().to_string(), v.to_string()));
+    parts.iter().filter_map(one).filter(|(k, _)| !k.is_empty()).collect()
 }
 
 /// `/`와 빈 글은 맨 위를 뜻하고, 나머지는 `/`로 시작한다.
@@ -344,6 +378,20 @@ pub fn resolve(c: &mut RunConfig, p: &Project, saved: Option<&Saved>, found: &[T
         }
         if let Some(v) = &o.vm {
             s.vm = super::split_args(v, false);
+        }
+        s.java_home = o.java_home.clone().or_else(|| s.java_home.take());
+        s.jmx = o.jmx.map_or(s.jmx, |p| Some(p).filter(|p| *p > 0));
+        s.browse = o.browse.unwrap_or(s.browse);
+        if let Some(u) = &o.url {
+            s.url = Some(u.trim().to_string()).filter(|u| !u.is_empty());
+        }
+        s.skip_build = o.build.map_or(s.skip_build, |b| !b);
+        if let Some(t) = &o.tasks {
+            s.tasks = super::split_args(t, false);
+        }
+        for (k, v) in o.env.iter().flat_map(|e| env_pairs(e)) {
+            c.env.retain(|(n, _)| *n != k);
+            c.env.push((k, v));
         }
     }
     let same = |h: &Path| found.iter().find(|t| t.home == h).cloned().or_else(|| Tomcat::at(h));
@@ -801,6 +849,12 @@ mod tests {
         assert_eq!(maven_needs_war(&m, d.path()), Some("webResources"));
         let pom = "<dependencies><dependency><artifactId>lombok</artifactId><optional>true</optional></dependency><dependency><artifactId>a</artifactId></dependency></dependencies>";
         assert_eq!(maven_optional(pom), ["lombok"]);
+    }
+
+    #[test]
+    fn environment_variables_in_one_line() {
+        let want = [("A".to_string(), "1".to_string()), ("B".to_string(), "x;y=z".to_string())];
+        assert_eq!(env_pairs(r"A=1; B=x\;y=z;;broken"), want);
     }
 
     #[test]
