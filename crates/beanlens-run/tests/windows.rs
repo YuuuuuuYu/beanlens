@@ -18,7 +18,13 @@ fn sup() -> (Supervisor, Out) {
     (Supervisor::new(Arc::new(on)), out)
 }
 
+/// 셸을 정하지 않은 시험은 cmd의 문법으로 적었다. 정하지 않으면 시스템의 것(PowerShell)이 골라진다.
+fn or_cmd(shell: Option<Shell>) -> Option<Shell> {
+    shell.or_else(|| Some(Shell::at(std::path::Path::new("cmd.exe"))))
+}
+
 fn start(spec: JobSpec) -> (Supervisor, JobId, Out) {
+    let spec = JobSpec { shell: or_cmd(spec.shell.clone()), ..spec };
     let (s, out) = sup();
     let id = s.submit(JobSpec { rows: 24, cols: 200, cwd: std::env::temp_dir(), ..spec });
     // 터미널이 커서 위치를 답해야 첫 프로그램이 출력을 시작한다.
@@ -41,7 +47,8 @@ fn until(s: &Supervisor, out: &Out, what: &str, f: impl Fn(&Supervisor) -> bool)
 fn run(spec: JobSpec) -> (End, String) {
     let cwd = if spec.cwd.as_os_str().is_empty() { std::env::temp_dir() } else { spec.cwd.clone() };
     let (s, out) = sup();
-    let id = s.submit(JobSpec { rows: 24, cols: 200, cwd, ..spec });
+    let shell = or_cmd(spec.shell.clone());
+    let id = s.submit(JobSpec { rows: 24, cols: 200, cwd, shell, ..spec });
     s.write(id, b"\x1b[1;1R");
     let t = Instant::now();
     loop {
