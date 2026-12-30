@@ -5,11 +5,13 @@
 
 mod agent;
 mod command;
+mod fill;
 mod shell;
 mod worker;
 
 pub use agent::is_agent;
-pub use command::{Fill, StartError, Step, classpath_jar};
+pub use command::{StartError, Step, classpath_jar};
+pub use fill::{Fill, Part};
 pub use shell::{Kind as ShellKind, Shell, installed as shells, usual as usual_shell};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};

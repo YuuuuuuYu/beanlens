@@ -51,6 +51,17 @@ pub struct Session {
     pub _tasks: [Task<()>; 2],
 }
 
+/// 계획의 것을 실행기의 것으로
+fn fill_of(f: &run::Fill) -> beanlens_run::Fill {
+    use beanlens_run::Part;
+    let part = |p: &run::Part| match p.clone() {
+        run::Part::Built { token, target, folder } => Part::Built { token, target, folder },
+        run::Part::Named { token, list } => Part::Named { token, list },
+        run::Part::Mounted { token, list, classes, own, copies } => Part::Mounted { token, list, classes, own, copies },
+    };
+    beanlens_run::Fill { from: f.from.clone(), to: f.to.clone(), parts: f.parts.iter().map(part).collect() }
+}
+
 impl Workspace {
     // ── 중단점 ──────────────────────────────────────────────
 
@@ -281,15 +292,7 @@ impl Workspace {
                 env: s.env.clone(),
                 classpath: s.classpath.clone(),
                 classpath_files: s.classpath_files.clone(),
-                fill: s
-                    .fill
-                    .iter()
-                    .map(|f| beanlens_run::Fill {
-                        file: f.file.clone(),
-                        token: f.token.clone(),
-                        target: f.target.clone(),
-                    })
-                    .collect(),
+                fill: s.fill.iter().map(fill_of).collect(),
             })
             .collect();
         let mut intro = String::new();

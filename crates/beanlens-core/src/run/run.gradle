@@ -149,6 +149,32 @@ if (mainClassName && moduleDir) {
         }
     }
 }
+// 톰캣에 붙일 것의 목록. war 작업이 담는 폴더와 jar를 적는다. 묶어서 올릴 때는 war의 자리를 적는다.
+if (value('LAYOUT') && moduleDir) {
+    def wanted = new File(moduleDir).canonicalFile
+    def into = new File(value('LAYOUT'))
+    def packed = value('PACKED') != null
+    allprojects { p ->
+        if (p.projectDir.canonicalFile != wanted) return
+        p.afterEvaluate {
+            def war = p.tasks.findByName('war')
+            if (war == null) return
+            p.tasks.create('beanlensLayout') { t ->
+                // 묶지 않을 때도 war가 기다리는 작업(화면 빌드 같은 것)은 모두 한다.
+                if (packed) t.dependsOn war else t.dependsOn { war.taskDependencies.getDependencies(war) }
+                def files = war.classpath
+                def archive = war.hasProperty('archiveFile') ? war.archiveFile : null
+                def old = archive == null ? war.archivePath : null
+                t.doLast {
+                    def lines = packed ? ['W\t' + (archive == null ? old : archive.get().asFile).absolutePath]
+                        : files == null ? [] : files.files.findAll { it.exists() }.collect { (it.isDirectory() ? 'D\t' : 'J\t') + it.absolutePath }
+                    into.parentFile.mkdirs()
+                    into.setText(lines.join('\n'), 'UTF-8')
+                }
+            }
+        }
+    }
+}
 // 톰캣에 올릴 웹 애플리케이션을 펼쳐 놓는다.
 if (value('WAR') && moduleDir) {
     def wanted = new File(moduleDir).canonicalFile

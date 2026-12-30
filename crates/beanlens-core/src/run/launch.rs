@@ -23,13 +23,22 @@ pub enum Tool {
     Server,
 }
 
-/// 빌드가 끝나야 알 수 있는 자리. 실행하기 바로 전에 `file`에 적힌 `token`을 바꾼다.
+/// `from`의 글에서 빌드가 끝나야 알 수 있는 자리를 채워 `to`에 적는다. 그 단계를 실행하기 바로 전에 한다.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fill {
-    pub file: PathBuf,
-    pub token: String,
-    /// 웹 애플리케이션을 찾을 빌드 폴더
-    pub target: PathBuf,
+    pub from: PathBuf,
+    pub to: PathBuf,
+    pub parts: Vec<Part>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Part {
+    /// `token`을 `target`에 만들어진 war로 바꾼다. `folder`면 옆에 펼쳐 둔 폴더를 먼저 고른다
+    Built { token: String, target: PathBuf, folder: bool },
+    /// `token`을 `list`에서 `W`로 시작하는 줄의 자리로 바꾼다
+    Named { token: String, list: PathBuf },
+    /// `token`을 `list`의 폴더와 jar를 붙이는 요소들로 바꾼다. `own` 안의 jar는 `copies`에 복사해서 붙인다
+    Mounted { token: String, list: PathBuf, classes: Vec<PathBuf>, own: PathBuf, copies: PathBuf },
 }
 
 /// 프로그램 하나를 실행하는 단계. 셸을 거치지 않으므로 인자에 특수 문자가 있어도 안전하다.
@@ -479,6 +488,55 @@ fn main_class(
     Ok(steps)
 }
 
+/// 클래스패스를 적어 두는 파일. 모듈의 `target`에 둔다
+const LIST: &str = "beanlens-classpath.txt";
+
+/// 한 번에 빌드하는 Maven 모듈들
+struct MavenBuild {
+    build: Build,
+    modules: Vec<PathBuf>,
+    /// war를 만들어야 하는 것이 있다
+    package: bool,
+    /// 클래스패스를 받아야 하는 것이 있다
+    list: bool,
+    optional: Vec<String>,
+}
+
+impl MavenBuild {
+    fn new(b: &Build) -> Self {
+        let build = Build { gradle: false, root: b.root.clone(), module: b.module.clone() };
+        Self { build, modules: vec![], package: false, list: false, optional: vec![] }
+    }
+
+    fn step(self, env: &[(String, String)]) -> Step {
+        let b = &self.build;
+        let mut argv = b.program();
+        let names: Vec<String> = self
+            .modules
+            .iter()
+            .filter_map(|m| m.strip_prefix(&b.root).ok())
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .collect();
+        if names.iter().all(|n| !n.is_empty()) {
+            argv.extend(["-pl".into(), names.join(","), "-am".into()]);
+        }
+        argv.push(if self.package { "package" } else { "compile" }.into());
+        if self.list {
+            argv.push("dependency:build-classpath".into());
+            argv.push("-DincludeScope=runtime".into());
+            // 상대 경로는 모듈마다 그 모듈의 폴더에서 센다.
+            argv.push(format!("-Dmdep.outputFile=target/{LIST}"));
+            if !self.optional.is_empty() {
+                argv.push(format!("-DexcludeArtifactIds={}", self.optional.join(",")));
+            }
+        }
+        if self.package {
+            argv.push("-DskipTests".into());
+        }
+        Step { argv, cwd: self.build.root, env: env.to_vec(), tool: Tool::Maven, ..Default::default() }
+    }
+}
+
 /// 셸 스크립트가 다시 읽을 한 줄로 만든다. `catalina`는 `JAVA_OPTS`를 셸에 한 번 더 맡긴다.
 fn options(vm: &[String]) -> String {
     let one = |a: &String| {
@@ -528,13 +586,29 @@ fn web(
         server::copy_conf(d, &conf).map_err(|e| PlanError::Io(format!("{}: {e}", d.display())))?;
     }
 
+    let file = conf.join("server.xml");
+    let bad = || PlanError::BadServer(s.conf.clone().unwrap_or_else(|| own.clone()));
+    let text = crate::project::read_lossy(&file).ok_or_else(bad)?;
+    let paths: Vec<String> = s.apps.iter().map(|a| a.path.clone()).collect();
+    let done = server::patch(&text, s.port, &paths).ok_or_else(bad)?;
+    std::fs::write(&file, &done.xml).map_err(io)?;
+
+    // 앞에 띄웠던 것이 남긴 것을 치운다. 아직 누가 잡고 있으면 둔다.
+    let copies = base.join("apps").join("jars");
+    let _ = std::fs::remove_dir_all(&copies);
+    let templates = base.join("templates");
+    std::fs::create_dir_all(&templates).map_err(io)?;
+    let descriptors = conf.join(&done.engine).join(&done.host);
+
     let mut steps: Vec<Step> = vec![];
     let mut fill = vec![];
-    let mut apps = vec![];
-    // 뿌리 폴더와, 그 안에서 함께 묶을 모듈들
-    let mut maven: Vec<(Build, Vec<PathBuf>)> = vec![];
+    // 뿌리 폴더마다 한 번에 빌드한다.
+    let mut maven: Vec<MavenBuild> = vec![];
     for (i, a) in s.apps.iter().enumerate() {
         let mut module = None;
+        let mut mounts = String::new();
+        let mut parts = vec![];
+        let token = format!("@beanlens-app-{i}@");
         let doc = if let Some(r) = &a.ready {
             if !r.exists() {
                 return Err(PlanError::AppNotFound(path(r)));
@@ -544,53 +618,92 @@ fn web(
             let b = a.module.as_ref().and_then(|m| server::build_of(p, m));
             let b = b.ok_or_else(|| PlanError::AppNotFound(a.name.clone()))?;
             module = Some(b.module.clone());
+            // war로 묶거나 복사하지 않고, 컴파일한 폴더와 jar를 톰캣에 그대로 붙인다. 그럴 수 없으면 까닭을 알린다.
+            let why = match () {
+                _ if a.packed => None,
+                _ if tomcat.number().0 != 0 && tomcat.number().0 < 8 => Some("Tomcat 7"),
+                _ if b.gradle => server::gradle_needs_war(&b.module, &b.root),
+                _ => server::maven_needs_war(&b.module, &b.root),
+            };
+            if let Some(why) = why {
+                let said = l.pick(
+                    "war 전용 설정이 있어 war를 만든 뒤에 올립니다",
+                    "Building the war first because of war-only settings",
+                );
+                about.push(format!("{}: {said} ({why})", a.name));
+            }
+            let open = !a.packed && why.is_none();
+            // 웹 파일이 있는 폴더. 없으면 빈 폴더를 쓴다.
+            let webapp = || -> Result<String, PlanError> {
+                let d = a.source.clone().unwrap_or_else(|| b.module.join("src/main/webapp"));
+                if d.is_dir() {
+                    return Ok(path(&d));
+                }
+                let none = base.join("apps").join(format!("empty-{i}"));
+                std::fs::create_dir_all(&none).map_err(io)?;
+                Ok(path(&none))
+            };
+            let mounted = |list: PathBuf, classes: Vec<PathBuf>| Part::Mounted {
+                token: format!("@beanlens-res-{i}@"),
+                list,
+                classes,
+                own: b.root.clone(),
+                copies: copies.clone(),
+            };
             if b.gradle {
-                let out = base.join("apps").join(i.to_string());
                 let mut argv = b.program();
                 own_daemon(&mut argv, &[]);
-                argv.extend(["--console=plain".into(), "--init-script".into(), script(work)?, "beanlensWar".into()]);
+                let task = if open || a.packed { "beanlensLayout" } else { "beanlensWar" };
+                argv.extend(["--console=plain".into(), "--init-script".into(), script(work)?, task.into()]);
                 let mut env = c.env.clone();
                 env.push(("BEANLENS_MODULE".into(), path(&b.module)));
-                env.push(("BEANLENS_WAR".into(), path(&out)));
-                steps.push(Step { argv, cwd: b.root, env, tool: Tool::Gradle, ..Default::default() });
-                path(&out)
+                let list = base.join("apps").join(format!("{i}.txt"));
+                let _ = std::fs::remove_file(&list);
+                let doc = if open {
+                    env.push(("BEANLENS_LAYOUT".into(), path(&list)));
+                    mounts = format!("@beanlens-res-{i}@");
+                    parts.push(mounted(list, vec![]));
+                    webapp()?
+                } else if a.packed {
+                    env.push(("BEANLENS_LAYOUT".into(), path(&list)));
+                    env.push(("BEANLENS_PACKED".into(), "1".into()));
+                    parts.push(Part::Named { token: token.clone(), list });
+                    token
+                } else {
+                    let out = base.join("apps").join(i.to_string());
+                    env.push(("BEANLENS_WAR".into(), path(&out)));
+                    path(&out)
+                };
+                steps.push(Step { argv, cwd: b.root.clone(), env, tool: Tool::Gradle, ..Default::default() });
+                doc
             } else {
-                // 만들어지는 폴더의 이름은 pom을 다 풀어야 알 수 있다. 빌드한 뒤에 찾는다.
-                let token = format!("@beanlens-app-{i}@");
                 let target = b.module.join("target");
-                fill.push(Fill { file: conf.join("server.xml"), token: token.clone(), target });
-                match maven.iter_mut().find(|(o, _)| o.root == b.root) {
-                    Some((_, v)) => v.push(b.module),
-                    None => {
-                        let m = b.module.clone();
-                        maven.push((b, vec![m]));
-                    }
+                let at = maven.iter().position(|m| m.build.root == b.root).unwrap_or_else(|| {
+                    maven.push(MavenBuild::new(&b));
+                    maven.len() - 1
+                });
+                maven[at].modules.push(b.module.clone());
+                if open {
+                    let pom = std::fs::read_to_string(b.module.join("pom.xml")).unwrap_or_default();
+                    maven[at].list = true;
+                    maven[at].optional.extend(server::maven_optional(&pom));
+                    mounts = format!("@beanlens-res-{i}@");
+                    parts.push(mounted(target.join(LIST), vec![target.join("classes")]));
+                    webapp()?
+                } else {
+                    // 만들어지는 파일의 이름은 pom을 다 풀어야 알 수 있다. 빌드한 뒤에 찾는다.
+                    maven[at].package = true;
+                    parts.push(Part::Built { token: token.clone(), target, folder: !a.packed });
+                    token
                 }
-                token
             }
         };
-        let text = server::context_xml(server::own_context(a, module.as_deref()).as_deref(), &doc, &a.path);
-        apps.push((a.path.clone(), text));
+        let text = server::context_xml(server::own_context(a, module.as_deref()).as_deref(), &doc, &mounts);
+        let from = templates.join(format!("{i}.xml"));
+        std::fs::write(&from, text).map_err(io)?;
+        fill.push(Fill { from, to: descriptors.join(server::descriptor(&a.path)), parts });
     }
-    for (b, modules) in maven {
-        let mut argv = b.program();
-        let names: Vec<String> = modules
-            .iter()
-            .filter_map(|m| m.strip_prefix(&b.root).ok())
-            .map(|r| r.to_string_lossy().replace('\\', "/"))
-            .collect();
-        if names.iter().all(|n| !n.is_empty()) {
-            argv.extend(["-pl".into(), names.join(","), "-am".into()]);
-        }
-        argv.extend(["package".into(), "-DskipTests".into()]);
-        steps.push(Step { argv, cwd: b.root, env: c.env.clone(), tool: Tool::Maven, ..Default::default() });
-    }
-
-    let file = conf.join("server.xml");
-    let bad = || PlanError::BadServer(s.conf.clone().unwrap_or_else(|| own.clone()));
-    let text = crate::project::read_lossy(&file).ok_or_else(bad)?;
-    let done = server::patch(&text, s.port, &apps).ok_or_else(bad)?;
-    std::fs::write(&file, done.xml).map_err(io)?;
+    steps.extend(maven.into_iter().map(|m| m.step(&c.env)));
 
     about.push(format!("{}  {}", tomcat.label(), tomcat.home.display()));
     if let Some(d) = &s.conf {

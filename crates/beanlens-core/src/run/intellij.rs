@@ -330,10 +330,20 @@ fn tomcat(c: &El, v: &mut Vars, env: &mut Vec<(String, String)>) -> server::Serv
         let path = at.iter().find(|o| matches!(o.attr("name"), Some("CONTEXT_PATH" | "contextRoot")));
         let path = server::context(path.and_then(|o| o.attr("value")).unwrap_or(""));
         match (d.name.as_str(), d.attr("name"), d.attr("path")) {
-            ("artifact", Some(n), _) => s.apps.push(server::App { name: n.into(), path, ..Default::default() }),
+            ("artifact", Some(n), _) => {
+                // `web:war`, `Gradle : shop : web.war`는 묶은 것이고 `exploded`가 붙으면 펼친 것이다.
+                let packed = !n.contains("exploded") && [":war", ".war"].iter().any(|e| n.trim().ends_with(e));
+                s.apps.push(server::App { name: n.into(), path, packed, ..Default::default() })
+            }
             ("file", _, Some(f)) => {
                 let ready = v.folder(f);
-                s.apps.push(server::App { name: f.into(), path, ready, ..Default::default() });
+                s.apps.push(server::App {
+                    name: f.into(),
+                    path,
+                    ready,
+                    packed: f.ends_with(".war"),
+                    ..Default::default()
+                });
             }
             _ => {}
         }

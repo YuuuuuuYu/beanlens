@@ -301,6 +301,7 @@ impl Workspace {
             home: s.home.as_ref().filter(|_| s.picked).map(|t| t.home.clone()),
             port: port.filter(|p| Some(*p) != *old_port),
             paths: paths.collect(),
+            packed: Default::default(),
             vm: (vm != *old_vm).then_some(vm),
         };
         let (name, then) = (s.name.clone(), s.then);

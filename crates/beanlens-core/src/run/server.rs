@@ -39,6 +39,8 @@ pub struct App {
     pub source: Option<PathBuf>,
     /// 빌드할 모듈
     pub module: Option<String>,
+    /// war 파일로 묶어서 올린다. 아니면 펼친 채로 올린다
+    pub packed: bool,
 }
 
 /// 사용자가 이 프로그램에서 바꾼 것. IDE의 파일에는 적지 않는다
@@ -49,6 +51,8 @@ pub struct Saved {
     pub port: Option<u16>,
     /// 애플리케이션의 이름과 주소
     pub paths: BTreeMap<String, String>,
+    /// 애플리케이션의 이름과, war 파일로 올릴지
+    pub packed: BTreeMap<String, bool>,
     pub vm: Option<String>,
 }
 
@@ -336,6 +340,7 @@ pub fn resolve(c: &mut RunConfig, p: &Project, saved: Option<&Saved>, found: &[T
             if let Some(x) = o.paths.get(&a.name) {
                 a.path = context(x);
             }
+            a.packed = o.packed.get(&a.name).copied().unwrap_or(a.packed);
         }
         if let Some(v) = &o.vm {
             s.vm = super::split_args(v, false);
@@ -454,41 +459,67 @@ fn set(attrs: &mut Vec<(String, String)>, k: &str, v: &str) {
     }
 }
 
-/// `doc`에 있는 애플리케이션을 `path`에 올리는 글. 애플리케이션의 `META-INF/context.xml`이 있으면 그 내용을 담는다.
-/// `server.xml`에 적은 애플리케이션에서는 톰캣이 그 파일을 읽지 않기 때문이다.
-pub(super) fn context_xml(own: Option<&str>, doc: &str, path: &str) -> String {
+/// `doc`에 있는 애플리케이션의 설명 파일. 애플리케이션의 `META-INF/context.xml`이 있으면 그 내용을 담는다.
+/// 설명 파일을 따로 둔 애플리케이션에서는 톰캣이 그 파일을 읽지 않기 때문이다.
+/// `mounts`는 `<Resources>` 안에 더할 것이다.
+pub(super) fn context_xml(own: Option<&str>, doc: &str, mounts: &str) -> String {
     let own = own.unwrap_or("");
     let t = tags(own);
     let root = t.iter().position(|t| t.name == "Context" && !t.close);
     let mut a = root.map(|i| attrs(&own[t[i].start..t[i].end])).unwrap_or_default();
+    // 주소는 설명 파일의 이름이 정한다.
     a.retain(|(k, _)| k != "docBase" && k != "path");
-    a.splice(..0, [("path".to_string(), path.to_string()), ("docBase".to_string(), doc.to_string())]);
+    a.insert(0, ("docBase".to_string(), doc.to_string()));
     let inner = root.filter(|i| !t[*i].empty).map(|i| {
         let end = t.iter().rfind(|x| x.close && x.name == "Context").map(|x| x.start).unwrap_or(own.len());
         &own[t[i].end..end.max(t[i].end)]
     });
-    match inner {
-        Some(i) => format!("{}{i}</Context>", write_tag("Context", &a, false)),
-        None => write_tag("Context", &a, true),
+    let mut inner = inner.unwrap_or("").to_string();
+    if !mounts.is_empty() {
+        // `<Resources>`는 하나만 둘 수 있다.
+        let t = tags(&inner);
+        match t.iter().find(|t| t.name == "Resources" && !t.close) {
+            Some(r) if r.empty => {
+                let tag = write_tag("Resources", &attrs(&inner[r.start..r.end]), false);
+                inner.replace_range(r.start..r.end, &format!("{tag}\n{mounts}</Resources>"));
+            }
+            Some(r) => inner.insert_str(r.end, &format!("\n{mounts}")),
+            None => inner.push_str(&format!("\n<Resources>\n{mounts}</Resources>\n")),
+        }
     }
+    if inner.is_empty() {
+        write_tag("Context", &a, true)
+    } else {
+        format!("{}{inner}</Context>", write_tag("Context", &a, false))
+    }
+}
+
+/// 이 주소에 올리는 설명 파일의 이름
+pub(super) fn descriptor(path: &str) -> String {
+    let name = path.trim_matches('/').replace('/', "#");
+    format!("{}.xml", if name.is_empty() { "ROOT" } else { &name })
 }
 
 pub(super) struct Patched {
     pub xml: String,
     /// 실제로 쓰는 HTTP 포트. 변수로 적혀 있으면 모른다
     pub port: Option<u16>,
+    /// 설명 파일을 두는 자리: `conf/<engine>/<host>`
+    pub engine: String,
+    pub host: String,
 }
 
-/// 포트를 바꾸고 애플리케이션을 넣는다. 다른 톰캣과 부딪히는 종료 포트와 AJP는 끈다.
-pub(super) fn patch(x: &str, port: Option<u16>, apps: &[(String, String)]) -> Option<Patched> {
+/// 포트를 바꾸고, 애플리케이션을 설명 파일로 올릴 수 있게 한다. 다른 톰캣과 부딪히는 종료 포트와 AJP는 끈다.
+/// `paths`는 올릴 주소들이다. 같은 주소에 적혀 있는 것은 뺀다.
+pub(super) fn patch(x: &str, port: Option<u16>, paths: &[String]) -> Option<Patched> {
     let t = tags(x);
     let mut edits: Vec<(usize, usize, String)> = vec![];
     let mut http = None;
     let get = |a: &[(String, String)], k: &str| a.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
     let open = |i: &usize| !t[*i].close;
     let text = |i: usize| &x[t[i].start..t[i].end];
-    let engine = (0..t.len()).filter(open).find(|i| t[*i].name == "Engine").map(|i| attrs(text(i)));
-    let main = engine.and_then(|e| get(&e, "defaultHost"));
+    let engine = (0..t.len()).filter(open).find(|i| t[*i].name == "Engine")?;
+    let main = get(&attrs(text(engine)), "defaultHost");
     let hosts: Vec<usize> = (0..t.len()).filter(open).filter(|i| t[*i].name == "Host").collect();
     let host = *hosts.iter().find(|i| get(&attrs(text(**i)), "name") == main).or(hosts.first())?;
     for i in (0..t.len()).filter(open) {
@@ -497,6 +528,17 @@ pub(super) fn patch(x: &str, port: Option<u16>, apps: &[(String, String)]) -> Op
             "Server" => {
                 set(&mut a, "port", "-1");
                 edits.push((t[i].start, t[i].end, write_tag("Server", &a, false)));
+            }
+            "Engine" if i == engine => {
+                // 설명 파일이 바뀌면 곧 알아차리게 한다.
+                set(&mut a, "backgroundProcessorDelay", "2");
+                edits.push((t[i].start, t[i].end, write_tag("Engine", &a, t[i].empty)));
+            }
+            "Host" if i == host => {
+                set(&mut a, "autoDeploy", "true");
+                set(&mut a, "deployOnStartup", "true");
+                a.retain(|(k, _)| k != "xmlBase");
+                edits.push((t[i].start, t[i].end, write_tag("Host", &a, t[i].empty)));
             }
             "Connector" => {
                 let is = |k: &str, v: &str| get(&a, k).is_some_and(|x| x.eq_ignore_ascii_case(v));
@@ -515,21 +557,13 @@ pub(super) fn patch(x: &str, port: Option<u16>, apps: &[(String, String)]) -> Op
             "Context" => {
                 let here = context(&get(&a, "path").unwrap_or_default());
                 let eclipse = get(&a, "source").is_some_and(|s| s.starts_with("org.eclipse."));
-                if eclipse || apps.iter().any(|(p, _)| *p == here) {
+                if eclipse || paths.contains(&here) {
                     let (from, to) = whole(&t, i);
                     edits.push((from, to, String::new()));
                 }
             }
             _ => {}
         }
-    }
-    let new: String = apps.iter().map(|(_, c)| format!("\n{c}\n")).collect();
-    if t[host].empty {
-        edits.push((t[host].start, t[host].end, write_tag("Host", &attrs(text(host)), false) + &new + "</Host>"));
-    } else {
-        let end = whole(&t, host).1;
-        let end = x[..end].rfind("</").unwrap_or(end);
-        edits.push((end, end, new));
     }
     edits.sort_by_key(|e| e.0);
     let mut out = String::new();
@@ -549,7 +583,99 @@ pub(super) fn patch(x: &str, port: Option<u16>, apps: &[(String, String)]) -> Op
     {
         out = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>{rest}");
     }
-    Some(Patched { xml: out, port: http.flatten() })
+    let named = |i: usize, usual: &str| get(&attrs(text(i)), "name").unwrap_or_else(|| usual.to_string());
+    Some(Patched { xml: out, port: http.flatten(), engine: named(engine, "Catalina"), host: named(host, "localhost") })
+}
+
+// ── war로 묶지 않아도 되는지 ────────────────────────────────
+
+/// 펼친 폴더와 jar를 그대로 붙이면 war와 내용이 달라지는 설정이 이 pom들에 있으면, 그 설정의 이름
+pub(super) fn maven_needs_war(module: &Path, root: &Path) -> Option<&'static str> {
+    const PACKS: [&str; 13] = [
+        "webResources",
+        "overlays",
+        "packagingExcludes",
+        "packagingIncludes",
+        "warSourceExcludes",
+        "warSourceIncludes",
+        "warSourceDirectory",
+        "filteringDeploymentDescriptors",
+        "dependentWarExcludes",
+        "<type>war</type>",
+        "<type>zip</type>",
+        "<scope>system</scope>",
+        "<phase>prepare-package</phase>",
+    ];
+    module.ancestors().take_while(|d| d.starts_with(root)).find_map(|d| {
+        let pom = read_small(&d.join("pom.xml"))?;
+        let t: String = super::java::without_comments(&pom).split_whitespace().collect();
+        PACKS.into_iter().find(|k| if k.starts_with('<') { t.contains(k) } else { t.contains(&format!("<{k}>")) })
+    })
+}
+
+/// pom에 `optional`로 적은 것. war에는 들어가지 않는다.
+pub(super) fn maven_optional(pom: &str) -> Vec<String> {
+    let t = super::java::without_comments(pom);
+    let one = |d: &str| {
+        let d = d.split("</dependency>").next()?;
+        let compact: String = d.split_whitespace().collect();
+        let name = d.split_once("<artifactId>")?.1.split_once("</artifactId>")?.0.trim();
+        (compact.contains("<optional>true</optional>") && !name.contains('$')).then(|| name.to_string())
+    };
+    t.split("<dependency>").skip(1).filter_map(one).collect()
+}
+
+/// Gradle의 war 작업에 내용을 바꾸는 설정이 있으면, 그 설정의 이름
+pub(super) fn gradle_needs_war(module: &Path, root: &Path) -> Option<&'static str> {
+    const PACKS: [&str; 14] = [
+        "from",
+        "into",
+        "exclude",
+        "include",
+        "webInf",
+        "metaInf",
+        "rootSpec",
+        "filesMatching",
+        "eachFile",
+        "expand",
+        "filter",
+        "rename",
+        "doFirst",
+        "doLast",
+    ];
+    let files = [module, root].into_iter().flat_map(|d| ["build.gradle", "build.gradle.kts"].map(|f| d.join(f)));
+    files.filter_map(|f| read_small(&f)).find_map(|t| {
+        let code: Vec<&str> = t.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+        let code = code.join("\n");
+        if let Some(k) = ["webAppDirName", "webAppDirectory"].into_iter().find(|k| code.contains(k)) {
+            return Some(k);
+        }
+        war_blocks(&code).iter().find_map(|b| {
+            let words: Vec<&str> = b.split(|c: char| !c.is_alphanumeric() && c != '_').collect();
+            PACKS.into_iter().find(|k| words.contains(k))
+        })
+    })
+}
+
+/// `war { … }`, `tasks.named<War>("war") { … }` 같은 것의 안쪽
+fn war_blocks(code: &str) -> Vec<&str> {
+    let mut out = vec![];
+    for (open, _) in code.match_indices('{') {
+        let head = code[..open].rsplit(['\n', ';', '}', '{']).next().unwrap_or("").trim();
+        let is_war = head == "war"
+            || head.ends_with(".war")
+            || ["'war'", "\"war\"", "(War)", "<War>", "War)"].iter().any(|k| head.contains(k));
+        if !is_war || head.contains("id(") || head.starts_with("plugins") {
+            continue;
+        }
+        let mut depth = 0;
+        let end = code[open..].char_indices().find(|(_, c)| {
+            depth += i32::from(*c == '{') - i32::from(*c == '}');
+            depth == 0
+        });
+        out.push(&code[open + 1..end.map_or(code.len(), |e| open + e.0)]);
+    }
+    out
 }
 
 /// 애플리케이션에 든 `META-INF/context.xml`
@@ -613,21 +739,20 @@ mod tests {
     #[test]
     fn puts_the_app_into_the_default_host() {
         let own = "<?xml version=\"1.0\"?>\n<!-- c -->\n<Context docBase=\"x\" antiResourceLocking=\"true\">\n  <Resource name=\"jdbc/shop\" password=\"a&amp;b\"/>\n</Context>\n";
-        let c = context_xml(Some(own), "C:/a & b", "/shop");
+        let c = context_xml(Some(own), "C:/a & b", "");
         assert_eq!(
             c,
-            "<Context path=\"/shop\" docBase=\"C:/a &amp; b\" antiResourceLocking=\"true\">\n  <Resource name=\"jdbc/shop\" password=\"a&amp;b\"/>\n</Context>"
+            "<Context docBase=\"C:/a &amp; b\" antiResourceLocking=\"true\">\n  <Resource name=\"jdbc/shop\" password=\"a&amp;b\"/>\n</Context>"
         );
-        let r = patch(XML, Some(9090), &[("/shop".into(), c.clone())]).unwrap();
-        assert_eq!(r.port, Some(9090));
+        let r = patch(XML, Some(9090), &["/shop".into(), "/old".into()]).unwrap();
+        assert_eq!((r.port, r.engine.as_str(), r.host.as_str()), (Some(9090), "Catalina", "localhost"));
         let x = &r.xml;
         assert!(x.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- <Connector port=\"1\" /> -->"), "{x}");
         assert!(x.contains("<Server port=\"-1\" shutdown=\"SHUTDOWN\">"));
         assert!(x.contains("<Connector port=\"9090\" protocol=\"HTTP/1.1\""));
         assert!(x.contains("port=\"8443\" SSLEnabled") && !x.contains("AJP") && !x.contains("/old"), "{x}");
         assert!(x.contains("/keep") && x.contains("%h &quot;%r&quot; > %s"), "{x}");
-        // 기본 호스트 안에, 다른 것 뒤에 들어간다.
-        assert!(x.find("/keep").unwrap() < x.find(&c).unwrap() && x.find(&c).unwrap() < x.find("</Host>").unwrap());
+        assert!(x.contains("appBase=\"webapps\" autoDeploy=\"true\" deployOnStartup=\"true\">"), "{x}");
         assert!(xml::parse(x).is_some());
         assert_eq!(patch(XML, None, &[]).unwrap().port, Some(8080));
         assert!(patch("<Server/>", None, &[]).is_none());
@@ -636,7 +761,46 @@ mod tests {
     #[test]
     fn context_paths() {
         assert_eq!(["", "/", "shop", "/shop/", "/a/b"].map(context), ["", "", "/shop", "/shop", "/a/b"]);
-        assert_eq!(context_xml(None, "/x", ""), "<Context path=\"\" docBase=\"/x\"/>");
+        assert_eq!(["", "/shop", "/a/b"].map(descriptor), ["ROOT.xml", "shop.xml", "a#b.xml"]);
+        assert_eq!(context_xml(None, "/x", ""), "<Context docBase=\"/x\"/>");
+    }
+
+    #[test]
+    fn mounts_go_into_the_only_resources_element() {
+        assert_eq!(
+            context_xml(None, "/x", "<P/>\n"),
+            "<Context docBase=\"/x\">\n<Resources>\n<P/>\n</Resources>\n</Context>"
+        );
+        for own in [
+            r#"<Context><Resources cachingAllowed="false"/></Context>"#,
+            r#"<Context><Resources cachingAllowed="false"></Resources></Context>"#,
+        ] {
+            let c = context_xml(Some(own), "/x", "<P/>\n");
+            assert!(c.contains("<Resources cachingAllowed=\"false\">\n<P/>\n</Resources>"), "{c}");
+            assert_eq!(c.matches("<Resources").count(), 1);
+        }
+    }
+
+    #[test]
+    fn knows_when_a_war_must_be_built() {
+        let d = tempfile::tempdir().unwrap();
+        let m = d.path().join("web");
+        std::fs::create_dir_all(&m).unwrap();
+        let gradle = |t: &str| {
+            std::fs::write(m.join("build.gradle"), t).unwrap();
+            gradle_needs_war(&m, d.path())
+        };
+        assert_eq!(gradle("plugins { id 'war' }\nwar { archiveFileName = 'a.war' }\njar { from 'x' }"), None);
+        assert_eq!(gradle("war {\n  from('dist') { into 'static' }\n}"), Some("from"));
+        assert_eq!(gradle("tasks.named<War>(\"war\") {\n  exclude(\"**/*.map\")\n}"), Some("exclude"));
+        assert_eq!(gradle("// war { from 'x' }\nproject.webAppDirName = 'web'"), Some("webAppDirName"));
+        std::fs::write(m.join("pom.xml"), "<project><!-- <overlays> --></project>").unwrap();
+        assert_eq!(maven_needs_war(&m, d.path()), None);
+        std::fs::write(d.path().join("pom.xml"), "<project><webResources><resource/></webResources></project>")
+            .unwrap();
+        assert_eq!(maven_needs_war(&m, d.path()), Some("webResources"));
+        let pom = "<dependencies><dependency><artifactId>lombok</artifactId><optional>true</optional></dependency><dependency><artifactId>a</artifactId></dependency></dependencies>";
+        assert_eq!(maven_optional(pom), ["lombok"]);
     }
 
     #[test]

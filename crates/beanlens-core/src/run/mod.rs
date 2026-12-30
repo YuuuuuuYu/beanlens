@@ -14,7 +14,7 @@ pub mod why;
 pub(crate) mod workspace;
 pub(crate) mod xml;
 
-pub use launch::{Launch, PlanError, Step, Tool, error, note, plan};
+pub use launch::{Fill, Launch, Part, PlanError, Step, Tool, error, note, plan};
 
 use crate::facts::SourceFacts;
 use crate::index::Index;

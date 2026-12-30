@@ -43,15 +43,7 @@ pub fn spec(l: &Launch) -> JobSpec {
                 env: s.env.clone(),
                 classpath: s.classpath.clone(),
                 classpath_files: s.classpath_files.clone(),
-                fill: s
-                    .fill
-                    .iter()
-                    .map(|f| beanlens_run::Fill {
-                        file: f.file.clone(),
-                        token: f.token.clone(),
-                        target: f.target.clone(),
-                    })
-                    .collect(),
+                fill: s.fill.iter().map(fill_of).collect(),
             })
             .collect(),
         rows: 40,
@@ -174,4 +166,15 @@ impl Session {
 
 pub fn get<'a>(v: &'a [Variable], n: &str) -> &'a Variable {
     v.iter().find(|x| x.name == n).unwrap_or_else(|| panic!("{n} 없음: {v:#?}"))
+}
+
+fn fill_of(f: &beanlens_core::run::Fill) -> beanlens_run::Fill {
+    use beanlens_core::run::Part as From;
+    use beanlens_run::Part;
+    let part = |p: &From| match p.clone() {
+        From::Built { token, target, folder } => Part::Built { token, target, folder },
+        From::Named { token, list } => Part::Named { token, list },
+        From::Mounted { token, list, classes, own, copies } => Part::Mounted { token, list, classes, own, copies },
+    };
+    beanlens_run::Fill { from: f.from.clone(), to: f.to.clone(), parts: f.parts.iter().map(part).collect() }
 }

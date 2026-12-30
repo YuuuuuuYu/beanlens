@@ -4,7 +4,7 @@
 use beanlens_core::index::Index;
 use beanlens_core::project::Project;
 use beanlens_core::run::server::{self, Saved, Tomcat};
-use beanlens_core::run::{Launch, PlanError, RunConfigs, RunKind, RunNote, find, jdk, plan};
+use beanlens_core::run::{Launch, Part, PlanError, RunConfigs, RunKind, RunNote, find, jdk, plan};
 use beanlens_core::text::Lang;
 use std::path::Path;
 
@@ -171,15 +171,34 @@ fn a_war_can_run_on_tomcat_but_spring_boot_is_left_alone() {
     assert_eq!(home(&web), found[1].home);
     let l = plan(&web, &p, Some(4000), &d.path().join("work"), Lang::Ko).unwrap();
     assert_eq!(l.steps.len(), 2);
-    assert!(l.steps[0].argv.join(" ").ends_with("package -DskipTests"), "{:?}", l.steps[0].argv);
+    // war로 묶지 않고 컴파일만 한다.
+    let build = l.steps[0].argv.join(" ");
+    assert!(build.contains(" compile dependency:build-classpath ") && !build.contains("package"), "{build}");
+    assert!(build.ends_with("-Dmdep.outputFile=target/beanlens-classpath.txt"), "{build}");
     let run = &l.steps[1];
     assert!(run.argv.join(" ").ends_with("jpda run"), "{:?}", run.argv);
     assert!(env(&l, 1, "JPDA_OPTS").unwrap().contains("127.0.0.1:4000"));
-    assert!(run.fill[0].target.ends_with("web/target"));
-    let conf = std::fs::read_to_string(&run.fill[0].file).unwrap();
-    assert!(conf.contains(&run.fill[0].token) && conf.contains("port=\"8080\""), "{conf}");
-    assert!(!run.fill[0].file.with_file_name("Catalina").exists(), "설치 폴더의 다른 애플리케이션은 올리지 않는다");
+    let fill = &run.fill[0];
+    let Part::Mounted { list, classes, .. } = &fill.parts[0] else { panic!("{:?}", fill.parts) };
+    assert!(list.ends_with("web/target/beanlens-classpath.txt") && classes[0].ends_with("web/target/classes"));
+    assert!(
+        fill.to.ends_with("Catalina/localhost/ROOT.xml") || fill.to.ends_with("Catalina/localhost/web.xml"),
+        "{fill:?}"
+    );
+    let made = std::fs::read_to_string(&fill.from).unwrap();
+    assert!(made.contains("<Resources>") && made.contains("@beanlens-res-0@"), "{made}");
+    let conf = fill.to.ancestors().nth(3).unwrap();
+    assert!(std::fs::read_to_string(conf.join("server.xml")).unwrap().contains("port=\"8080\""));
+    assert!(!conf.join("Catalina").exists(), "설치 폴더의 다른 애플리케이션은 올리지 않는다");
     assert_eq!(std::fs::read_to_string(found[1].home.join("conf/server.xml")).unwrap(), SERVER_XML);
+
+    // war 아티팩트로 정하면 묶어서 그 파일을 올린다.
+    let packed = Saved { packed: [("web".to_string(), true)].into(), ..Default::default() };
+    let mut whole = c.configs[0].clone();
+    server::resolve(&mut whole, &p, Some(&packed), &found);
+    let l = plan(&whole, &p, None, &d.path().join("work"), Lang::Ko).unwrap();
+    assert!(l.steps[0].argv.join(" ").ends_with("package -DskipTests"), "{:?}", l.steps[0].argv);
+    assert!(matches!(&l.steps[1].fill[0].parts[0], Part::Built { folder: false, .. }), "{:?}", l.steps[1].fill);
 
     // 직접 바꾼 것이 먼저다.
     let saved = Saved {
@@ -187,6 +206,7 @@ fn a_war_can_run_on_tomcat_but_spring_boot_is_left_alone() {
         port: Some(9000),
         paths: [("web".to_string(), "store".to_string())].into(),
         vm: Some("-Da=\"b c\" -Xmx1g".into()),
+        ..Default::default()
     };
     let mut web = c.configs[0].clone();
     server::resolve(&mut web, &p, Some(&saved), &found);
@@ -288,10 +308,10 @@ fn an_eclipse_server_brings_its_own_configuration() {
     assert!(l.about.join("\n").contains("http://localhost:8888/shop/"), "{:?}", l.about);
     assert_eq!(env(&l, 1, "JAVA_OPTS"), Some("-Dfile.encoding=UTF-8"));
     assert_eq!(env(&l, 1, "UP"), Some(format!("{}/up", p.root.display()).as_str()));
-    let made = std::fs::read_to_string(&l.steps[1].fill[0].file).unwrap();
-    assert_eq!(made.matches("<Context").count(), 1, "{made}");
-    assert!(
-        l.steps[1].fill[0].file.with_file_name("web.xml").is_file(),
-        "Eclipse에 없는 파일은 설치 폴더에서 가져온다"
-    );
+    let to = &l.steps[1].fill[0].to;
+    assert!(to.ends_with("Catalina/localhost/shop.xml"), "{to:?}");
+    let conf = to.ancestors().nth(3).unwrap();
+    let made = std::fs::read_to_string(conf.join("server.xml")).unwrap();
+    assert!(!made.contains("<Context"), "{made}");
+    assert!(conf.join("web.xml").is_file(), "Eclipse에 없는 파일은 설치 폴더에서 가져온다");
 }

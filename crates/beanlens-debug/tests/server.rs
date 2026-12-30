@@ -241,4 +241,16 @@ fn a_maven_war_runs() {
     maven(d.path(), &t);
     let p = project(d.path(), &t, port, "web:war exploded");
     serves(&p, &t, port);
+    // war로 묶지 않고 컴파일한 폴더와 jar를 붙였다. `provided`인 것은 빠진다.
+    let made = descriptor(&p);
+    assert!(made.contains("lib/target/classes") || made.contains(r"lib\target\classes"), "{made}");
+    assert!(!made.contains("servlet-api"), "{made}");
+    assert!(!p.root.join("web/target/storefront.war").exists());
+}
+
+/// 톰캣이 읽은 설명 파일
+fn descriptor(p: &Project) -> String {
+    let tomcats = std::fs::read_dir(p.root.join(".work/tomcat")).unwrap().flatten();
+    let found = tomcats.map(|d| d.path().join("conf/Catalina/localhost/shop.xml")).find(|f| f.is_file());
+    std::fs::read_to_string(found.expect("설명 파일")).unwrap()
 }
