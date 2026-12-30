@@ -6,13 +6,13 @@ use crate::model::{self, Changed, Model};
 use crate::nav::{self, Goto, Kind, Mark, Node};
 use crate::panes::{self, Beside, Landing, Pane, Place, Side};
 use crate::settings::{ChangesBy, Keys, Layout, Look, Settings, View};
-use crate::terminal::{START, Terminal, TerminalEvent};
+use crate::terminal::{self, START, Terminal, TerminalEvent};
 use beanlens_core::charset::{self, Charset};
 use beanlens_core::git;
 use beanlens_core::keymap::{self, Act, Preset};
 use beanlens_core::review::Status;
 use beanlens_core::run::why::{Why, not_started, why};
-use beanlens_core::run::{RunConfig, RunKind, jdk, server};
+use beanlens_core::run::{RunConfig, RunKind, jdk, output, server};
 use beanlens_core::style;
 use beanlens_core::text::Lang;
 use beanlens_core::tidy::{self, Failed};
@@ -76,6 +76,7 @@ macro_rules! key {
 }
 
 pub fn bind_keys(cx: &mut App) {
+    terminal::bind_keys(cx);
     // 터미널에서는 셸이 쓰는 키(ctrl-r 등)를 빼앗지 않는다.
     let out = Some("Workspace && !Terminal");
     let any = Some("Workspace");
@@ -218,7 +219,8 @@ pub struct Workspace {
     job_tabs: ScrollHandle,
     command: Entity<InputState>,
     kind: JobKind,
-    ticking: bool,
+    /// 작업이 있는 동안 상태를 살핀다
+    ticker: Option<Task<()>>,
     bps: Vec<debug::Bp>,
     next_bp: u64,
     debug: Option<debug::Session>,
@@ -230,6 +232,8 @@ pub struct Workspace {
     run_jobs: HashMap<String, JobId>,
     /// 실행 구성으로 띄운 작업과 디버그 여부
     launched: HashMap<JobId, (RunConfig, bool)>,
+    /// 끝나는 대로 다시 띄울 작업
+    again: HashSet<JobId>,
     /// 실패한 까닭. 찾는 중이거나 모르면 `None`
     why: HashMap<JobId, Option<Why>>,
     history: vcs::History,
@@ -436,7 +440,7 @@ impl Workspace {
             job_tabs: ScrollHandle::new(),
             command,
             kind: JobKind::Agent,
-            ticking: false,
+            ticker: None,
             bps: vec![],
             next_bp: 0,
             debug: None,
@@ -445,6 +449,7 @@ impl Workspace {
             drafts: HashMap::new(),
             run_jobs: HashMap::new(),
             launched: HashMap::new(),
+            again: HashSet::new(),
             why: HashMap::new(),
             history: Default::default(),
             work_files: 0,
@@ -1264,6 +1269,8 @@ impl Workspace {
             kind,
             memory_limit: self.settings.agent_memory_mb.filter(|_| agent).map(|m| m * 1024 * 1024),
             time_limit: self.settings.agent_minutes.filter(|_| agent).map(|m| Duration::from_secs(m * 60)),
+            // 고르지 않았으면 사용자의 터미널과 똑같이 둔다.
+            code_page: self.output().and_then(output::code_page),
             ..Default::default()
         };
         self.submit(spec, None, window, cx);
@@ -1274,7 +1281,11 @@ impl Workspace {
         // 화면을 먼저 만들어야 첫 출력을 놓치지 않는다. 출력은 이 함수가 끝난 뒤에야 전달된다.
         let id = self.sup.submit(JobSpec { rows: START.0, cols: START.1, ..spec });
         let term = cx.new(Terminal::new);
-        term.update(cx, |t, _| t.lang = self.lang);
+        let (chosen, project) = (self.output(), self.charset());
+        term.update(cx, |t, _| {
+            t.lang = self.lang;
+            t.set_charset(chosen, project);
+        });
         if let Some(t) = intro {
             // 설정 파일에서 온 글이라 터미널을 조종하는 문자를 뺀다.
             let clean: String = t.chars().filter(|c| *c == '\n' || !c.is_control()).collect();
@@ -1284,6 +1295,7 @@ impl Workspace {
         cx.subscribe(&term, move |this, _, e: &TerminalEvent, _| match e {
             TerminalEvent::Input(b) => this.sup.write(id, b),
             TerminalEvent::Resize { rows, cols } => this.sup.resize(id, *rows, *cols),
+            TerminalEvent::Cleared => this.sup.clear(id),
         })
         .detach();
         self.terms.insert(id, term);
@@ -1320,6 +1332,7 @@ impl Workspace {
             self.sup.remove(id);
             self.terms.remove(&id);
             self.launched.remove(&id);
+            self.again.remove(&id);
             self.why.remove(&id);
         } else {
             self.sup.stop(id);
@@ -1346,6 +1359,38 @@ impl Workspace {
         }
         self.explain_failures(cx);
         self.finish_git_jobs(cx);
+        let ended = |id: &JobId| self.jobs.iter().any(|j| j.id == *id && matches!(j.state, JobState::Done(_)));
+        if let Some(id) = self.again.iter().copied().find(ended) {
+            self.again.remove(&id);
+            let this = cx.weak_entity();
+            let window = self.window;
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, w, cx| this.update(cx, |t, cx| t.run_again(id, w, cx)));
+            });
+        }
+        cx.notify();
+    }
+
+    /// 사용자가 고른 출력 인코딩
+    fn output(&self) -> Option<Charset> {
+        charset::find(self.settings.output.get(self.root.as_ref()?)?)
+    }
+
+    /// `None`이면 저절로 정하게 한다.
+    fn choose_output(&mut self, e: Option<Charset>, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        match e {
+            Some(e) => self.settings.output.insert(root, e.name().into()),
+            None => self.settings.output.remove(&root),
+        };
+        self.settings.save();
+        let project = self.charset();
+        for t in self.terms.values() {
+            t.update(cx, |t, _| t.set_charset(e, project));
+        }
+        // 이미 떠 있는 자바와 콘솔의 인코딩은 바꿀 수 없다.
+        self.hint = (self.running() > 0)
+            .then(|| self.t("인코딩은 다음 실행부터 적용", "The encoding applies from the next run").into());
         cx.notify();
     }
 
@@ -1415,27 +1460,22 @@ impl Workspace {
         }
     }
 
-    /// 작업이 있을 때만 상태를 살핀다. 쉬고 있을 때는 아무 일도 하지 않는다.
+    /// 작업이 있을 때만 상태를 살핀다. 쉬고 있을 때는 아무 일도 하지 않는다. 부를 때마다 박자를 새로 시작해서,
+    /// 방금 멈춘 작업이 앞서 정해 둔 1초를 기다리지 않게 한다.
     fn keep_ticking(&mut self, cx: &mut Context<Self>) {
-        if self.ticking {
-            return;
-        }
-        self.ticking = true;
-        cx.spawn(async move |this, cx| {
+        self.ticker = Some(cx.spawn(async move |this, cx| {
             loop {
                 let wait = this.update(cx, |this, cx| {
                     this.tick(cx);
                     let ending = this.jobs.iter().any(|j| matches!(j.state, JobState::Ending(_)));
-                    this.ticking = this.sup.is_active();
-                    this.ticking.then(|| Duration::from_millis(if ending { 150 } else { 1000 }))
+                    this.sup.is_active().then(|| Duration::from_millis(if ending { 40 } else { 1000 }))
                 });
                 match wait {
                     Ok(Some(d)) => cx.background_executor().timer(d).await,
                     _ => break,
                 }
             }
-        })
-        .detach();
+        }));
     }
 
     fn set_agents(&mut self, n: usize, cx: &mut Context<Self>) {

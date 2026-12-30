@@ -359,7 +359,7 @@ fn wrapper_dir(dir: &Path, name: &str) -> PathBuf {
     dir.ancestors().find(|d| d.join(name).is_file()).unwrap_or(dir).to_path_buf()
 }
 
-fn script(work: &Path) -> Result<String, PlanError> {
+pub(super) fn script(work: &Path) -> Result<String, PlanError> {
     let io = |e: std::io::Error| PlanError::Io(e.to_string());
     std::fs::create_dir_all(work).map_err(io)?;
     let f = work.join("run.gradle");

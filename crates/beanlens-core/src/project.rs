@@ -5,7 +5,7 @@ use crate::parse::{config, java, kotlin, mybatis};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// 이보다 큰 파일은 생성된 파일로 보고 읽지 않는다.
 const MAX_FILE: u64 = 4 * 1024 * 1024;
@@ -52,6 +52,8 @@ pub struct Project {
     pub skipped: Vec<String>,
     /// 분석하지 않는 나머지 파일: 문서, 그림, 화면 파일 등. 이름만 안다
     pub others: Vec<String>,
+    /// UTF-8이 아닌 소스가 있다
+    pub legacy: bool,
 }
 
 /// 빌드 결과와 내려받은 것이 든 폴더. 소스 안에서는 `build` 같은 이름이 패키지일 수 있다.
@@ -120,6 +122,14 @@ pub fn parse_file(path: &str, src: &str) -> FileFacts {
     FileFacts { path: path.to_string(), is_test: is_test(path), data }
 }
 
+/// 소스의 글과, UTF-8이 아니었는지
+fn read_source(root: &Path, path: &str) -> Option<(String, bool)> {
+    let b = std::fs::read(root.join(path)).ok()?;
+    let code = matches!(kind_of(path), Some(FileKind::Java | FileKind::Kotlin));
+    let legacy = code && std::str::from_utf8(&b).is_err();
+    Some((crate::charset::text(b), legacy))
+}
+
 /// UTF-8이 아니어도(예: EUC-KR) 읽는다.
 pub fn read_lossy(p: &Path) -> Option<String> {
     Some(crate::charset::text(std::fs::read(p).ok()?))
@@ -141,6 +151,7 @@ impl Project {
         paths.sort();
         others.sort();
         let next = AtomicUsize::new(0);
+        let legacy = AtomicBool::new(false);
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(8);
         let mut files: Vec<Arc<FileFacts>> = std::thread::scope(|s| {
             let hs: Vec<_> = (0..threads)
@@ -150,7 +161,8 @@ impl Project {
                         loop {
                             let i = next.fetch_add(1, Ordering::Relaxed);
                             let Some(p) = paths.get(i) else { break };
-                            if let Some(src) = read_lossy(&root.join(p)) {
+                            if let Some((src, old)) = read_source(&root, p) {
+                                legacy.fetch_or(old, Ordering::Relaxed);
                                 out.push(Arc::new(parse_file(p, &src)));
                             }
                         }
@@ -161,7 +173,7 @@ impl Project {
             hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
         });
         files.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(Self { root, files, skipped, others })
+        Ok(Self { root, files, skipped, others, legacy: legacy.into_inner() })
     }
 
     /// 바뀐 파일만 다시 읽는다. 지워진 파일은 뺀다.
@@ -180,8 +192,9 @@ impl Project {
                     self.others.insert(i, p.clone());
                 }
             } else if m.len() <= MAX_FILE
-                && let Some(src) = read_lossy(&full)
+                && let Some((src, old)) = read_source(&self.root, p)
             {
+                self.legacy |= old;
                 self.files.push(Arc::new(parse_file(p, &src)));
             }
         }

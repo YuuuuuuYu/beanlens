@@ -2,6 +2,7 @@
 
 use super::*;
 use gpui_kit::component::input::{GutterColumn, InputHitArea};
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::tooltip::Tooltip;
 use look::{icon, key, status_chip};
 
@@ -249,6 +250,7 @@ impl Workspace {
                     })
                     .separator();
                 let (look, mb, min, api) = (s.look, s.memory_budget_mb, s.agent_minutes, s.api_call);
+                let (rooted, output_view) = (this.root.is_some(), view.clone());
                 let (imported, view, place_view) = (s.imported.map(|i| i.name), view.clone(), view.clone());
                 menu.submenu(l.pick("화면", "Appearance"), window, cx, move |m, _, _| {
                     m.item(looks(l.pick("시스템에 맞춤", "Match system"), look == Look::System, |s| {
@@ -289,6 +291,11 @@ impl Workspace {
                             l.pick("내 Eclipse에서 가져오기", "Import from my Eclipse"),
                             Workspace::import_eclipse,
                         ))
+                })
+                .when(rooted, |m| {
+                    m.submenu(l.pick("출력 인코딩", "Output encoding"), window, cx, move |m, _, cx| {
+                        menu::output_items(&output_view, m, cx)
+                    })
                 })
                 .submenu(l.pick("에이전트 제한", "Agent limits"), window, cx, move |m, _, _| {
                     m.label(l.pick("메모리 예산(전체)", "Memory budget (total)"))
@@ -1221,7 +1228,14 @@ impl Workspace {
         panel = panel.children(failed);
         panel = panel.child(div().flex_1().min_h_0().map(|d| {
             match (term, nothing) {
-                (Some(term), _) => d.bg(t.background).child(term.clone()),
+                (Some(term), _) => d.bg(t.background).child({
+                    let (view, term) = (cx.entity(), term.clone());
+                    div()
+                        .id("terminal-menu")
+                        .size_full()
+                        .child(term.clone())
+                        .context_menu(move |menu, w, cx| menu::terminal_menu(&view, menu, &term, w, cx))
+                }),
                 (None, Some(cards)) => d.child(cards),
                 (None, None) => d
                     .flex()

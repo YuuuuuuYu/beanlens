@@ -2,9 +2,10 @@
 
 mod util;
 
+use beanlens_core::charset::{Charset, Stream, UTF_8, find};
 use beanlens_core::index::Index;
 use beanlens_core::project::{Project, canonical};
-use beanlens_core::run::{self, Launch, why};
+use beanlens_core::run::{self, Launch, RunKind, output, why};
 use beanlens_core::text::Lang;
 use beanlens_run::{JobState, Limits, Supervisor};
 use std::path::Path;
@@ -22,6 +23,29 @@ public class Tool {
     }
 }
 "#;
+
+/// 스프링 애플리케이션이 로그를 쓰는 여러 길. Java 8로도 컴파일되는 글만 쓴다.
+const TALK: &str = r#"package com.shop;
+import java.io.*;
+import java.nio.charset.Charset;
+public class Talk {
+    static void raw(String s, String charset) throws Exception {
+        FileOutputStream o = new FileOutputStream(FileDescriptor.out);
+        o.write((s + "\n").getBytes(charset));
+    }
+    public static void main(String[] args) throws Exception {
+        System.out.println("표준출력 주문 확인");
+        Thread.sleep(200);
+        System.err.println("표준오류 결제 실패");
+        Thread.sleep(200);
+        // logback의 기본은 자바의 기본 인코딩이고, UTF-8로 못 박아 두는 프로젝트도 많다.
+        raw("기본값 재고 부족", Charset.defaultCharset().name());
+        raw("고정 배송 시작", "UTF-8");
+        for (String a : args) System.out.println("인자[" + a + "]");
+    }
+}
+"#;
+const SAID: [&str; 4] = ["표준출력 주문 확인", "표준오류 결제 실패", "기본값 재고 부족", "고정 배송 시작"];
 
 fn have_gradle() -> bool {
     let program = if cfg!(windows) { "gradle.bat" } else { "gradle" };
@@ -68,10 +92,23 @@ fn plan(p: &Project, name: &str) -> Launch {
 }
 
 fn run(l: &Launch) -> String {
+    String::from_utf8_lossy(&run_with(l, None)).into_owned()
+}
+
+/// `e`로 맞춰 실행하고, 화면이 읽는 것처럼 읽는다.
+fn run_in(mut l: Launch, p: &Project, e: Charset) -> String {
+    output::apply(&mut l, e, p, &p.root.join(".work")).unwrap();
+    let b = run_with(&l, output::code_page(e));
+    let chosen = if cfg!(windows) { UTF_8 } else { e };
+    String::from_utf8_lossy(&Stream::new(Some(chosen), None).read(&b)).into_owned()
+}
+
+fn run_with(l: &Launch, code_page: Option<u32>) -> Vec<u8> {
     let out: Arc<Mutex<Vec<u8>>> = Default::default();
     let o = out.clone();
     let mut sup = Supervisor::new(Limits::default(), Arc::new(move |_, b| o.lock().unwrap().extend_from_slice(b)));
     let mut spec = spec(l);
+    spec.code_page = code_page;
     // Windows에서는 새 프로세스가 레지스트리에 적힌 환경을 받는다. 시험이 정한 Gradle과 자바를 쓰게 한다.
     for s in &mut spec.steps {
         s.env.extend(["PATH", "JAVA_HOME"].iter().filter_map(|k| Some((k.to_string(), std::env::var(k).ok()?))));
@@ -93,7 +130,7 @@ fn run(l: &Launch) -> String {
     // 마지막 출력이 들어올 틈을 준다.
     std::thread::sleep(Duration::from_millis(300));
     let all = out.lock().unwrap();
-    String::from_utf8_lossy(&all).into_owned()
+    all.clone()
 }
 
 #[test]
@@ -171,4 +208,66 @@ fn a_jar_can_stand_in_for_the_class_path() {
     let out = Command::new("java").env("CLASSPATH", &jar).arg("com.shop.Tool").current_dir(&root).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
     assert!(text.contains("] Lib"), "{text}");
+}
+
+#[test]
+fn korean_logs_arrive_intact_through_gradle() {
+    if !have_gradle() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let root = canonical(d.path()).unwrap().join("my shop");
+    // bootRun처럼 옵션을 통째로 바꾸는 작업
+    let serve = r#"
+tasks.create('serve', JavaExec) { t ->
+    t.classpath = sourceSets.main.runtimeClasspath
+    if (t.hasProperty('mainClass')) t.mainClass.set('com.shop.Talk') else t.main = 'com.shop.Talk'
+    t.jvmArgs = ['-Xmx64m']
+}
+"#;
+    write(&root, &[("tool/src/main/java/com/shop/Talk.java", TALK)]);
+    let p = project(&root, serve);
+    let configs = run::find(&p, &Index::build(&p), None);
+    let mut main = configs.configs.iter().find(|c| c.name == "module").unwrap().clone();
+    let RunKind::Main(m) = &mut main.kind else { panic!("{main:?}") };
+    m.class = "com.shop.Talk".into();
+    let task =
+        run::RunConfig { kind: RunKind::Gradle { tasks: vec![":tool:serve".into()] }, cwd: None, ..main.clone() };
+    let go = |c: &run::RunConfig, e| run_in(run::plan(c, &p, None, &p.root.join(".work"), Lang::Ko).unwrap(), &p, e);
+    // 빌드 파일에 인코딩을 적지 않았다. 컴파일도 소스대로 되어야 글이 온전하다.
+    for properties in ["", "org.gradle.jvmargs=-Dfile.encoding=UTF-8\n"] {
+        std::fs::write(root.join("gradle.properties"), properties).unwrap();
+        for c in [&main, &task] {
+            let text = go(c, UTF_8);
+            assert!(SAID.iter().all(|s| text.contains(s)), "{properties} {:?}\n{text}", c.kind);
+        }
+        let text = go(&main, find("EUC-KR").unwrap());
+        assert!(SAID[..3].iter().all(|s| text.contains(s)), "{properties}\n{text}");
+    }
+}
+
+#[test]
+fn korean_logs_arrive_intact_from_java() {
+    let javac = |c: &mut Command| c.status().is_ok_and(|s| s.success());
+    if !javac(Command::new("javac").arg("-version")) {
+        assert!(std::env::var_os("BEANLENS_NEED_JDK").is_none(), "javac가 필요하다");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let root = canonical(d.path()).unwrap().join("my shop");
+    write(&root, &[("src/Talk.java", TALK), ("out/keep.txt", "")]);
+    let src = root.join("src/Talk.java");
+    assert!(javac(Command::new("javac").args(["-encoding", "UTF-8", "-d"]).arg(root.join("out")).arg(src)));
+    // cmd를 거쳐도 인자가 그대로 닿아야 한다.
+    let args = ["a b", "x&y|z", r#"{"id":1}"#, "100%", "^<>", r"C:\d\", ""];
+    let mut argv: Vec<String> = vec!["java".into(), "com.shop.Talk".into()];
+    argv.extend(args.map(String::from));
+    let step = run::Step { argv, cwd: root.clone(), classpath: vec![root.join("out")], ..Default::default() };
+    let l = Launch { steps: vec![step], about: vec![] };
+    let p = Project { root: root.clone(), ..Default::default() };
+    let text = run_in(l.clone(), &p, UTF_8);
+    assert!(SAID.iter().all(|s| text.contains(s)), "{text}");
+    assert!(args.iter().all(|a| text.contains(&format!("인자[{a}]"))), "{text}");
+    let text = run_in(l, &p, find("EUC-KR").unwrap());
+    assert!(SAID[..3].iter().all(|s| text.contains(s)), "{text}");
 }

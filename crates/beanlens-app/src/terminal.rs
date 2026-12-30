@@ -1,15 +1,20 @@
 //! 작업 하나의 터미널 화면.
 
 use crate::keys;
+use crate::look::icon;
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Point as Cell, Side};
+use alacritty_terminal::index::{Column, Direction, Line, Point as Cell, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
 use alacritty_terminal::term::{Config, Term, TermMode, point_to_viewport, viewport_to_point};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
+use beanlens_core::charset::{self, Charset, Stream, UTF_8};
 use beanlens_core::text::Lang;
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex};
 use gpui_kit::*;
 use std::cell::RefCell;
 use std::ops::Range;
@@ -21,6 +26,23 @@ const HISTORY: usize = 5000;
 const FONT: Pixels = px(13.);
 const LINE: f32 = 1.35;
 const PAD: Pixels = px(8.);
+
+actions!(terminal, [CopyText, PasteText, FindText, ClearText]);
+
+pub fn bind_keys(cx: &mut App) {
+    let at = Some("Terminal");
+    macro_rules! key {
+        ($k:literal) => {
+            if cfg!(target_os = "macos") { concat!("cmd-", $k) } else { concat!("ctrl-shift-", $k) }
+        };
+    }
+    cx.bind_keys([
+        KeyBinding::new(key!("c"), CopyText, at),
+        KeyBinding::new(key!("v"), PasteText, at),
+        KeyBinding::new(key!("f"), FindText, at),
+        KeyBinding::new(key!("k"), ClearText, at),
+    ]);
+}
 
 /// 터미널이 되돌려 보내는 응답(커서 위치 질의 등)을 모은다.
 #[derive(Clone, Default)]
@@ -56,6 +78,18 @@ impl Dimensions for Size2 {
 pub enum TerminalEvent {
     Input(Vec<u8>),
     Resize { rows: u16, cols: u16 },
+    Cleared,
+}
+
+/// 출력에서 찾기
+struct Find {
+    input: Entity<InputState>,
+    /// 찾고 있는 글
+    text: SharedString,
+    regex: Option<RegexSearch>,
+    /// 지금 보는 것이 몇 번째인지와 모두 몇 개인지
+    at: Option<(usize, usize)>,
+    _sub: Subscription,
 }
 
 pub struct Terminal {
@@ -74,6 +108,10 @@ pub struct Terminal {
     pub lang: Lang,
     /// 방금 복사했다는 표시. 잠시 뒤에 사라진다
     copied: Option<Task<()>>,
+    stream: Stream,
+    /// 친 글을 보낼 인코딩
+    speaks: Charset,
+    find: Option<Find>,
 }
 
 impl EventEmitter<TerminalEvent> for Terminal {}
@@ -104,11 +142,23 @@ impl Terminal {
             scroll_rest: 0.,
             lang: Lang::En,
             copied: None,
+            stream: Stream::new(None, None),
+            speaks: UTF_8,
+            find: None,
         }
     }
 
+    /// 앞으로 나올 출력을 읽을 인코딩. 이미 나온 글은 그대로다.
+    pub fn set_charset(&mut self, chosen: Option<Charset>, project: Option<Charset>) {
+        // Windows에서는 콘솔이 코드 페이지대로 읽어 늘 UTF-8로 준다.
+        let chosen = if cfg!(windows) { Some(UTF_8) } else { chosen };
+        self.stream = Stream::new(chosen, project);
+        self.speaks = chosen.unwrap_or(UTF_8);
+    }
+
     pub fn output(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
-        self.parser.advance(&mut self.term, bytes);
+        let text = self.stream.read(bytes);
+        self.parser.advance(&mut self.term, &text);
         let r = std::mem::take(&mut *self.replies.0.lock().unwrap());
         if !r.is_empty() {
             cx.emit(TerminalEvent::Input(r));
@@ -122,12 +172,20 @@ impl Terminal {
         }
         self.term.selection = None;
         self.term.scroll_display(Scroll::Bottom);
+        let old = (self.speaks != UTF_8).then(|| std::str::from_utf8(&b).ok()).flatten();
+        let b = old.and_then(|t| charset::encode(t, self.speaks)).unwrap_or(b);
         cx.emit(TerminalEvent::Input(b));
         cx.notify();
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
-        let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) else { return };
+        if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
+            self.insert(&t, cx);
+        }
+    }
+
+    /// 붙여 넣은 것처럼 보낸다.
+    pub fn insert(&mut self, t: &str, cx: &mut Context<Self>) {
         let t = t.replace("\r\n", "\r").replace('\n', "\r");
         let b = if self.term.mode().contains(TermMode::BRACKETED_PASTE) {
             // 붙여 넣은 글 안의 끝 표시로 묶음을 빠져나가지 못하게 한다.
@@ -138,8 +196,22 @@ impl Terminal {
         self.input(b, cx);
     }
 
+    pub fn selected(&self) -> Option<String> {
+        self.term.selection_to_string().filter(|s| !s.is_empty())
+    }
+
     fn copy(&mut self, cx: &mut Context<Self>) -> bool {
-        match self.term.selection_to_string().filter(|s| !s.is_empty()) {
+        let text = self.selected();
+        self.copy_text(text, cx)
+    }
+
+    pub fn copy_all(&mut self, cx: &mut Context<Self>) {
+        let text = self.all_text().trim_matches('\n').to_string();
+        self.copy_text(Some(text).filter(|t| !t.is_empty()), cx);
+    }
+
+    fn copy_text(&mut self, text: Option<String>, cx: &mut Context<Self>) -> bool {
+        match text {
             Some(s) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(s));
                 self.copied = Some(cx.spawn(async move |this, cx| {
@@ -156,19 +228,189 @@ impl Terminal {
         }
     }
 
+    /// 전체 화면 프로그램(vim, less)이 떠 있는가. 그 화면은 프로그램의 것이다
+    pub fn is_full_screen(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.term.grid().history_size() == 0 && self.all_text().trim().is_empty()
+    }
+
+    pub fn is_at_bottom(&self) -> bool {
+        self.term.grid().display_offset() == 0
+    }
+
+    pub fn scroll_to_end(&mut self, cx: &mut Context<Self>) {
+        self.term.scroll_display(Scroll::Bottom);
+        cx.notify();
+    }
+
+    /// 지나간 출력까지 모두 지운다. 커서가 있는 줄은 프롬프트나 치던 글이므로 맨 위로 옮겨 남긴다.
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        if self.is_full_screen() {
+            return;
+        }
+        let cursor = self.term.grid().cursor.point;
+        let up = self.term.line_search_left(cursor).line.0.max(0);
+        let rows = Line(0)..Line(self.size.rows as i32);
+        let g = self.term.grid_mut();
+        g.scroll_up(&rows, up as usize);
+        g.cursor.point.line -= up;
+        g.clear_history();
+        self.term.selection = None;
+        self.scroll_rest = 0.;
+        if let Some(f) = &mut self.find {
+            f.at = None;
+        }
+        cx.emit(TerminalEvent::Cleared);
+        cx.notify();
+    }
+
+    /// 창의 이 자리에 있는 줄. 화면 폭 때문에 나뉜 줄은 이어 붙인다.
+    pub fn line_at(&self, p: Point<Pixels>) -> Option<String> {
+        let shown = size(self.cell.width * self.size.cols as f32, self.cell.height * self.size.rows as f32);
+        if !Bounds::new(self.origin, shown).contains(&p) {
+            return None;
+        }
+        let (at, _) = self.hit(p);
+        Some(self.term.bounds_to_string(self.term.line_search_left(at), self.term.line_search_right(at)))
+    }
+
+    // ── 찾기 ────────────────────────────────────────────────
+
+    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let asked = self.selected().filter(|t| !t.contains('\n'));
+        if self.find.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(self.lang.pick("찾기", "Find")));
+            let _sub = cx.subscribe(&input, |t: &mut Self, _, e: &InputEvent, cx| match e {
+                // 엔터를 쳐도 바뀌었다고 알려 온다.
+                InputEvent::Change if t.find.as_ref().is_some_and(|f| f.input.read(cx).value() != f.text) => t.look(cx),
+                InputEvent::PressEnter { shift, .. } => t.step(*shift, cx),
+                _ => {}
+            });
+            self.find = Some(Find { input, text: "".into(), regex: None, at: None, _sub });
+        }
+        let Some(input) = self.find.as_ref().map(|f| f.input.clone()) else { return };
+        input.update(cx, |i, cx| {
+            if let Some(t) = asked {
+                i.set_value(t, window, cx);
+            }
+            i.focus(window, cx);
+        });
+        self.look(cx);
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find = None;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// 친 글을 찾아 가장 최근 것으로 간다.
+    fn look(&mut self, cx: &mut Context<Self>) {
+        let Some(f) = &mut self.find else { return };
+        f.text = f.input.read(cx).value();
+        let escape = |c: char| c.is_ascii_punctuation().then_some('\\').into_iter().chain([c]);
+        let text: String = f.text.chars().flat_map(escape).collect();
+        f.regex = if text.is_empty() { None } else { RegexSearch::new(&text).ok() };
+        (f.at, self.term.selection) = (None, None);
+        self.step(false, cx);
+    }
+
+    fn matches(&mut self, from: Line, to: Line) -> Vec<Match> {
+        let Some(r) = self.find.as_mut().and_then(|f| f.regex.as_mut()) else { return vec![] };
+        let (from, to) = (Cell::new(from, Column(0)), Cell::new(to, self.term.last_column()));
+        RegexIter::new(from, to, Direction::Right, &self.term, r).collect()
+    }
+
+    /// 위로(`down`이면 아래로) 다음 것. 끝에 닿으면 반대쪽에서 잇는다. 지금 보는 것은 고른 글로 두어, 출력이 더 나와도
+    /// 따라 움직이고 바로 복사할 수 있다.
+    fn step(&mut self, down: bool, cx: &mut Context<Self>) {
+        cx.notify();
+        let g = self.term.grid();
+        let all = self.matches(g.topmost_line(), g.bottommost_line());
+        let here = self.term.selection.as_ref().and_then(|s| s.to_range(&self.term)).map(|r| r.start);
+        let last = all.len().wrapping_sub(1);
+        let next = match here {
+            Some(h) if down => all.iter().position(|m| *m.start() > h).unwrap_or(0),
+            Some(h) => all.iter().rposition(|m| *m.start() < h).unwrap_or(last),
+            None => last,
+        };
+        let Some(f) = &mut self.find else { return };
+        f.at = f.regex.is_some().then_some((if all.is_empty() { 0 } else { next + 1 }, all.len()));
+        if let Some(m) = all.get(next) {
+            let mut s = Selection::new(SelectionType::Simple, *m.start(), Side::Left);
+            s.update(*m.end(), Side::Right);
+            self.term.selection = Some(s);
+            self.term.scroll_to_point(*m.start());
+        }
+    }
+
+    fn find_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let f = self.find.as_ref()?;
+        let l = self.lang;
+        let t = cx.theme();
+        let none = f.at.is_some_and(|a| a.1 == 0);
+        let button =
+            |id: &'static str, i: IconName, name: &'static str| Button::new(id).ghost().xsmall().icon(i).tooltip(name);
+        Some(
+            h_flex()
+                .id("find")
+                .occlude()
+                .absolute()
+                .top_2()
+                .right_3()
+                .w(px(300.))
+                .max_w_full()
+                .p_1()
+                .gap_1()
+                .items_center()
+                .rounded(t.radius)
+                .border_1()
+                .border_color(t.border)
+                .bg(t.popover)
+                .shadow_md()
+                .text_size(px(12.))
+                .capture_key_down(cx.listener(|t, e: &KeyDownEvent, w, cx| {
+                    if e.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        t.close_find(w, cx);
+                    }
+                }))
+                .child(icon("search").size(px(13.)).flex_none().text_color(t.muted_foreground))
+                .child(div().flex_1().min_w_0().child(Input::new(&f.input).xsmall().appearance(false)))
+                .children(f.at.map(|(i, n)| {
+                    let color = if none { t.danger } else { t.muted_foreground };
+                    div().flex_none().text_color(color).child(format!("{i}/{n}"))
+                }))
+                .child(
+                    button("find-up", IconName::ChevronUp, l.pick("위로", "Previous"))
+                        .on_click(cx.listener(|t, _, _, cx| t.step(false, cx))),
+                )
+                .child(
+                    button("find-down", IconName::ChevronDown, l.pick("아래로", "Next"))
+                        .on_click(cx.listener(|t, _, _, cx| t.step(true, cx))),
+                )
+                .child(
+                    button("find-close", IconName::Close, l.pick("닫기", "Close"))
+                        .on_click(cx.listener(|t, _, w, cx| t.close_find(w, cx))),
+                ),
+        )
+    }
+
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         let m = &k.modifiers;
         let mac = cfg!(target_os = "macos");
-        let edit = if mac { m.platform } else { m.control && m.shift };
         let insert = !mac && k.key == "insert" && !m.alt;
         // 고른 글이 있을 때만 Ctrl+C가 복사다. 없으면 실행 중인 프로그램에 보낸다.
         let plain = !mac && m.control && !m.shift && !m.alt && k.key == "c" && self.term.selection.is_some();
         if plain && self.copy(cx) {
             self.term.selection = None;
-        } else if (edit && k.key == "c") || (insert && m.control && !m.shift) {
+        } else if insert && m.control && !m.shift {
             self.copy(cx);
-        } else if (edit && k.key == "v") || (insert && m.shift && !m.control) {
+        } else if insert && m.shift && !m.control {
             self.paste(cx);
         } else if m.shift && matches!(k.key.as_str(), "pageup" | "pagedown") {
             self.term.scroll_display(if k.key == "pageup" { Scroll::PageUp } else { Scroll::PageDown });
@@ -276,7 +518,9 @@ impl Terminal {
         }
     }
 
-    fn snapshot(&self, dark: bool, fg: Hsla, bg: Hsla, selection: Hsla) -> Frame {
+    fn snapshot(&mut self, dark: bool, fg: Hsla, bg: Hsla, selection: Hsla, hit: Hsla) -> Frame {
+        let top = -(self.term.grid().display_offset() as i32);
+        let hits = self.matches(Line(top), Line(top + self.size.rows as i32 - 1));
         let content = self.term.renderable_content();
         let offset = content.display_offset;
         let sel = content.selection;
@@ -295,7 +539,13 @@ impl Terminal {
             if c.flags.contains(Flags::DIM) {
                 a.a *= 0.65;
             }
-            let back = if sel.is_some_and(|s| s.contains(i.point)) { Some(selection) } else { (b != bg).then_some(b) };
+            let back = if sel.is_some_and(|s| s.contains(i.point)) {
+                Some(selection)
+            } else if hits.iter().any(|m| m.contains(&i.point)) {
+                Some(hit)
+            } else {
+                (b != bg).then_some(b)
+            };
             if let Some(b) = back {
                 match f.backs.last_mut() {
                     Some((r, _, end, x)) if *r == row && *end == col && *x == b => *end = col + 1,
@@ -507,7 +757,8 @@ impl Render for Terminal {
         let paint_view = view.clone();
         let frame: Rc<RefCell<Option<Frame>>> = Rc::default();
         let paint_frame = frame.clone();
-        div()
+        let find = self.find_bar(cx);
+        let screen = div()
             .id("terminal")
             .key_context("Terminal")
             .track_focus(&self.focus)
@@ -515,7 +766,14 @@ impl Render for Terminal {
             .bg(cx.theme().background)
             .cursor_text()
             .on_key_down(cx.listener(Self::key))
+            .on_action(cx.listener(|t, _: &CopyText, _, cx| {
+                t.copy(cx);
+            }))
+            .on_action(cx.listener(|t, _: &PasteText, _, cx| t.paste(cx)))
+            .on_action(cx.listener(|t, _: &FindText, w, cx| t.open_find(w, cx)))
+            .on_action(cx.listener(|t, _: &ClearText, _, cx| t.clear(cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(|t, _, w, cx| t.focus.focus(w, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_scroll(cx.listener(Self::wheel))
             .relative()
@@ -542,9 +800,10 @@ impl Render for Terminal {
                         let cell = size(w, (FONT * LINE).round());
                         let t = cx.theme();
                         let (dark, fg, bg, sel) = (t.is_dark(), t.foreground, t.background, t.selection);
+                        let hit = t.warning.opacity(0.3);
                         view.update(cx, |v, cx| {
                             v.layout(bounds, cell, cx);
-                            *frame.borrow_mut() = Some(v.snapshot(dark, fg, bg, sel));
+                            *frame.borrow_mut() = Some(v.snapshot(dark, fg, bg, sel, hit));
                         });
                     },
                     move |bounds, _, window, cx| {
@@ -553,7 +812,9 @@ impl Render for Terminal {
                     },
                 )
                 .size_full(),
-            )
+            );
+        // 찾는 칸은 터미널 밖에 둔다. 안에 있으면 친 글이 실행 중인 프로그램에도 간다.
+        div().size_full().relative().child(screen).children(find)
     }
 }
 
@@ -637,7 +898,10 @@ mod tests {
     type Sent = Rc<RefCell<String>>;
 
     fn open(cx: &mut TestAppContext) -> (Entity<Terminal>, Sent, &mut VisualTestContext) {
-        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            super::bind_keys(cx);
+        });
         let (t, cx) = cx.add_window_view(|_, cx| Terminal::new(cx));
         let sent = Sent::default();
         let s = sent.clone();
@@ -748,6 +1012,90 @@ mod tests {
         cx.simulate_mouse_up(point(o.x, px(-20.)), l, m);
         let s = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
         assert_eq!(s.lines().count(), 4, "{s}");
+    }
+
+    #[gpui_kit::test]
+    fn clearing_keeps_only_the_line_being_typed(cx: &mut TestAppContext) {
+        let (t, sent, cx) = open(cx);
+        let lines: String = (0..200).map(|i| format!("line{i}\r\n")).collect();
+        t.update(cx, |t, cx| t.output(format!("{lines}$ 주문").as_bytes(), cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-k" } else { "ctrl-shift-k" });
+        assert_eq!(t.read_with(cx, |t, _| t.all_text()).trim_end(), "$ 주문");
+        assert_eq!(*sent.borrow(), "", "실행 중인 프로그램에는 보내지 않는다");
+        // 커서도 함께 옮겨야 다음 글이 이어진다.
+        t.update(cx, |t, cx| t.output(" 확인\r\nnext".as_bytes(), cx));
+        assert_eq!(t.read_with(cx, |t, _| t.all_text()).trim_end(), "$ 주문 확인\nnext");
+        // 전체 화면 프로그램의 화면은 건드리지 않는다.
+        t.update(cx, |t, cx| t.output(b"\x1b[?1049hvim\r\nx", cx));
+        t.update(cx, |t, cx| t.clear(cx));
+        assert!(t.read_with(cx, |t, _| t.text()).contains("vim"));
+    }
+
+    #[gpui_kit::test]
+    fn finds_from_the_latest_and_wraps_around(cx: &mut TestAppContext) {
+        let (t, sent, cx) = open(cx);
+        let lines: String =
+            (0..200).map(|i| format!("{i} {}\r\n", if i % 50 == 0 { "주문 a.b" } else { "a-b" })).collect();
+        t.update(cx, |t, cx| t.output(lines.as_bytes(), cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-shift-f" });
+        cx.run_until_parked();
+        cx.simulate_input("문 a.b");
+        cx.run_until_parked();
+        let now = |t: &Entity<Terminal>, cx: &mut VisualTestContext| {
+            let r = t.read_with(cx, |t, _| {
+                let r = t.term.selection.as_ref().unwrap().to_range(&t.term).unwrap();
+                let line = t.term.bounds_to_string(t.term.line_search_left(r.start), r.end);
+                (line, t.find.as_ref().unwrap().at)
+            });
+            (r.0, r.1.unwrap())
+        };
+        assert_eq!(now(&t, cx), ("150 주문 a.b".into(), (4, 4)));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(now(&t, cx), ("100 주문 a.b".into(), (3, 4)));
+        // 그 사이 출력이 더 나와도 보던 자리에서 잇는다.
+        t.update(cx, |t, cx| t.output("tail\r\n".repeat(30).as_bytes(), cx));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(now(&t, cx), ("50 주문 a.b".into(), (2, 4)));
+        cx.simulate_keystrokes("enter enter");
+        assert_eq!(now(&t, cx), ("150 주문 a.b".into(), (4, 4)));
+        cx.simulate_keystrokes("shift-enter");
+        assert_eq!(now(&t, cx), ("0 주문 a.b".into(), (1, 4)));
+        cx.simulate_input("없음");
+        cx.run_until_parked();
+        assert_eq!(t.read_with(cx, |t, _| t.find.as_ref().unwrap().at), Some((0, 0)));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(t.read_with(cx, |t, _| t.find.is_none()));
+        assert_eq!(*sent.borrow(), "", "찾는 글은 프로그램에 가지 않는다");
+        cx.simulate_input("x");
+        assert_eq!(*sent.borrow(), "x");
+    }
+
+    #[cfg(not(windows))]
+    #[gpui_kit::test]
+    fn speaks_the_chosen_encoding(cx: &mut TestAppContext) {
+        use beanlens_core::charset::{encode, find};
+        let (t, _, cx) = open(cx);
+        let bytes = Rc::new(RefCell::new(vec![]));
+        let b = bytes.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&t, move |_, e: &TerminalEvent, _| {
+                if let TerminalEvent::Input(i) = e {
+                    b.borrow_mut().extend_from_slice(i);
+                }
+            })
+            .detach()
+        });
+        let kr = find("EUC-KR").unwrap();
+        // 고르지 않아도 EUC-KR 로그를 읽는다.
+        t.update(cx, |t, cx| t.output(&encode("주문 확인\r\n", kr).unwrap(), cx));
+        t.update(cx, |t, _| t.set_charset(Some(kr), None));
+        t.update(cx, |t, cx| t.output(&encode("체크\r\n", kr).unwrap(), cx));
+        assert_eq!(t.read_with(cx, |t, _| t.all_text()).trim_end(), "주문 확인\n체크");
+        cx.simulate_input("한글");
+        assert_eq!(*bytes.borrow(), encode("한글", kr).unwrap());
     }
 
     #[gpui_kit::test]

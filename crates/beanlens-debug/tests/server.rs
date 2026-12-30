@@ -2,10 +2,11 @@
 
 mod util;
 
+use beanlens_core::charset::UTF_8;
 use beanlens_core::index::Index;
 use beanlens_core::project::Project;
 use beanlens_core::run::server::{self, Tomcat};
-use beanlens_core::run::{self, Launch, RunConfig};
+use beanlens_core::run::{self, Launch, RunConfig, output};
 use beanlens_core::text::Lang;
 use beanlens_debug::*;
 use beanlens_run::{JobId, JobState, Limits, Supervisor};
@@ -30,6 +31,8 @@ public class Hello extends HttpServlet {
             jndi = e.toString();
         }
         String text = com.shop.Lib.name() + "|" + System.getenv("UPLOAD") + "|" + System.getProperty("my.opt") + "|" + jndi; // break:text
+        System.out.println("표준출력 주문 확인");
+        java.util.logging.Logger.getLogger("shop").info("톰캣로그 배송 시작");
         r.getWriter().print("[" + text + "|" + q.getContextPath() + "]");
     }
 }
@@ -143,6 +146,7 @@ fn start(l: &Launch) -> App {
     let o = out.clone();
     let mut sup = Supervisor::new(Limits::default(), Arc::new(move |_, b| o.lock().unwrap().extend_from_slice(b)));
     let mut spec = spec(l);
+    spec.code_page = output::code_page(UTF_8);
     // Windows에서는 새 프로세스가 레지스트리에 적힌 환경을 받는다. 시험이 정한 것을 쓰게 한다.
     for s in &mut spec.steps {
         for k in ["PATH", "JAVA_HOME", "JRE_HOME"] {
@@ -187,13 +191,17 @@ fn get(port: u16, path: &str) -> String {
 
 fn serves(p: &Project, t: &Tomcat, port: u16) {
     let c = config(p, t);
-    let l = run::plan(&c, p, None, &p.root.join(".work"), Lang::Ko).unwrap();
+    let work = p.root.join(".work");
+    let mut l = run::plan(&c, p, None, &work, Lang::Ko).unwrap();
+    output::apply(&mut l, UTF_8, p, &work).unwrap();
     assert!(l.about.iter().any(|a| a.contains(&format!("http://localhost:{port}/shop/"))), "{:?}", l.about);
     let mut app = start(&l);
     app.wait("Server startup in");
     let got = get(port, "/shop/hello");
     let want = format!("[lib|{}/../upload|x y|a & b|/shop]", p.root.display());
     assert!(got.contains(&want), "{got}\n바란 것 {want}\n{}", app.text());
+    app.wait("표준출력 주문 확인");
+    app.wait("톰캣로그 배송 시작");
 }
 
 #[test]

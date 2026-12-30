@@ -570,8 +570,8 @@ pub(super) fn copy_conf(from: &Path, to: &Path) -> std::io::Result<()> {
             if n != "Catalina" {
                 copy_conf(&p, &to.join(n))?;
             }
-        } else if n == "logging.properties" && cfg!(windows) {
-            // 한글 Windows의 콘솔은 UTF-8이 아니라서, 이 줄이 있으면 로그의 한글이 깨진다.
+        } else if n == "logging.properties" {
+            // 콘솔의 인코딩은 띄울 때 자바의 기본 인코딩으로 정한다. 여기에 따로 적혀 있으면 어긋난다.
             let t = std::fs::read(&p)?;
             let t = String::from_utf8_lossy(&t);
             let keep = |l: &&str| !l.trim_start().starts_with("java.util.logging.ConsoleHandler.encoding");

@@ -52,6 +52,7 @@ fn app(root: &Path) {
     s.d.send(Command::Continue);
     s.wait_text("Tomcat started on port ");
     s.wait_text("Started ShopApplication");
+    s.wait_text("주문 서버 준비");
     assert!(s.text().contains("\"local\""), "프로필이 전달되지 않았다");
     let text = s.text();
     let port: u16 = text

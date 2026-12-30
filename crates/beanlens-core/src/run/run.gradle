@@ -9,12 +9,60 @@ def mainClassName = value('MAIN')
 def moduleDir = value('MODULE')
 def debug = value('DEBUG')
 
-// IDE에만 정해 둔 소스 인코딩. 빌드 파일에 적혀 있으면 그것을 따른다.
-if (value('ENCODING')) {
+// 소스의 인코딩. 빌드 파일에 적혀 있으면 그것을 따른다. 자바의 기본 인코딩과 같으면 적지 않아야 다시 컴파일하지 않는다.
+def source = value('ENCODING')
+if (source && java.nio.charset.Charset.forName(source) != java.nio.charset.Charset.defaultCharset()) {
     allprojects { p ->
+        // 빌드 파일보다 먼저 정해서, 빌드 파일에 적힌 것이 이긴다.
+        p.tasks.withType(AbstractCopyTask).all { t -> t.filteringCharset = source }
         p.afterEvaluate {
-            p.tasks.withType(JavaCompile) { t -> if (!t.options.encoding) t.options.encoding = value('ENCODING') }
+            p.tasks.withType(JavaCompile) { t -> if (!t.options.encoding) t.options.encoding = source }
         }
+    }
+}
+
+// 애플리케이션이 내보내는 글의 인코딩을 맞춘다. 실행하기 바로 전에 정해서, 빌드 파일이 옵션을 통째로 바꿔도 남고
+// 이미 끝난 테스트를 다시 돌리지도 않는다.
+def out = value('OUT')
+def speak = { t ->
+    if (!out) return
+    def name = out
+    t.doFirst {
+        def usual = java.nio.charset.Charset.defaultCharset()
+        // 직접 정한 것이 있으면 그것을 쓴다.
+        if (it.defaultCharacterEncoding == null || it.defaultCharacterEncoding == usual.name()) it.defaultCharacterEncoding = name
+        for (k in ['sun.stdout', 'sun.stderr', 'stdout', 'stderr']) {
+            if (!it.systemProperties.containsKey(k + '.encoding')) it.systemProperty(k + '.encoding', name)
+        }
+        // Gradle은 이 출력을 자기 기본 인코딩으로 읽는다. 둘이 다르면 글자로 풀어서 넘긴다.
+        def from = java.nio.charset.Charset.forName(name)
+        if (from == usual || !(it instanceof JavaExec)) return
+        def wrap = { PrintStream to ->
+            def replace = java.nio.charset.CodingErrorAction.REPLACE
+            def decoder = from.newDecoder().onMalformedInput(replace).onUnmappableCharacter(replace)
+            def rest = new ByteArrayOutputStream()
+            new OutputStream() {
+                void write(int b) { write([b] as byte[], 0, 1) }
+
+                void write(byte[] b, int at, int n) {
+                    rest.write(b, at, n)
+                    def bytes = java.nio.ByteBuffer.wrap(rest.toByteArray())
+                    def chars = java.nio.CharBuffer.allocate(bytes.remaining() + 1)
+                    decoder.decode(bytes, chars, false)
+                    // 글자 중간에서 잘렸으면 나머지를 기다린다.
+                    rest.reset()
+                    rest.write(bytes.array(), bytes.position(), bytes.remaining())
+                    chars.flip()
+                    to.print(chars.toString())
+                }
+
+                void flush() { to.flush() }
+            }
+        }
+        // 빌드 파일이 출력을 다른 곳으로 보냈으면 그대로 둔다.
+        def untouched = { o, usually -> o == null || o.is(usually) || o.class.name.contains('SafeStreams') }
+        if (untouched(it.standardOutput, System.out)) it.standardOutput = wrap(System.out)
+        if (untouched(it.errorOutput, System.err)) it.errorOutput = wrap(System.err)
     }
 }
 
@@ -75,21 +123,25 @@ if (mainClassName && moduleDir) {
                 if (value('JAVA')) t.executable = value('JAVA')
                 t.environment = clean(t.environment)
                 t.standardInput = System.in
+                speak(t)
                 shorten(t, p.files(new File(t.temporaryDir, 'classpath.jar')))
             }
         }
     }
-} else if (debug) {
-    // 사용자가 고른 작업에만 디버거를 붙인다. 코드 생성 같은 다른 JavaExec는 그대로 둔다.
+} else if (debug || out) {
+    // 사용자가 고른 작업만 바꾼다. 코드 생성 같은 다른 JavaExec는 그대로 둔다.
     def asked = gradle.startParameter.taskNames.collect { it.tokenize(':') }.findAll { it }.collect { it.last() }
     allprojects { p ->
         p.tasks.withType(JavaExec).all { t ->
-            if (asked.contains(t.name)) {
-                t.jvmArgs debug
-                t.environment = clean(t.environment)
-            }
+            if (!asked.contains(t.name)) return
+            speak(t)
+            if (!debug) return
+            t.jvmArgs debug
+            t.environment = clean(t.environment)
         }
         p.tasks.withType(Test).all { t ->
+            speak(t)
+            if (!debug) return
             t.jvmArgs debug
             t.maxParallelForks = 1
             t.outputs.upToDateWhen { false }

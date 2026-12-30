@@ -4,6 +4,8 @@
 //! - 메모리 예산을 넘는 동안 새 작업을 시작하지 않는다.
 //! - 작업이 끝나거나 멈추면 그 작업이 띄운 프로세스를 모두 정리한다.
 
+#[cfg(windows)]
+use portable_pty::SlavePty;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -18,8 +20,8 @@ pub type JobId = u64;
 /// 번호가 표식에 들어가므로 프로그램 전체에서 겹치지 않아야 한다.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// 종료 신호를 보낸 뒤 강제로 끝내기까지 기다리는 시간
-const GRACE: Duration = Duration::from_secs(3);
+/// 종료 신호를 보낸 뒤 강제로 끝내기까지 기다리는 시간. Windows에는 부드러운 신호가 없어 기다릴 것도 없다
+const GRACE: Duration = Duration::from_secs(if cfg!(windows) { 0 } else { 3 });
 
 /// 작업이 띄운 프로세스에 남기는 표식. 부모와 연결을 끊은 데몬(예: Gradle)도 이것으로 찾는다.
 const MARK: &str = "BEANLENS_JOB";
@@ -71,6 +73,8 @@ pub struct JobSpec {
     /// 넘으면 작업을 끝낸다(바이트)
     pub memory_limit: Option<u64>,
     pub time_limit: Option<Duration>,
+    /// Windows 콘솔의 코드 페이지. 없으면 시스템의 것을 쓴다. 다른 운영체제에서는 쓰지 않는다
+    pub code_page: Option<u32>,
     pub rows: u16,
     pub cols: u16,
 }
@@ -137,6 +141,9 @@ struct Running {
     child: Box<dyn Child + Send + Sync>,
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
+    /// 같은 콘솔에서 `cls`를 부를 때 쓴다
+    #[cfg(windows)]
+    slave: Box<dyn SlavePty + Send>,
     /// 한 번이라도 본 자손. 시작 시각을 함께 두어 번호가 재사용된 다른 프로세스를 건드리지 않는다.
     seen: HashMap<Pid, u64>,
     kill_at: Option<Instant>,
@@ -206,6 +213,7 @@ impl Supervisor {
         id
     }
 
+    /// 정리하는 중에 또 부르면 더 기다리지 않고 끝낸다.
     pub fn stop(&mut self, id: JobId) {
         let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) else { return };
         match j.state {
@@ -214,7 +222,14 @@ impl Supervisor {
                 self.refresh();
                 self.end(id, End::Stopped);
             }
-            _ => {}
+            JobState::Ending(_) => {
+                if let Some(r) = &mut j.run {
+                    r.kill_at = Some(Instant::now());
+                }
+                self.refresh();
+                self.check(id);
+            }
+            JobState::Done(_) => {}
         }
         self.start_waiting();
     }
@@ -229,6 +244,24 @@ impl Supervisor {
             let _ = r.writer.write_all(bytes);
             let _ = r.writer.flush();
         }
+    }
+
+    /// 터미널의 화면을 지웠다고 알린다. Windows의 콘솔은 자기 화면을 따로 기억하고 커서의 자리를 절대 좌표로 말해서,
+    /// 함께 지우지 않으면 다음 글이 엉뚱한 줄에 나온다.
+    pub fn clear(&mut self, id: JobId) {
+        #[cfg(windows)]
+        if let Some((j, r)) = self.jobs.iter_mut().find(|j| j.id == id).and_then(|j| Some((&j.spec, j.run.as_mut()?))) {
+            // 입력을 기다리는 셸이면 직접 지우게 해야 프롬프트가 다시 나온다. 치던 글은 앞뒤로 지우고 부른다.
+            if j.command.is_empty() && j.steps.is_empty() && r.seen.len() <= 1 {
+                let _ = r.writer.write_all(b"\x1b[1;5F\x1b[1;5Hcls\r").and_then(|_| r.writer.flush());
+            } else {
+                let mut c = CommandBuilder::new("cmd.exe");
+                c.args(["/D", "/C", "cls"]);
+                let _ = r.slave.spawn_command(c);
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = id;
     }
 
     pub fn resize(&mut self, id: JobId, rows: u16, cols: u16) {
@@ -478,15 +511,33 @@ fn size(rows: u16, cols: u16) -> PtySize {
     PtySize { rows: rows.max(2), cols: cols.max(10), pixel_width: 0, pixel_height: 0 }
 }
 
-/// 자손부터 보낸다. Windows처럼 신호가 없는 곳에서는 바로 끝낸다.
+/// 프로세스 하나를 바로 끝낸다. sysinfo는 하나마다 `taskkill.exe`를 띄우고 끝나기를 기다려서, 자식이 많은
+/// 에이전트를 멈추면 그동안 화면이 굳는다.
+#[cfg(windows)]
+fn kill(pid: Pid) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+    // SAFETY: 연 핸들은 여기서만 쓰고 닫는다.
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE, 0, pid.as_u32());
+        if !h.is_null() {
+            TerminateProcess(h, 1);
+            CloseHandle(h);
+        }
+    }
+}
+
+/// 자손부터 보낸다. Windows에는 신호가 없으므로 바로 끝낸다.
 fn signal(sys: &System, r: &mut Running, s: Signal) {
     let root = r.child.process_id().map(Pid::from_u32);
     let mut pids: Vec<Pid> = r.seen.keys().copied().collect();
     pids.sort_by_key(|p| Some(*p) == root);
     for pid in pids {
-        if let Some(p) = sys.process(pid).filter(|p| r.seen.get(&pid) == Some(&p.start_time()))
-            && p.kill_with(s).is_none()
-        {
+        let Some(p) = sys.process(pid).filter(|p| r.seen.get(&pid) == Some(&p.start_time())) else { continue };
+        #[cfg(windows)]
+        kill(p.pid());
+        #[cfg(not(windows))]
+        if p.kill_with(s).is_none() {
             p.kill();
         }
     }
@@ -519,12 +570,51 @@ fn batch_line(argv: &[String]) -> String {
     argv.iter().map(quote).collect::<Vec<_>>().join(" ")
 }
 
+/// 배치 파일이 아닌 프로그램을 cmd에서 부르는 한 줄. 인자는 프로그램이 풀 따옴표로 감싸고, cmd가 읽는 글자는
+/// 모두 `^`로 막는다.
+fn program_line(argv: &[String]) -> String {
+    let mut out = format!("\"{}\"", argv[0]);
+    for a in &argv[1..] {
+        let mut q = String::new();
+        let mut slashes = 0;
+        for c in a.chars() {
+            // 따옴표 앞의 `\`만 두 배로 적는다.
+            match c {
+                '\\' => slashes += 1,
+                '"' => q.push_str(&"\\".repeat(slashes * 2 + 1)),
+                _ => q.push_str(&"\\".repeat(slashes)),
+            }
+            if c != '\\' {
+                slashes = 0;
+                q.push(c);
+            }
+        }
+        let plain = !a.is_empty() && !a.contains([' ', '\t', '"']);
+        q.push_str(&"\\".repeat(if plain { slashes } else { slashes * 2 }));
+        let q = if plain { q } else { format!("\"{q}\"") };
+        out.push(' ');
+        for c in q.chars() {
+            if "()%!^\"<>&|".contains(c) {
+                out.push('^');
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn is_batch(program: &str) -> bool {
     let p = program.to_ascii_lowercase();
     p.ends_with(".bat") || p.ends_with(".cmd")
 }
 
-fn step_command(s: &Step) -> Result<CommandBuilder, String> {
+/// `COMMAND`에 담은 것을 부르는 cmd의 명령. 콘솔의 코드 페이지를 먼저 바꾼다.
+fn cmd_line(code_page: Option<u32>) -> String {
+    let first = code_page.map(|n| format!("chcp {n}>nul&")).unwrap_or_default();
+    format!("{first}%{COMMAND}%")
+}
+
+fn step_command(s: &Step, code_page: Option<u32>) -> Result<CommandBuilder, String> {
     let mut argv = s.argv.clone();
     let program = argv.first_mut().ok_or("실행할 프로그램이 없습니다")?;
     let mut c = CommandBuilder::new(&*program);
@@ -535,9 +625,15 @@ fn step_command(s: &Step) -> Result<CommandBuilder, String> {
         if let Some(p) = c.get_env("PATH").and_then(|path| windows_program(program, path)) {
             *program = p.to_string_lossy().into_owned();
         }
-        if is_batch(program) {
-            c.env(COMMAND, batch_line(&argv));
-            argv = ["cmd.exe", "/D", "/C", &format!("%{COMMAND}%")].map(String::from).to_vec();
+        let line = match (is_batch(program), code_page) {
+            (true, _) => Some(batch_line(&argv)),
+            // cmd의 한 줄은 8,191자까지다. 넘으면 코드 페이지를 포기하고 바로 부른다.
+            (false, Some(_)) => Some(program_line(&argv)).filter(|l| l.len() < 8000),
+            _ => None,
+        };
+        if let Some(l) = line {
+            c.env(COMMAND, l);
+            argv = ["cmd.exe", "/D", "/C", &cmd_line(code_page)].map(String::from).to_vec();
         }
         c.get_argv_mut()[0] = argv[0].clone().into();
     }
@@ -636,13 +732,15 @@ fn spawn(spec: &JobSpec, step: usize, id: JobId, on_output: OnOutput) -> Result<
     }
     let pty = native_pty_system().openpty(size(spec.rows, spec.cols)).map_err(|e| e.to_string())?;
     let mut c = if let Some(s) = direct {
-        step_command(s)?
+        step_command(s, spec.code_page)?
     } else if cfg!(windows) {
         let mut c = CommandBuilder::new("cmd.exe");
         if !spec.command.is_empty() {
             // 인자로 넘기면 따옴표가 `\"`로 바뀌어 cmd가 알아듣지 못한다. 변수로 넘기면 적은 그대로 읽는다.
             c.env(COMMAND, &spec.command);
-            c.args(["/C", &format!("%{COMMAND}%")]);
+            c.args(["/C", &cmd_line(spec.code_page)]);
+        } else if let Some(n) = spec.code_page {
+            c.args(["/K", &format!("chcp {n}>nul")]);
         }
         c
     } else {
@@ -664,6 +762,8 @@ fn spawn(spec: &JobSpec, step: usize, id: JobId, on_output: OnOutput) -> Result<
     }
     c.env(MARK, Job::mark(id));
     let child = pty.slave.spawn_command(c).map_err(|e| e.to_string())?;
+    // 유닉스에서는 닫아야 프로그램이 끝났을 때 출력도 끝난다.
+    #[cfg(not(windows))]
     drop(pty.slave);
     let mut reader = pty.master.try_clone_reader().map_err(|e| e.to_string())?;
     let writer = pty.master.take_writer().map_err(|e| e.to_string())?;
@@ -681,12 +781,21 @@ fn spawn(spec: &JobSpec, step: usize, id: JobId, on_output: OnOutput) -> Result<
             on_output(id, &[]);
         })
         .map_err(|e| e.to_string())?;
-    Ok(Running { child, master: pty.master, writer, seen: HashMap::new(), kill_at: None, exit_seen: false })
+    Ok(Running {
+        child,
+        master: pty.master,
+        writer,
+        #[cfg(windows)]
+        slave: pty.slave,
+        seen: HashMap::new(),
+        kill_at: None,
+        exit_seen: false,
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{batch_line, windows_program};
+    use super::{batch_line, program_line, windows_program};
 
     #[test]
     fn batch_arguments_are_quoted_for_cmd() {
@@ -702,6 +811,17 @@ mod tests {
             r#""C:\my shop\gradlew.bat" "--console=plain" --init-script "C:\Users\hong gil\run.gradle" a:run"#
         );
         assert_eq!(line(&["x.cmd", "a&b", "", "내 가게", "C:\\가게"]), r#"x.cmd "a&b" "" "내 가게" C:\가게"#);
+    }
+
+    #[test]
+    fn program_arguments_survive_cmd() {
+        let line = |a: &[&str]| program_line(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            line(&[r"C:\Program Files\Java\bin\java.exe", "-Da=b", "-Dn=주문 확인", "com.shop.App"]),
+            r#""C:\Program Files\Java\bin\java.exe" -Da=b ^"-Dn=주문 확인^" com.shop.App"#
+        );
+        assert_eq!(line(&["x", "a&b|c", "100%", ""]), r#""x" a^&b^|c 100^% ^"^""#);
+        assert_eq!(line(&["x", r#"{"a":1}"#, r"C:\d\", r"C:\a b\"]), r#""x" ^"{\^"a\^":1}^" C:\d\ ^"C:\a b\\^""#);
     }
 
     #[test]

@@ -268,6 +268,10 @@ impl Workspace {
             ide::apply(&mut l, o);
         }
         jdk::apply(&mut l, &choice, self.lang);
+        let out = output::charset_of(&c, self.output(), self.charset());
+        if let Err(e) = output::apply(&mut l, out, &m.project, &work) {
+            return self.fail(run::error(self.lang, &e), cx);
+        }
         let steps: Vec<Step> = l
             .steps
             .iter()
@@ -296,7 +300,9 @@ impl Workspace {
         }
         l.about.iter().for_each(|a| intro.push_str(&format!("  {a}\n")));
         let cwd = l.steps.first().map(|s| s.cwd.clone()).unwrap_or_else(|| m.project.root.clone());
-        let spec = JobSpec { title: c.name.clone(), cwd, steps, kind: JobKind::Command, ..Default::default() };
+        let code_page = output::code_page(out);
+        let spec =
+            JobSpec { title: c.name.clone(), cwd, steps, kind: JobKind::Command, code_page, ..Default::default() };
         let id = self.submit(spec, Some(&intro), window, cx);
         self.run_jobs.insert(c.name.clone(), id);
         self.launched.insert(id, (asked, debug));
@@ -367,10 +373,21 @@ impl Workspace {
     }
 
     /// 실패한 실행을 같은 방식으로 다시 한다.
+    /// 같은 것을 다시 띄운다. 아직 떠 있으면 멈추고, 포트가 풀리도록 다 끝난 다음에 띄운다.
     pub(super) fn run_again(&mut self, id: JobId, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((c, debug)) = self.launched.get(&id).cloned() {
-            self.close_job(id, window, cx);
-            self.run_config(c, debug, window, cx);
+        let Some(j) = self.jobs.iter().find(|j| j.id == id).cloned() else { return };
+        if !matches!(j.state, JobState::Done(_)) {
+            self.again.insert(id);
+            if j.state == JobState::Running {
+                self.close_job(id, window, cx);
+            }
+            return;
+        }
+        let launched = self.launched.get(&id).cloned();
+        self.close_job(id, window, cx);
+        match launched {
+            Some((c, debug)) => self.run_config(c, debug, window, cx),
+            None => self.start_job(j.command, j.kind, window, cx),
         }
     }
 

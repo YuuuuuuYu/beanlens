@@ -1,9 +1,10 @@
 //! 실행 구성을 풀어 실행하고 디버거를 붙이는 과정. 화면이 하는 일과 같다.
 #![allow(dead_code)]
 
+use beanlens_core::charset::UTF_8;
 use beanlens_core::index::Index;
 use beanlens_core::project::Project;
-use beanlens_core::run::{self, Launch};
+use beanlens_core::run::{self, Launch, output};
 use beanlens_core::text::Lang;
 use beanlens_debug::*;
 use beanlens_run::{JobId, JobSpec, JobState, Limits, Supervisor};
@@ -90,7 +91,9 @@ pub fn debug(root: &Path, config: &str, bps: Vec<Breakpoint>, limit: Duration) -
     let on: Sink = Arc::new(move |e| drop(tx.lock().unwrap().send(e)));
     let (d, port) = Debugger::listen(Sources { packages: packages(&p) }, on).unwrap();
     d.send(Command::Breakpoints(bps));
-    let l = run::plan(c, &p, Some(port), &root.join(".work"), Lang::Ko).unwrap();
+    let work = root.join(".work");
+    let mut l = run::plan(c, &p, Some(port), &work, Lang::Ko).unwrap();
+    output::apply(&mut l, UTF_8, &p, &work).unwrap();
     let out: Arc<Mutex<String>> = Default::default();
     let o = out.clone();
     let mut sup = Supervisor::new(

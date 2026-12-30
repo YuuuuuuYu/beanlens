@@ -1,12 +1,13 @@
-//! 왼쪽 목록의 우클릭 메뉴. 그 줄에서 할 수 있는 일만 보여준다.
+//! 우클릭 메뉴. 목록에서는 그 줄에서, 터미널에서는 그 작업에서 할 수 있는 일만 보여준다.
 
 use super::*;
 use beanlens_core::git::history::{Commit, Scope};
 use beanlens_core::index::EntryKind;
-use beanlens_core::run::{self, RunKind};
+use beanlens_core::run::{self, RunKind, why};
 use gpui_kit::component::menu::PopupMenu;
 use look::icon;
 use std::path::Path;
+use terminal::{ClearText, CopyText, FindText, PasteText};
 
 type Act = Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
 
@@ -87,6 +88,28 @@ impl Workspace {
                 return;
             }
         }
+    }
+}
+
+impl Workspace {
+    /// 지금까지의 출력을 UTF-8 파일로 적는다.
+    fn save_output(&mut self, title: &str, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        let name: String =
+            title.chars().map(|c| if c.is_alphanumeric() || "-_.".contains(c) { c } else { '-' }).collect();
+        let to = cx.prompt_for_new_path(&root, Some(&format!("{name}.log")));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(f))) = to.await else { return };
+            let done = std::fs::write(&f, text.trim_matches('\n'));
+            let _ = this.update(cx, |t, cx| {
+                match done {
+                    Ok(()) => t.hint = Some(format!("{}: {}", t.t("저장했습니다", "Saved"), f.display())),
+                    Err(e) => t.notice = Some(format!("{}: {e}", t.t("저장하지 못했습니다", "Could not save"))),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 
@@ -437,6 +460,162 @@ pub(super) fn row_menu(
                 l.pick("모두 접기", "Collapse all"),
                 Rc::new(move |t, _, cx| t.fold(shut.clone(), false, cx)),
             ));
+    }
+    menu
+}
+
+/// 출력 인코딩 고르기. 설정과 터미널의 메뉴가 함께 쓴다.
+pub(super) fn output_items(view: &Entity<Workspace>, mut menu: PopupMenu, cx: &App) -> PopupMenu {
+    let this = view.read(cx);
+    let chosen = this.output();
+    let pick = |e: Option<Charset>| {
+        let view = view.clone();
+        move |_: &ClickEvent, _: &mut Window, cx: &mut App| view.update(cx, |t, cx| t.choose_output(e, cx))
+    };
+    let auto = this.config().map(|c| output::charset_of(c, None, this.charset())).unwrap_or(charset::UTF_8);
+    let auto = format!("{} ({})", this.t("자동", "Automatic"), auto.name());
+    menu = menu.item(PopupMenuItem::new(auto).checked(chosen.is_none()).on_click(pick(None))).separator();
+    for (name, e) in output::choices() {
+        menu = menu.item(PopupMenuItem::new(name).checked(chosen == Some(e)).on_click(pick(Some(e))));
+    }
+    menu
+}
+
+/// 터미널 위의 메뉴
+pub(super) fn terminal_menu(
+    view: &Entity<Workspace>,
+    mut menu: PopupMenu,
+    term: &Entity<Terminal>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let this = view.read(cx);
+    let l = this.lang;
+    let Some(job) = this.job.and_then(|id| this.jobs.iter().find(|j| j.id == id)).cloned() else { return menu };
+    let t = term.read(cx);
+    let selected = t.selected();
+    let (empty, full, bottom) = (t.is_empty(), t.is_full_screen(), t.is_at_bottom());
+    let alive = matches!(job.state, JobState::Running);
+    menu = menu.action_context(t.focus_handle(cx));
+    let on = |f: fn(&mut Terminal, &mut Context<Terminal>)| {
+        let term = term.clone();
+        move |_: &ClickEvent, _: &mut Window, cx: &mut App| term.update(cx, f)
+    };
+
+    // 누른 줄이 프로젝트의 소스를 가리키면 그곳으로 간다.
+    let line = t.line_at(window.mouse_position());
+    if let Some((path, line)) = this.model.as_ref().zip(line).and_then(|(m, s)| why::source_at(&m.project, &s)) {
+        let file = path.rsplit('/').next().unwrap_or(&path);
+        let name = match l {
+            Lang::Ko => format!("{file}:{line} 보기"),
+            Lang::En => format!("Go to {file}:{line}"),
+        };
+        let g = Goto { path, line, end_line: line, removed: false };
+        menu = menu
+            .item(item(
+                view,
+                "file-code",
+                name,
+                Rc::new(move |t, w, cx| {
+                    if t.settings.layout == Layout::Command {
+                        t.set_layout(Layout::Split, w, cx);
+                    }
+                    t.title = None;
+                    t.open_file(&g, w, cx);
+                }),
+            ))
+            .separator();
+    }
+    menu = menu
+        .item(
+            PopupMenuItem::new(l.pick("복사", "Copy"))
+                .icon(icon("copy"))
+                .action(Box::new(CopyText))
+                .disabled(selected.is_none()),
+        )
+        .item(
+            PopupMenuItem::new(l.pick("붙여넣기", "Paste"))
+                .icon(icon("clipboard-paste"))
+                .action(Box::new(PasteText))
+                .disabled(!alive),
+        )
+        .item(
+            PopupMenuItem::new(l.pick("모두 복사", "Copy all"))
+                .icon(icon("copy-check"))
+                .on_click(on(Terminal::copy_all))
+                .disabled(empty),
+        );
+    // 고른 로그를 다른 탭의 에이전트에 붙여 넣는다.
+    if let Some((id, text)) = this.live_agent().filter(|id| *id != job.id).zip(selected) {
+        menu = menu.item(item(
+            view,
+            "bot",
+            l.pick("에이전트에 넣기", "Insert into the agent"),
+            Rc::new(move |t, w, cx| {
+                if let Some(a) = t.terms.get(&id).cloned() {
+                    a.update(cx, |a, cx| a.insert(&text, cx));
+                    t.show_job(id, w, cx);
+                }
+            }),
+        ));
+    }
+    menu = menu
+        .separator()
+        .item(
+            PopupMenuItem::new(l.pick("찾기", "Find"))
+                .icon(icon("search"))
+                .action(Box::new(FindText))
+                .disabled(empty || full),
+        )
+        .item(
+            PopupMenuItem::new(l.pick("맨 아래로", "Scroll to end"))
+                .icon(icon("chevrons-down"))
+                .on_click(on(Terminal::scroll_to_end))
+                .disabled(bottom),
+        )
+        .item(
+            item(
+                view,
+                "download",
+                l.pick("파일로 저장…", "Save to file…"),
+                Rc::new({
+                    let title = job.title.clone();
+                    let term = term.clone();
+                    move |t, w, cx| t.save_output(&title, term.read(cx).all_text(), w, cx)
+                }),
+            )
+            .disabled(empty),
+        )
+        .item(
+            PopupMenuItem::new(l.pick("지우기", "Clear"))
+                .icon(icon("eraser"))
+                .action(Box::new(ClearText))
+                .disabled(empty || full),
+        )
+        .separator();
+    let output_view = view.clone();
+    let name = l.pick("출력 인코딩", "Output encoding");
+    menu = menu.submenu_with_icon(Some(icon("languages")), name, window, cx, move |m, _, cx| {
+        output_items(&output_view, m, cx)
+    });
+    let this = view.read(cx);
+    let id = job.id;
+    let again = this.launched.contains_key(&id) || !job.command.is_empty();
+    if again || alive {
+        menu = menu.separator();
+    }
+    if again && (alive || matches!(job.state, JobState::Done(_))) {
+        menu = menu.item(item(
+            view,
+            "rotate-cw",
+            l.pick("다시 실행", "Run again"),
+            Rc::new(move |t, w, cx| t.run_again(id, w, cx)),
+        ));
+    }
+    if alive {
+        menu = menu.item(
+            item(view, "square", l.pick("멈추기", "Stop"), Rc::new(move |t, w, cx| t.close_job(id, w, cx))).danger(),
+        );
     }
     menu
 }

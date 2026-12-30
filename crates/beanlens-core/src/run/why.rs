@@ -263,6 +263,38 @@ fn compile_error(p: &Project, out: &str) -> Option<(String, u32, String)> {
     None
 }
 
+/// 로그 한 줄이 가리키는 소스: `at com.shop.A.b(A.java:12)`, `/w/src/…/A.java:12: error`.
+/// 같은 이름의 파일이 여럿이고 어느 것인지 알 수 없으면 답하지 않는다.
+pub fn source_at(p: &Project, line: &str) -> Option<(String, u32)> {
+    let word = |c: char| c.is_alphanumeric() || "_$-".contains(c);
+    [".java:", ".kt:"].into_iter().find_map(|ext| {
+        let (a, b) = line.split_once(ext)?;
+        let b = b.trim_start_matches('[');
+        let no = b[..b.find(|c: char| !c.is_ascii_digit()).unwrap_or(b.len())].parse().ok()?;
+        let before = a.trim_end_matches(word);
+        let file = format!("{}{}", &a[before.len()..], ext.trim_end_matches(':'));
+        let full = format!("{before}{file}").replace('\\', "/");
+        // 앞에 붙은 로더와 모듈의 이름(`app//`)은 뺀다.
+        let owner = before.strip_suffix('(').and_then(|q| q.rsplit(|c: char| c.is_whitespace() || c == '/').next());
+        let hits: Vec<&str> = p
+            .files
+            .iter()
+            .filter(|f| match &f.data {
+                FileData::Source(_, s) if f.path.rsplit('/').next() == Some(&file) => match owner {
+                    Some(o) => o.strip_prefix(&s.package).is_some_and(|r| r.starts_with('.')),
+                    None => !before.ends_with(['/', '\\']) || full.ends_with(&f.path),
+                },
+                _ => false,
+            })
+            .map(|f| f.path.as_str())
+            .collect();
+        match hits[..] {
+            [one] => Some((one.to_string(), no)),
+            _ => None,
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,6 +333,22 @@ mod tests {
             w("[INFO] a\n[ERROR] Unknown lifecycle phase \"x\".\n[ERROR] help").unwrap().text,
             "Unknown lifecycle phase \"x\"."
         );
+    }
+
+    #[test]
+    fn a_log_line_leads_to_the_source() {
+        let p = shop();
+        let f = "src/main/java/com/shop/order/OrderServiceImpl.java";
+        let at = |s: &str| source_at(&p, s);
+        let hit = |n| Some((f.to_string(), n));
+        assert_eq!(at("\tat com.shop.order.OrderServiceImpl.place(OrderServiceImpl.java:31) ~[main/:na]"), hit(31));
+        assert_eq!(at("at app//com.shop.order.OrderServiceImpl$1.run(OrderServiceImpl.java:7)"), hit(7));
+        assert_eq!(at(&format!("C:\\w\\{}:12: error: x", f.replace('/', "\\"))), hit(12));
+        assert_eq!(at("주문 실패 OrderServiceImpl.java:9"), hit(9));
+        // 라이브러리의 줄과, 이름만 같은 다른 패키지의 파일
+        assert_eq!(at("at org.apache.catalina.core.StandardWrapper.invoke(StandardWrapper.java:12)"), None);
+        assert_eq!(at("at com.other.OrderServiceImpl.place(OrderServiceImpl.java:31)"), None);
+        assert_eq!(at("INFO 주문 확인"), None);
     }
 
     #[test]

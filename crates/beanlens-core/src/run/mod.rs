@@ -8,6 +8,7 @@ mod intellij;
 pub mod java;
 pub mod jdk;
 mod launch;
+pub mod output;
 pub mod server;
 pub mod why;
 pub(crate) mod workspace;
