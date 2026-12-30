@@ -332,7 +332,8 @@ fn a_running_server_can_be_updated_without_building_what_it_does_not_need() {
     assert_eq!(last(&live.classes), "compile");
     assert!(live.redeploy[0].argv.iter().any(|a| a == "dependency:build-classpath"), "{:?}", live.redeploy[0].argv);
     assert_eq!(live.fill, l.steps.last().unwrap().fill);
-    let classes = d.path().join("shop/web/target/classes");
+    // Windows의 임시 폴더는 짧은 이름(`RUNNER~1`)일 수 있어, 프로젝트가 연 자리에서 센다.
+    let classes = p.root.join("web/target/classes");
     assert!(live.watch.contains(&(classes, true)), "{:?}", live.watch);
 
     let saved = Saved { update: Some(Update::Redeploy), build: Some(false), ..Default::default() };
