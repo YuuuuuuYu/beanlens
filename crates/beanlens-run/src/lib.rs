@@ -5,10 +5,12 @@
 
 mod agent;
 mod command;
+mod shell;
 mod worker;
 
 pub use agent::is_agent;
 pub use command::{Fill, StartError, Step, classpath_jar};
+pub use shell::{Kind as ShellKind, Shell, installed as shells, usual as usual_shell};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
@@ -47,6 +49,8 @@ pub struct JobSpec {
     pub cwd: PathBuf,
     /// Windows 콘솔의 코드 페이지. 없으면 시스템의 것을 쓴다. 다른 운영체제에서는 쓰지 않는다
     pub code_page: Option<u32>,
+    /// `command`를 실행하고 터미널을 열 셸. 없으면 시스템의 것
+    pub shell: Option<Shell>,
     pub rows: u16,
     pub cols: u16,
 }

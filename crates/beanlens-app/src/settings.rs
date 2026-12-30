@@ -71,6 +71,8 @@ pub struct Settings {
     /// 마지막으로 실행한 명령
     #[serde(alias = "agent_command")]
     pub command: String,
+    /// 터미널과 아래 칸의 명령이 도는 셸. 없으면 시스템의 것
+    pub shell: Option<PathBuf>,
     pub recent: Vec<PathBuf>,
     /// 고르지 않았으면 프로젝트에 있는 IDE 설정을 보고 정한다
     pub keys: Option<Keys>,
@@ -106,6 +108,7 @@ impl Default for Settings {
             lang: None,
             memory_budget_mb: None,
             command: String::new(),
+            shell: None,
             recent: vec![],
             keys: None,
             imported: None,

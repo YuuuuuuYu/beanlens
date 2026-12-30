@@ -247,7 +247,10 @@ pub(crate) fn build(spec: &JobSpec, step: usize) -> Result<CommandBuilder, Start
     }
     let mut c = match direct {
         Some(s) => step_command(s, spec.code_page)?,
-        None => shell_command(spec),
+        None => {
+            let shell = spec.shell.clone().unwrap_or_else(crate::shell::system);
+            crate::shell::command(&shell, &spec.command, spec.code_page)
+        }
     };
     c.cwd(cwd);
     c.env("TERM", "xterm-256color");
@@ -257,34 +260,6 @@ pub(crate) fn build(spec: &JobSpec, step: usize) -> Result<CommandBuilder, Start
         c.env("LC_CTYPE", if cfg!(target_os = "macos") { "UTF-8" } else { "C.UTF-8" });
     }
     Ok(c)
-}
-
-fn shell_command(spec: &JobSpec) -> CommandBuilder {
-    if cfg!(windows) {
-        let mut c = CommandBuilder::new("cmd.exe");
-        if !spec.command.is_empty() {
-            // 인자로 넘기면 따옴표가 `\"`로 바뀌어 cmd가 알아듣지 못한다. 변수로 넘기면 적은 그대로 읽는다.
-            c.env(COMMAND, &spec.command);
-            match spec.code_page {
-                // cmd는 `type` 같은 자기 명령에 처음 뜰 때의 코드 페이지를 쓴다. 바꾼 다음에 새로 띄운 cmd에 맡긴다.
-                // `^`는 바깥의 cmd가 변수를 풀지 못하게 막고 사라진다.
-                Some(n) => c.args(["/C", &format!("chcp {n}>nul&cmd /C %^{COMMAND}%")]),
-                None => c.args(["/C", &format!("%{COMMAND}%")]),
-            }
-        } else if let Some(n) = spec.code_page {
-            c.args(["/K", &format!("chcp {n}>nul")]);
-        }
-        c
-    } else {
-        // 로그인 셸이어야 화면 프로그램에서 열어도 사용자의 PATH를 쓴다.
-        let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
-        let mut c = CommandBuilder::new(shell);
-        c.arg("-l");
-        if !spec.command.is_empty() {
-            c.args(["-c", &spec.command]);
-        }
-        c
-    }
 }
 
 #[cfg(test)]

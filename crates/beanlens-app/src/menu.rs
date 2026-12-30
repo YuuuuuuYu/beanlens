@@ -486,6 +486,36 @@ pub(super) fn output_items(view: &Entity<Workspace>, mut menu: PopupMenu, cx: &A
     menu
 }
 
+/// 터미널 셸 고르기
+pub(super) fn shell_items(view: &Entity<Workspace>, mut menu: PopupMenu, cx: &App) -> PopupMenu {
+    let this = view.read(cx);
+    let chosen = this.settings.shell.clone();
+    let pick = |p: Option<PathBuf>| {
+        let view = view.clone();
+        move |_: &ClickEvent, _: &mut Window, cx: &mut App| view.update(cx, |t, cx| t.choose_shell(p.clone(), cx))
+    };
+    let auto = match &this.usual {
+        Some(s) => format!("{} ({})", this.t("자동", "Automatic"), s.name),
+        None => this.t("자동", "Automatic").to_string(),
+    };
+    menu = menu.item(PopupMenuItem::new(auto).checked(chosen.is_none()).on_click(pick(None))).separator();
+    for s in &this.shells {
+        let on = chosen.as_ref() == Some(&s.program);
+        let name = format!("{}   {}", s.name, s.program.display());
+        menu = menu.item(PopupMenuItem::new(name).checked(on).on_click(pick(Some(s.program.clone()))));
+    }
+    // 목록에 없는 것을 직접 골랐다.
+    if let Some(p) = chosen.filter(|p| !this.shells.iter().any(|s| s.program == *p)) {
+        menu = menu.item(PopupMenuItem::new(p.display().to_string()).checked(true).on_click(pick(Some(p.clone()))));
+    }
+    let view = view.clone();
+    menu.separator().item(
+        PopupMenuItem::new(this.t("파일 고르기…", "Choose a file…"))
+            .icon(icon("folder-open"))
+            .on_click(move |_, w, cx| view.update(cx, |t, cx| t.browse_shell(w, cx))),
+    )
+}
+
 /// 터미널 위의 메뉴
 pub(super) fn terminal_menu(
     view: &Entity<Workspace>,

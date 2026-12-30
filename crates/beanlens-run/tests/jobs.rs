@@ -187,3 +187,28 @@ fn only_finished_jobs_can_be_removed() {
     s.remove(id);
     assert!(s.jobs().is_empty());
 }
+
+#[test]
+fn every_installed_shell_runs_the_command_and_reports_its_exit() {
+    let found = shells();
+    assert!(!found.is_empty() && usual_shell(&found).is_some());
+    for shell in found {
+        let (s, out) = sup();
+        let a = s.submit(JobSpec { shell: Some(shell.clone()), ..job("echo 'from shell' 한글") });
+        assert_eq!(done(&s, a), End::Success, "{}", shell.name);
+        let b = s.submit(JobSpec { shell: Some(shell.clone()), ..job("exit 7") });
+        assert_eq!(done(&s, b), End::Failed(7), "{}", shell.name);
+        assert!(out.lock().unwrap().contains("from shell"), "{}", shell.name);
+    }
+}
+
+#[test]
+fn a_terminal_opens_in_the_chosen_shell() {
+    let (s, out) = sup();
+    let shell = Shell::at(std::path::Path::new("/bin/bash"));
+    let a = s.submit(JobSpec { shell: Some(shell), ..job("") });
+    s.write(a, b"echo in-$((6*7))-$BASH_VERSINFO\n");
+    until(&s, "출력", |_| out.lock().unwrap().contains("in-42-"));
+    s.stop(a);
+    done(&s, a);
+}

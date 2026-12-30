@@ -261,6 +261,7 @@ impl Workspace {
                     .separator();
                 let (look, mb, api) = (s.look, s.memory_budget_mb, s.api_call);
                 let (rooted, output_view) = (this.root.is_some(), view.clone());
+                let shell_view = view.clone();
                 let (imported, view, place_view) = (s.imported.map(|i| i.name), view.clone(), view.clone());
                 menu.submenu(l.pick("화면", "Appearance"), window, cx, move |m, _, _| {
                     m.item(looks(l.pick("시스템에 맞춤", "Match system"), look == Look::System, |s| {
@@ -306,6 +307,9 @@ impl Workspace {
                     m.submenu(l.pick("출력 인코딩", "Output encoding"), window, cx, move |m, _, cx| {
                         menu::output_items(&output_view, m, cx)
                     })
+                })
+                .submenu(l.pick("터미널 셸", "Terminal shell"), window, cx, move |m, _, cx| {
+                    menu::shell_items(&shell_view, m, cx)
                 })
                 .submenu(l.pick("메모리 예산", "Memory budget"), window, cx, move |m, _, _| {
                     m.label(l.pick("작업이 이만큼 쓰고 있으면 시작할 때 묻기", "Ask before starting when jobs use"))

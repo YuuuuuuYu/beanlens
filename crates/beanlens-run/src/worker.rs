@@ -1,5 +1,7 @@
 //! 작업을 가진 스레드. 부탁을 받거나 때가 되면 프로세스를 훑고, 끝난 작업의 자손까지 정리한다.
 
+#[cfg(windows)]
+use crate::ShellKind;
 use crate::command::{self, StartError};
 use crate::{Ask, Board, End, Event, JobId, JobSpec, JobState, OnEvent, agent};
 use portable_pty::{Child, MasterPty, PtySize, native_pty_system};
@@ -346,7 +348,13 @@ impl Job {
     fn clear(&mut self) {
         // 입력을 기다리는 셸이면 직접 지우게 해야 프롬프트가 다시 나온다. 치던 글은 앞뒤로 지우고 부른다.
         if self.spec.command.is_empty() && self.spec.steps.is_empty() && self.seen.len() <= 1 {
-            let _ = self.run.input.send(b"\x1b[1;5F\x1b[1;5Hcls\r".to_vec());
+            // cmd와 PowerShell은 Ctrl+End, Ctrl+Home이 줄의 뒤와 앞을 지운다. bash는 Ctrl+E, Ctrl+U다.
+            let kind = self.spec.shell.clone().unwrap_or_else(crate::shell::system).kind;
+            let keys: &[u8] = match kind {
+                ShellKind::Cmd | ShellKind::PowerShell => b"\x1b[1;5F\x1b[1;5Hcls\r",
+                ShellKind::Posix | ShellKind::Wsl => b"\x05\x15clear\r",
+            };
+            let _ = self.run.input.send(keys.to_vec());
         } else {
             let mut c = CommandBuilder::new("cmd.exe");
             c.args(["/D", "/C", "cls"]);

@@ -160,3 +160,49 @@ fn clearing_also_clears_the_console() {
     let cleared = |v: &[String]| v[..3].iter().any(|l| l.ends_with('>')) && !v.iter().any(|l| l.contains("first"));
     until(&s, &out, "새 프롬프트", |_| cleared(&screen(&out.lock().unwrap())));
 }
+
+#[test]
+fn every_installed_shell_runs_the_command_and_reports_its_exit() {
+    let found = shells();
+    let names: Vec<_> = found.iter().map(|s| s.name.as_str()).collect();
+    assert!(names.contains(&"Windows PowerShell") && names.contains(&"Command Prompt"), "{names:?}");
+    assert!(usual_shell(&found).is_some());
+    for shell in found.iter().filter(|s| s.kind != ShellKind::Wsl) {
+        let with =
+            |command: &str| run(JobSpec { command: command.into(), shell: Some(shell.clone()), ..Default::default() });
+        let (end, out) = with(r#"echo "from shell 한글""#);
+        assert_eq!(end, End::Success, "{} {out}", shell.name);
+        assert!(out.contains("from shell 한글"), "{} {out}", shell.name);
+        let (end, out) = with("exit 7");
+        assert_eq!(end, End::Failed(7), "{} {out}", shell.name);
+        // 프로그램의 종료 코드도 그대로 온다.
+        // Git Bash는 `/c`를 경로로 바꾸므로 두 번 적는다.
+        let (end, out) = with(if shell.kind == ShellKind::Posix { "cmd //c exit 5" } else { "cmd /c exit 5" });
+        assert_eq!(end, End::Failed(5), "{} {out}", shell.name);
+    }
+}
+
+#[test]
+fn powershell_reads_and_writes_the_chosen_code_page() {
+    let found = shells();
+    for shell in found.iter().filter(|s| s.kind == ShellKind::PowerShell) {
+        let command = "[Console]::OutputEncoding.CodePage; cmd /c echo 한글".to_string();
+        let (end, out) =
+            run(JobSpec { command, code_page: Some(949), shell: Some(shell.clone()), ..Default::default() });
+        assert_eq!(end, End::Success, "{} {out}", shell.name);
+        assert!(out.contains("949") && out.contains("한글"), "{} {out}", shell.name);
+    }
+}
+
+#[test]
+fn a_terminal_opens_in_powershell_and_clears() {
+    let shell = shells().into_iter().find(|s| s.kind == ShellKind::PowerShell).unwrap();
+    let (s, id, out) = start(JobSpec { shell: Some(shell), ..Default::default() });
+    until(&s, &out, "프롬프트", |_| text(&out).contains("PS "));
+    s.write(id, b"echo (\"before-\" + 'clear')\r");
+    until(&s, &out, "출력", |_| text(&out).contains("before-clear"));
+    s.clear(id);
+    s.write(id, b"echo (\"after-\" + 'clear')\r");
+    until(&s, &out, "지운 다음", |_| text(&out).contains("after-clear"));
+    s.stop(id);
+}

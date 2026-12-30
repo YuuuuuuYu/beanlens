@@ -16,7 +16,7 @@ use beanlens_core::run::{RunConfig, RunKind, jdk, output, server};
 use beanlens_core::style;
 use beanlens_core::text::Lang;
 use beanlens_core::tidy::{self, Failed};
-use beanlens_run::{End, Event as JobEvent, JobId, JobInfo, JobSpec, JobState, StartError, Supervisor};
+use beanlens_run::{End, Event as JobEvent, JobId, JobInfo, JobSpec, JobState, Shell, StartError, Supervisor};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::{Diff, DiffFile, DiffLinePosition, DiffSide, DiffState};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState, TabSize};
@@ -225,6 +225,9 @@ pub struct Workspace {
     job: Option<JobId>,
     job_tabs: ScrollHandle,
     command: Entity<InputState>,
+    /// 이 컴퓨터에서 찾은 셸과, 고르지 않았을 때 쓰는 셸
+    shells: Vec<Shell>,
+    usual: Option<Shell>,
     /// 작업의 소식이 오는 길
     news: News,
     bps: Vec<debug::Bp>,
@@ -458,6 +461,8 @@ impl Workspace {
             job: None,
             job_tabs: ScrollHandle::new(),
             command,
+            shells: vec![],
+            usual: None,
             news,
             bps: vec![],
             next_bp: 0,
@@ -494,6 +499,7 @@ impl Workspace {
         };
         this.placeholders(window, cx);
         this.apply_keys(cx);
+        this.find_shells(cx);
         if let Some(r) = root {
             this.open_root(r, window, cx);
         }
@@ -507,6 +513,56 @@ impl Workspace {
 
     fn t<'a>(&self, ko: &'a str, en: &'a str) -> &'a str {
         self.lang.pick(ko, en)
+    }
+
+    fn find_shells(&mut self, cx: &mut Context<Self>) {
+        let job = cx.background_executor().spawn(async {
+            let all = beanlens_run::shells();
+            let usual = beanlens_run::usual_shell(&all);
+            (all, usual)
+        });
+        cx.spawn(async move |this, cx| {
+            let (all, usual) = job.await;
+            let _ = this.update(cx, |this, cx| {
+                (this.shells, this.usual) = (all, usual);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 지금 쓸 셸. 고른 것이 없어졌으면 시스템의 것을 쓴다.
+    fn shell(&self) -> Option<Shell> {
+        match self.settings.shell.as_ref().filter(|p| p.is_file()) {
+            Some(p) => {
+                let known = self.shells.iter().find(|s| s.program == *p).cloned();
+                Some(known.unwrap_or_else(|| Shell::at(p)))
+            }
+            None => self.usual.clone(),
+        }
+    }
+
+    /// `None`이면 시스템의 것을 쓴다. 이미 열린 터미널은 그대로다.
+    fn choose_shell(&mut self, program: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.settings.shell = program;
+        self.settings.save();
+        cx.notify();
+    }
+
+    fn browse_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ask = self.t("셸 실행 파일", "Shell program").to_string();
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(ask.into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(p))) = rx.await else { return };
+            let Some(p) = p.into_iter().next() else { return };
+            let _ = this.update(cx, |this, cx| this.choose_shell(Some(p), cx));
+        })
+        .detach();
     }
 
     fn placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1350,7 +1406,7 @@ impl Workspace {
         self.autosave(cx);
         let title = match command.split_whitespace().next() {
             Some(_) => command.chars().take(40).collect(),
-            None => self.t("터미널", "Terminal").to_string(),
+            None => self.shell().map(|s| s.name).unwrap_or_else(|| self.t("터미널", "Terminal").to_string()),
         };
         let spec = JobSpec {
             title,
@@ -1366,7 +1422,7 @@ impl Workspace {
     /// 작업을 맡기고 그 화면을 연다. `intro`는 터미널 맨 위에 흐리게 적는다.
     fn submit(&mut self, spec: JobSpec, intro: Option<&str>, window: &mut Window, cx: &mut Context<Self>) -> JobId {
         // 화면을 먼저 만들어야 첫 출력을 놓치지 않는다. 출력은 이 함수가 끝난 뒤에야 전달된다.
-        let id = self.sup.submit(JobSpec { rows: START.0, cols: START.1, ..spec });
+        let id = self.sup.submit(JobSpec { rows: START.0, cols: START.1, shell: self.shell(), ..spec });
         let term = cx.new(Terminal::new);
         let (chosen, project) = (self.output(), self.charset());
         term.update(cx, |t, _| {
