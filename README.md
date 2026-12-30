@@ -31,7 +31,7 @@ Instead of a list of changed files, it shows which API goes through which servic
 - **Right-click menu**: compare changes, run a test, set a breakpoint, send a request, copy SQL, revert a file, or insert the location into a running agent.
 - **Your own shortcuts**: import the keys you changed in IntelliJ or Eclipse from the settings menu.
 - **API calls** (optional): pick an API, send a request drafted from the code, and read the response. Turn it on under Extras in the settings.
-- **Agent runner**: set how many run at once and the rest wait. When a job ends, its processes are cleaned up, including detached daemons.
+- **Runs commands and agents**: start `./gradlew test` or `claude` from the same box. Agents started inside a terminal are recognised too. When a job ends, its processes are cleaned up, including detached daemons. Set a memory budget to be asked before starting more once running jobs use that much.
 - **Previews**: Markdown and SVG next to their source, and PNG, JPEG, GIF, WebP and other images with zoom. Anything else opens in its default app.
 - **Movable panels**: put the list, runs and debug panels on any side. Shortcuts switch between source only, commands only and both.
 
