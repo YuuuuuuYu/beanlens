@@ -162,7 +162,7 @@ fn env_files(c: &El, v: &mut Vars) -> Vec<(String, String)> {
     out
 }
 
-fn dotenv(t: &str) -> Vec<(String, String)> {
+pub(super) fn dotenv(t: &str) -> Vec<(String, String)> {
     let line = |l: &str| {
         let l = l.trim();
         let (k, x) = l.strip_prefix("export ").unwrap_or(l).split_once('=').filter(|_| !l.starts_with('#'))?;

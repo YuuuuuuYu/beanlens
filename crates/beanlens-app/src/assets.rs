@@ -81,6 +81,7 @@ const OWN: &[(&str, &[u8])] = own![
     "panel-top",
     "play",
     "plug",
+    "plus",
     "power",
     "radio",
     "refresh-cw",
@@ -103,6 +104,7 @@ const OWN: &[(&str, &[u8])] = own![
     "user",
     "wand-sparkles",
     "workflow",
+    "x",
     "zap",
     "zoom-in",
     "zoom-out"

@@ -103,10 +103,36 @@ pub struct Saved {
     pub url: Option<String>,
     pub build: Option<bool>,
     pub tasks: Option<String>,
-    /// `이름=값;이름=값`. 실행 구성의 환경 변수에 더한다
+    /// 예전에 `이름=값;이름=값` 한 줄로 저장한 환경 변수. 읽기만 하고, 새로 저장할 때는 [`vars`](Self::vars)에 적는다
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub env: Option<String>,
+    /// 환경 변수의 이름과 값. 실행 구성의 것에 더하고, 같은 이름은 바꾼다
+    pub vars: Vec<(String, String)>,
     pub update: Option<Update>,
     pub leave: Option<Update>,
+}
+
+impl Saved {
+    /// 저장해 둔 환경 변수. 예전 형식도 함께 읽는다.
+    pub fn variables(&self) -> Vec<(String, String)> {
+        let mut all = self.env.as_deref().map(env_pairs).unwrap_or_default();
+        all.extend(self.vars.iter().cloned());
+        all
+    }
+}
+
+/// 붙여 넣은 글에서 환경 변수를 읽는다. 여러 줄이면 `.env`처럼, 한 줄이면 `이름=값;이름=값`으로 읽는다.
+/// 한 줄인데 `;` 뒤에 `=`가 없는 조각이 있으면 `PATH`처럼 값에 든 `;`로 본다.
+pub fn pasted_env(text: &str) -> Vec<(String, String)> {
+    let text = text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    if text.contains('\n') {
+        return super::intellij::dotenv(text);
+    }
+    let text = text.strip_prefix("export ").unwrap_or(text);
+    if text.split(';').all(|p| p.trim().is_empty() || p.contains('=')) {
+        return env_pairs(text);
+    }
+    super::intellij::dotenv(text)
 }
 
 /// `이름=값;이름=값`. 값에 든 `;`는 `\;`로 적는다.
@@ -425,7 +451,7 @@ pub fn resolve(c: &mut RunConfig, p: &Project, saved: Option<&Saved>, found: &[T
         }
         s.update = o.update.or(s.update);
         s.leave = o.leave.or(s.leave);
-        for (k, v) in o.env.iter().flat_map(|e| env_pairs(e)) {
+        for (k, v) in o.variables() {
             c.env.retain(|(n, _)| *n != k);
             c.env.push((k, v));
         }
@@ -885,6 +911,21 @@ mod tests {
         assert_eq!(maven_needs_war(&m, d.path()), Some("webResources"));
         let pom = "<dependencies><dependency><artifactId>lombok</artifactId><optional>true</optional></dependency><dependency><artifactId>a</artifactId></dependency></dependencies>";
         assert_eq!(maven_optional(pom), ["lombok"]);
+    }
+
+    #[test]
+    fn pasted_environment_variables() {
+        let pairs = |v: &[(&str, &str)]| v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        assert_eq!(pasted_env("A=1;B=two words;"), pairs(&[("A", "1"), ("B", "two words")]));
+        assert_eq!(pasted_env("# local\r\nexport A=1\r\nB=\"x;y\"\r\n\r\n"), pairs(&[("A", "1"), ("B", "x;y")]));
+        assert_eq!(pasted_env(r"PATH=C:\a;C:\b"), pairs(&[("PATH", r"C:\a;C:\b")]));
+        assert_eq!(pasted_env("just a sentence"), vec![]);
+    }
+
+    #[test]
+    fn old_one_line_settings_are_still_read() {
+        let old = Saved { env: Some("A=1;B=2".into()), ..Default::default() };
+        assert_eq!(old.variables(), [("A".to_string(), "1".to_string()), ("B".into(), "2".into())]);
     }
 
     #[test]

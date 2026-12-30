@@ -1,6 +1,7 @@
 //! 화면 위에 뜨는 창: IDE 설정 가져오기, 커밋, 새 브랜치.
 
 use super::debug_view::update_name;
+use super::env_grid::{self, EnvGrid};
 use super::*;
 use beanlens_core::run::RunKind;
 use beanlens_core::run::ide::{self, Ide, Offer, Options};
@@ -32,7 +33,12 @@ pub struct ServerSheet {
     pub jre: Option<PathBuf>,
     pub jmx: Entity<InputState>,
     pub vm: Entity<InputState>,
-    pub env: Entity<InputState>,
+    /// IDE의 실행 구성에 적힌 환경 변수
+    pub ide_env: Vec<(String, String)>,
+    /// 여기서 더하거나 바꾼 환경 변수
+    pub vars: Vec<(String, String)>,
+    /// 열려 있는 환경 변수 표
+    pub grid: Option<EnvGrid>,
     pub apps: Vec<SheetApp>,
     pub build: bool,
     pub tasks: Entity<InputState>,
@@ -125,7 +131,10 @@ impl Workspace {
     }
 
     pub(super) fn close_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(Sheet::Import(_)) = self.sheet.take() {
+        // 환경 변수 표가 떠 있으면 그것만 닫는다.
+        if !self.close_env_grid()
+            && let Some(Sheet::Import(_)) = self.sheet.take()
+        {
             self.remember_asked();
         }
         self.focus.focus(window, cx);
@@ -222,7 +231,7 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let (c, now, found, jdks, saved) = job.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                let ide_env: Vec<&str> = c.env.iter().map(|(k, _)| k.as_str()).collect();
+                let ide_env = env_grid::once(&c.env);
                 let (RunKind::Server(old), RunKind::Server(now)) = (&c.kind, &now.kind) else { return };
                 let l = this.lang;
                 let saved = saved.unwrap_or_default();
@@ -244,13 +253,6 @@ impl Workspace {
                     })
                     .collect();
                 let vm = input(server::join_args(&now.vm), "-Xmx1g -Dspring.profiles.active=local", window, cx);
-                let env_hint = if ide_env.is_empty() {
-                    "SPRING_PROFILES_ACTIVE=local;DB_HOST=localhost".to_string()
-                } else {
-                    // IDE에 적힌 값은 비밀일 수 있어 이름만 보여준다.
-                    format!("{}: {}", l.pick("IDE의 것에 더합니다", "Added to the IDE's"), ide_env.join(", "))
-                };
-                let env = input(saved.env.clone().unwrap_or_default(), &env_hint, window, cx);
                 let tasks = input(
                     server::join_args(&now.tasks),
                     l.pick("추가로 할 Gradle 작업이나 Maven 골", "Extra Gradle tasks or Maven goals"),
@@ -275,7 +277,9 @@ impl Workspace {
                     jre: saved.java_home.clone(),
                     jmx,
                     vm,
-                    env,
+                    ide_env,
+                    vars: env_grid::once(&saved.variables()),
+                    grid: None,
                     apps,
                     build: !now.skip_build,
                     tasks,
@@ -358,7 +362,7 @@ impl Workspace {
             let p = a.packed?;
             (p != o.packed).then(|| (a.name.clone(), p))
         });
-        let (vm, url, tasks, env) = (read(&s.vm), read(&s.url), read(&s.tasks), read(&s.env));
+        let (vm, url, tasks) = (read(&s.vm), read(&s.url), read(&s.tasks));
         let saved = Saved {
             home: s.home.as_ref().filter(|_| s.picked).map(|t| t.home.clone()),
             port: port.filter(|p| Some(*p) != old.port),
@@ -371,7 +375,8 @@ impl Workspace {
             url: (url != old.url.clone().unwrap_or_default()).then_some(url),
             build: (s.build == old.skip_build).then_some(s.build),
             tasks: (tasks != server::join_args(&old.tasks)).then_some(tasks),
-            env: Some(env).filter(|e| !e.is_empty()),
+            env: None,
+            vars: s.vars.clone(),
             update: Some(s.update).filter(|u| *u != old.update.unwrap_or(Update::Restart)),
             leave: Some(s.leave).filter(|u| *u != old.leave.unwrap_or(Update::Nothing)),
         };
@@ -560,7 +565,7 @@ impl Workspace {
                     .child(text(l.pick("HTTP 포트", "HTTP port"), &s.port))
                     .child(text(l.pick("JMX 포트", "JMX port"), &s.jmx))
                     .child(text(l.pick("VM 옵션", "VM options"), &s.vm))
-                    .child(text(l.pick("환경 변수", "Environment"), &s.env))
+                    .child(row(l.pick("환경 변수", "Environment").into(), self.env_summary(s, cx)))
                     .child(part(l.pick("배포", "Deployment")))
                     .children(apps)
                     .child(part(l.pick("실행 전", "Before launch")))
@@ -617,35 +622,39 @@ impl Workspace {
             Sheet::Branch(s) => (px(440.), self.branch_body(s, cx)),
             Sheet::Server(s) => (px(620.), self.server_body(s, cx)),
         };
+        // 설정 창 위에 겹쳐 뜨는 환경 변수 표
+        let over = match self.sheet.as_ref()? {
+            Sheet::Server(s) => s.grid.as_ref().map(|g| self.env_grid_body(g, cx)),
+            _ => None,
+        };
         let t = cx.theme();
         let shade = hsla(0., 0., 0., if t.is_dark() { 0.5 } else { 0.28 });
+        let window = |width: Pixels, body: AnyElement| {
+            div().absolute().inset_0().occlude().flex().items_center().justify_center().bg(shade).child(
+                v_flex()
+                    .w(width)
+                    .max_w(relative(0.94))
+                    .max_h(relative(0.86))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.background)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .child(body),
+            )
+        };
         Some(
             div()
                 .absolute()
                 .inset_0()
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(shade)
-                .child(
-                    v_flex()
-                        .w(width)
-                        .max_w(relative(0.94))
-                        .max_h(relative(0.86))
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(t.border)
-                        .bg(t.background)
-                        .shadow_lg()
-                        .overflow_hidden()
-                        .child(body),
-                )
+                .child(window(width, body))
+                .children(over.map(|b| window(px(600.), b)))
                 .into_any_element(),
         )
     }
 
-    fn sheet_head(&self, picture: &str, tone: Tone, title: String, about: Option<&str>, cx: &App) -> Div {
+    pub(super) fn sheet_head(&self, picture: &str, tone: Tone, title: String, about: Option<&str>, cx: &App) -> Div {
         v_flex()
             .px_5()
             .pt_4()
@@ -663,7 +672,7 @@ impl Workspace {
             )
     }
 
-    fn sheet_foot(&self, cx: &App) -> Div {
+    pub(super) fn sheet_foot(&self, cx: &App) -> Div {
         h_flex()
             .px_5()
             .py_3()

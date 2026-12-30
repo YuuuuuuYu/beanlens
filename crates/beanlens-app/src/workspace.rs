@@ -2014,6 +2014,8 @@ mod arrange;
 mod debug;
 #[path = "debug_view.rs"]
 mod debug_view;
+#[path = "env_grid.rs"]
+mod env_grid;
 #[path = "menu.rs"]
 mod menu;
 #[path = "preview.rs"]
@@ -2847,6 +2849,72 @@ mod tests {
                 assert!(w.sheet.is_none());
                 let s = &w.settings.servers[&root]["T"];
                 assert_eq!((s.port, s.paths.len(), s.vm.as_ref()), (Some(9090), 0, None), "바꾼 것만 남긴다");
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn environment_variables_are_edited_in_a_grid(cx: &mut TestAppContext) {
+        use beanlens_core::run::server::{Saved, Server};
+        use beanlens_core::run::{Origin, RunConfig, RunConfigs, RunKind};
+        let (w, cx) = shop(cx);
+        let root = w.read_with(cx, |w, _| w.root.clone().unwrap());
+        let pairs = |v: &[(&str, &str)]| v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        cx.update(|window, cx| {
+            w.update(cx, |w, cx| {
+                let mut m = crate::model::load(&root, "HEAD", None, Default::default()).unwrap();
+                let c = RunConfig {
+                    name: "T".into(),
+                    origin: Origin::IntelliJ,
+                    kind: RunKind::Server(Server::default()),
+                    env: pairs(&[("DB_PASSWORD", "secret")]),
+                    cwd: None,
+                    notes: vec![],
+                };
+                m.configs = RunConfigs { configs: vec![c], selected: None };
+                w.model = Some(std::sync::Arc::new(m));
+                // 예전 버전이 한 줄로 저장한 것
+                let old = Saved { env: Some("A=1".into()), ..Default::default() };
+                w.settings.servers.entry(root.clone()).or_default().insert("T".into(), old);
+                w.open_server("T".into(), None, window, cx);
+            })
+        });
+        cx.run_until_parked();
+        let rows = |w: &Workspace, cx: &gpui_kit::App| {
+            let Some(super::Sheet::Server(s)) = &w.sheet else { panic!("창이 떠야 한다") };
+            let g = s.grid.as_ref().expect("표가 떠야 한다");
+            g.rows
+                .iter()
+                .map(|r| (r.name.read(cx).value().to_string(), r.value.read(cx).value().to_string()))
+                .collect::<Vec<_>>()
+        };
+        cx.update(|window, cx| {
+            w.update(cx, |w, cx| {
+                w.open_env_grid(window, cx);
+                assert_eq!(rows(w, cx), pairs(&[("DB_PASSWORD", ""), ("A", "1")]), "IDE의 값은 가린다");
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("A=2\nB=x;y\\".into()));
+                w.paste_env(window, cx);
+                assert_eq!(rows(w, cx), pairs(&[("DB_PASSWORD", ""), ("A", "2"), ("B", "x;y\\")]));
+                // 창을 닫으면 표만 닫히고 고친 것은 버린다.
+                w.close_sheet(window, cx);
+                w.open_env_grid(window, cx);
+                assert_eq!(rows(w, cx), pairs(&[("DB_PASSWORD", ""), ("A", "1")]));
+
+                w.add_env_row(window, cx);
+                let Some(super::Sheet::Server(s)) = &w.sheet else { panic!() };
+                let g = s.grid.as_ref().unwrap();
+                let (name, value) = (g.rows[2].name.clone(), g.rows[2].value.clone());
+                value.update(cx, |i, cx| i.set_value("x;y\\", window, cx));
+                w.apply_env_grid(window, cx);
+                assert!(rows(w, cx).len() == 3, "이름 없는 값은 담지 않고 표를 둔다");
+                name.update(cx, |i, cx| i.set_value("A", window, cx));
+                w.apply_env_grid(window, cx);
+                assert!(rows(w, cx).len() == 3, "겹치는 이름");
+                name.update(cx, |i, cx| i.set_value("B", window, cx));
+                w.apply_env_grid(window, cx);
+                w.save_server(false, window, cx);
+                let s = &w.settings.servers[&root]["T"];
+                assert_eq!((s.env.as_ref(), s.vars.clone()), (None, pairs(&[("A", "1"), ("B", "x;y\\")])));
             })
         });
     }

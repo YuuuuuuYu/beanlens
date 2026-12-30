@@ -251,7 +251,7 @@ If a Gradle or Maven module is packaged as a war and is not Spring Boot, a **Tom
 
 | Section | What can be changed |
 |---|---|
-| Server | Tomcat folder, JDK, HTTP port, JMX port, VM options, environment variables (`NAME=value;NAME=value`) |
+| Server | Tomcat folder, JDK, HTTP port, JMX port, VM options, environment variables |
 | Deployment | context path, exploded (war exploded) or war file |
 | Before launch | whether to build, and Gradle tasks or Maven goals to run before that |
 | After launch | whether to open a browser, and at which address |
@@ -262,6 +262,7 @@ If a Gradle or Maven module is packaged as a war and is not Spring Boot, a **Tom
 - The installation is not modified. A copy of its `conf` gets the port and the application. The application's `META-INF/context.xml` and Tomcat's `setenv` are applied.
 - An exploded deployment neither builds a war nor copies files: the compiled folders and jars are mounted into Tomcat as they are. With settings that only `war` applies (overlays, filtering and the like), or on Tomcat 7, the war is built first and the terminal says why.
 - JMX accepts connections from this computer only.
+- Environment variables are edited in a table opened with **Edit**. **Paste** takes `.env` lines or a single `NAME=value;NAME=value` line and replaces the value of a name that is already there. Variables from your IDE are marked `IDE` and their values are hidden: type a value to override one, or leave it empty to keep the IDE's. After **OK** in the table, save the settings to keep the change.
 - Eclipse projects without a build file cannot be deployed yet.
 
 While the server is up, the **Update** button (ctrl-F10 in the IntelliJ style) applies what you changed. The arrow next to it offers each way.
