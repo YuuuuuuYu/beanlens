@@ -14,8 +14,8 @@ use std::path::Path;
 const ALL: [(&str, &str, u32, &str, &str); 7] = [
     ("UTF-8", "", 65001, "UTF-8", "UTF-8"),
     ("EUC-KR", "CP949", 949, "MS949", "EUC-KR"),
-    ("windows-1252", "ISO-8859-1", 1252, "windows-1252", "windows-1252"),
-    ("windows-1251", "CP1251", 1251, "windows-1251", "windows-1251"),
+    ("Windows-1252", "ISO-8859-1", 1252, "windows-1252", "windows-1252"),
+    ("Windows-1251", "CP1251", 1251, "windows-1251", "windows-1251"),
     ("Shift_JIS", "CP932", 932, "windows-31j", "Shift_JIS"),
     ("GBK", "CP936", 936, "GBK", "GBK"),
     ("Big5", "CP950", 950, "MS950", "Big5"),

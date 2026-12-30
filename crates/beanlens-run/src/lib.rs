@@ -608,12 +608,6 @@ fn is_batch(program: &str) -> bool {
     p.ends_with(".bat") || p.ends_with(".cmd")
 }
 
-/// `COMMAND`에 담은 것을 부르는 cmd의 명령. 콘솔의 코드 페이지를 먼저 바꾼다.
-fn cmd_line(code_page: Option<u32>) -> String {
-    let first = code_page.map(|n| format!("chcp {n}>nul&")).unwrap_or_default();
-    format!("{first}%{COMMAND}%")
-}
-
 fn step_command(s: &Step, code_page: Option<u32>) -> Result<CommandBuilder, String> {
     let mut argv = s.argv.clone();
     let program = argv.first_mut().ok_or("실행할 프로그램이 없습니다")?;
@@ -633,7 +627,8 @@ fn step_command(s: &Step, code_page: Option<u32>) -> Result<CommandBuilder, Stri
         };
         if let Some(l) = line {
             c.env(COMMAND, l);
-            argv = ["cmd.exe", "/D", "/C", &cmd_line(code_page)].map(String::from).to_vec();
+            let first = code_page.map(|n| format!("chcp {n}>nul&")).unwrap_or_default();
+            argv = ["cmd.exe", "/D", "/C", &format!("{first}%{COMMAND}%")].map(String::from).to_vec();
         }
         c.get_argv_mut()[0] = argv[0].clone().into();
     }
@@ -738,7 +733,12 @@ fn spawn(spec: &JobSpec, step: usize, id: JobId, on_output: OnOutput) -> Result<
         if !spec.command.is_empty() {
             // 인자로 넘기면 따옴표가 `\"`로 바뀌어 cmd가 알아듣지 못한다. 변수로 넘기면 적은 그대로 읽는다.
             c.env(COMMAND, &spec.command);
-            c.args(["/C", &cmd_line(spec.code_page)]);
+            match spec.code_page {
+                // cmd는 `type` 같은 자기 명령에 처음 뜰 때의 코드 페이지를 쓴다. 바꾼 다음에 새로 띄운 cmd에 맡긴다.
+                // `^`는 바깥의 cmd가 변수를 풀지 못하게 막고 사라진다.
+                Some(n) => c.args(["/C", &format!("chcp {n}>nul&cmd /C %^{COMMAND}%")]),
+                None => c.args(["/C", &format!("%{COMMAND}%")]),
+            }
         } else if let Some(n) = spec.code_page {
             c.args(["/K", &format!("chcp {n}>nul")]);
         }

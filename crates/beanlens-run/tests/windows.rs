@@ -78,7 +78,7 @@ fn the_console_reads_the_chosen_encoding() {
     std::fs::create_dir(&dir).unwrap();
     std::fs::write(dir.join("utf8.txt"), "주문 확인\r\n").unwrap();
     std::fs::write(dir.join("kr.txt"), b"\xc1\xd6\xb9\xae \xc8\xae\xc0\xce\r\n").unwrap();
-    std::fs::write(dir.join("show.bat"), "@type %1\r\n@exit /b 7\r\n").unwrap();
+    std::fs::write(dir.join("show.bat"), "@cmd /D /C type %1\r\n@exit /b 7\r\n").unwrap();
     let step = |a: &[&str]| {
         vec![Step { argv: a.iter().map(|s| s.to_string()).collect(), cwd: dir.clone(), ..Default::default() }]
     };
@@ -112,33 +112,50 @@ fn a_whole_tree_stops_at_once() {
     );
 }
 
+/// 화면 프로그램의 터미널과 같은 부품으로 그려 본 화면
+fn screen(bytes: &[u8]) -> Vec<String> {
+    use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::grid::Dimensions;
+    use alacritty_terminal::index::{Column, Line};
+    use alacritty_terminal::term::{Config, Term};
+    use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+    struct Size;
+    impl Dimensions for Size {
+        fn total_lines(&self) -> usize {
+            24
+        }
+        fn screen_lines(&self) -> usize {
+            24
+        }
+        fn columns(&self) -> usize {
+            200
+        }
+    }
+    let mut t = Term::new(Config::default(), &Size, VoidListener);
+    Processor::<StdSyncHandler>::new().advance(&mut t, bytes);
+    let row = |l: i32| (0..200).map(|c| t.grid()[Line(l)][Column(c)].c).collect::<String>().trim_end().to_string();
+    (0..24).map(row).collect()
+}
+
 #[test]
 fn clearing_also_clears_the_console() {
     // 돌고 있는 프로그램
-    let command =
-        "(for /L %i in (1,1,5) do @echo line%i)& ping -n 3 127.0.0.1 >nul& echo after& ping -n 300 127.0.0.1 >nul"
-            .into();
-    let (mut s, id, out) = start(JobSpec { command, ..Default::default() });
-    until(&mut s, &out, "첫 출력", |_| text(&out).contains("line5"));
-    out.lock().unwrap().clear();
+    let command = "(for /L %i in (1,1,9) do @echo line%i)& ping -n 3 127.0.0.1 >nul& echo after& echo last& ping -n 300 127.0.0.1 >nul";
+    let (mut s, id, out) = start(JobSpec { command: command.into(), ..Default::default() });
+    until(&mut s, &out, "첫 출력", |_| text(&out).contains("line9"));
     s.clear(id);
-    until(&mut s, &out, "다음 출력", |_| text(&out).contains("after"));
-    let all = text(&out);
-    // 콘솔이 화면을 지우고 커서를 맨 위로 옮긴 다음에 이어 쓴다.
-    let (before, _) = all.split_once("after").unwrap();
-    assert!(before.contains("\x1b[H") && before.contains("\x1b[2J") && !before.contains("line"), "{all:?}");
+    until(&mut s, &out, "다음 출력", |_| text(&out).contains("last"));
+    let now = screen(&out.lock().unwrap());
+    assert_eq!((now[0].as_str(), now[1].as_str(), now[2].as_str()), ("after", "last", ""), "{:?}", text(&out));
     s.stop(id);
 
     // 입력을 기다리는 셸: 치던 글을 지우고 프롬프트를 다시 낸다.
     let (mut s, id, out) = start(JobSpec::default());
     until(&mut s, &out, "프롬프트", |s| text(&out).contains('>') && s.jobs()[0].processes == 1);
-    s.write(id, "abc".as_bytes());
+    s.write(id, b"echo first\r");
+    s.write(id, b"abc");
     until(&mut s, &out, "치던 글", |_| text(&out).contains("abc"));
-    out.lock().unwrap().clear();
     s.clear(id);
-    until(&mut s, &out, "새 프롬프트", |_| {
-        let t = text(&out);
-        t.rsplit_once("\x1b[2J").is_some_and(|(_, r)| r.contains('>'))
-    });
-    assert!(!text(&out).contains("abccls"), "{:?}", text(&out));
+    let cleared = |v: &[String]| v[..3].iter().any(|l| l.ends_with('>')) && !v.iter().any(|l| l.contains("first"));
+    until(&mut s, &out, "새 프롬프트", |_| cleared(&screen(&out.lock().unwrap())));
 }

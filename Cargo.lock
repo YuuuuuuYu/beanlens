@@ -795,6 +795,7 @@ dependencies = [
 name = "beanlens-run"
 version = "0.7.0"
 dependencies = [
+ "alacritty_terminal",
  "portable-pty",
  "sysinfo 0.38.4",
  "tempfile",
