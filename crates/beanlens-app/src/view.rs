@@ -1111,6 +1111,8 @@ impl Workspace {
                 let id = j.id;
                 let on = self.job == Some(id) && !self.request.as_ref().is_some_and(|r| r.shown);
                 let done = j.is_done();
+                // 셸만 연 터미널은 "실행 중"도 "멈추기"도 뜻이 없다. 닫기만 있으면 된다.
+                let plain = self.plain.contains_key(&id);
                 let (picture, tone) = self.job_icon(j);
                 let (state, live) = match &j.state {
                     JobState::Running => (Tone::Green, true),
@@ -1133,12 +1135,12 @@ impl Workspace {
                     .on_click(cx.listener(move |t, _, w, cx| t.show_job(id, w, cx)))
                     .child(small(picture).text_color(if done { muted } else { tone.color(cx) }))
                     .child(div().truncate().child(j.title.clone()))
-                    .when(live, |d| d.child(look::chip(self.short_state(&j.state), state, cx)))
+                    .when(live && !(plain && !done), |d| d.child(look::chip(self.short_state(&j.state), state, cx)))
                     .child(
                         Button::new(("close", id.get()))
                             .ghost()
                             .xsmall()
-                            .icon(if done {
+                            .icon(if done || plain {
                                 gpui_kit::component::Icon::new(IconName::Close)
                             } else {
                                 small("square").text_color(Tone::Red.color(cx))
@@ -1146,6 +1148,8 @@ impl Workspace {
                             .tooltip(
                                 if done {
                                     self.t("목록에서 지우기", "Remove")
+                                } else if plain {
+                                    self.t("터미널 닫기", "Close terminal")
                                 } else {
                                     self.t("멈추기", "Stop")
                                 }
@@ -1153,7 +1157,11 @@ impl Workspace {
                             )
                             .on_click(cx.listener(move |t, _, w, cx| {
                                 cx.stop_propagation();
-                                t.close_job(id, w, cx)
+                                if t.plain.contains_key(&id) {
+                                    t.close_terminal(id, w, cx)
+                                } else {
+                                    t.close_job(id, w, cx)
+                                }
                             })),
                     )
             })

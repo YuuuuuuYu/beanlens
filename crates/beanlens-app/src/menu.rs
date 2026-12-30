@@ -647,7 +647,14 @@ pub(super) fn terminal_menu(
             Rc::new(move |t, w, cx| t.run_again(id, w, cx)),
         ));
     }
-    if alive {
+    if view.read(cx).plain.contains_key(&id) {
+        let view = view.clone();
+        menu = menu.separator().item(
+            PopupMenuItem::new(l.pick("터미널 닫기", "Close terminal"))
+                .icon(IconName::Close)
+                .on_click(move |_, w, cx| view.update(cx, |t, cx| t.close_terminal(id, w, cx))),
+        );
+    } else if alive {
         menu = menu.item(
             item(view, "square", l.pick("멈추기", "Stop"), Rc::new(move |t, w, cx| t.close_job(id, w, cx))).danger(),
         );

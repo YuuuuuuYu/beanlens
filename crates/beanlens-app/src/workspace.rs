@@ -16,7 +16,9 @@ use beanlens_core::run::{RunConfig, RunKind, jdk, output, server};
 use beanlens_core::style;
 use beanlens_core::text::Lang;
 use beanlens_core::tidy::{self, Failed};
-use beanlens_run::{End, Event as JobEvent, JobId, JobInfo, JobSpec, JobState, Shell, StartError, Supervisor};
+use beanlens_run::{
+    End, Event as JobEvent, JobId, JobInfo, JobSpec, JobState, Shell, ShellKind, StartError, Supervisor,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::{Diff, DiffFile, DiffLinePosition, DiffSide, DiffState};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState, TabSize};
@@ -221,6 +223,10 @@ pub struct Workspace {
     untidy_task: Option<Task<()>>,
     sup: Supervisor,
     jobs: Vec<JobInfo>,
+    /// 셸만 연 터미널과, 아무것도 돌지 않을 때의 프로세스 수
+    plain: HashMap<JobId, usize>,
+    /// 닫은 터미널. 셸이 끝나면 버린다
+    closing: HashSet<JobId>,
     terms: HashMap<JobId, Entity<Terminal>>,
     job: Option<JobId>,
     job_tabs: ScrollHandle,
@@ -457,6 +463,8 @@ impl Workspace {
             untidy_task: None,
             sup,
             jobs: vec![],
+            plain: HashMap::new(),
+            closing: HashSet::new(),
             terms: HashMap::new(),
             job: None,
             job_tabs: ScrollHandle::new(),
@@ -1408,6 +1416,7 @@ impl Workspace {
             Some(_) => command.chars().take(40).collect(),
             None => self.shell().map(|s| s.name).unwrap_or_else(|| self.t("터미널", "Terminal").to_string()),
         };
+        let open = command.is_empty();
         let spec = JobSpec {
             title,
             command,
@@ -1416,7 +1425,76 @@ impl Workspace {
             code_page: self.output().and_then(output::code_page),
             ..Default::default()
         };
-        self.submit(spec, None, window, cx);
+        let id = self.submit(spec, None, window, cx);
+        if open {
+            // Git Bash와 WSL은 셸 하나를 띄워도 프로세스가 둘이다.
+            let two = self.shell().is_some_and(|s| s.name == "Git Bash" || s.kind == ShellKind::Wsl);
+            self.plain.insert(id, if two { 2 } else { 1 });
+        }
+    }
+
+    /// 셸만 연 터미널은 멈출 작업이 없다. 탭을 바로 닫되, 안에서 무엇이 돌고 있으면 먼저 묻는다.
+    fn close_terminal(&mut self, id: JobId, window: &mut Window, cx: &mut Context<Self>) {
+        let usual = self.plain.get(&id).copied().unwrap_or(1);
+        let busy = self.jobs.iter().any(|j| j.id == id && !j.is_done() && (j.agent || j.processes > usual));
+        if !busy {
+            return self.discard_terminal(id, window, cx);
+        }
+        let l = self.lang;
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            l.pick("터미널을 닫을까요?", "Close this terminal?"),
+            Some(l.pick("안에서 실행 중인 프로그램도 함께 끝납니다", "The program running in it will stop too")),
+            &[l.pick("닫기", "Close"), l.pick("취소", "Cancel")],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update_in(cx, |this, window, cx| this.discard_terminal(id, window, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn discard_terminal(&mut self, id: JobId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.jobs.iter().any(|j| j.id == id && j.is_done()) {
+            return self.close_job(id, window, cx);
+        }
+        self.closing.insert(id);
+        self.sup.stop(id);
+        self.terms.remove(&id);
+        self.plain.remove(&id);
+        self.follow_jobs(cx);
+        if self.job == Some(id) {
+            self.show_last_job(window, cx);
+        }
+    }
+
+    fn show_last_job(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.jobs.last().map(|j| j.id) {
+            Some(next) => self.show_job(next, window, cx),
+            None => {
+                self.job = None;
+                self.focus.focus(window, cx);
+            }
+        }
+    }
+
+    fn read_jobs(&mut self) {
+        let mut jobs = self.sup.jobs();
+        let mut gone = vec![];
+        jobs.retain(|j| {
+            let closed = self.closing.contains(&j.id);
+            if closed && j.is_done() {
+                gone.push(j.id);
+            }
+            !closed
+        });
+        for id in gone {
+            self.sup.remove(id);
+            self.closing.remove(&id);
+        }
+        self.jobs = jobs;
     }
 
     /// 작업을 맡기고 그 화면을 연다. `intro`는 터미널 맨 위에 흐리게 적는다.
@@ -1454,7 +1532,7 @@ impl Workspace {
         if let Some(r) = &mut self.request {
             r.shown = false;
         }
-        self.jobs = self.sup.jobs();
+        self.read_jobs();
         if let Some(i) = self.jobs.iter().position(|j| j.id == id) {
             self.job_tabs.scroll_to_item(i);
         }
@@ -1472,6 +1550,7 @@ impl Workspace {
         if done {
             self.sup.remove(id);
             self.terms.remove(&id);
+            self.plain.remove(&id);
             self.launched.remove(&id);
             self.again.remove(&id);
             self.why.remove(&id);
@@ -1480,19 +1559,13 @@ impl Workspace {
         }
         self.follow_jobs(cx);
         if done && self.job == Some(id) {
-            match self.jobs.last().map(|j| j.id) {
-                Some(next) => self.show_job(next, window, cx),
-                None => {
-                    self.job = None;
-                    self.focus.focus(window, cx);
-                }
-            }
+            self.show_last_job(window, cx);
         }
     }
 
     /// 작업의 상태가 달라질 때마다 화면을 맞춘다. 도는 작업이 있으면 메모리와 시간 때문에 1초마다 온다.
     fn follow_jobs(&mut self, cx: &mut Context<Self>) {
-        self.jobs = self.sup.jobs();
+        self.read_jobs();
         let job = self.debug.as_ref().and_then(|d| d.job);
         if job.is_some_and(|id| self.jobs.iter().any(|j| j.id == id && j.is_done())) {
             self.end_debug(cx);
@@ -1978,6 +2051,32 @@ mod tests {
         assert!(focused, "찾기 칸으로 가야 한다");
         cx.simulate_input("주문 order");
         assert_eq!(w.read_with(cx, |w, cx| w.filter.read(cx).value().to_string()), "주문 order");
+        w.update(cx, |w, _| w.sup.shutdown());
+    }
+
+    #[gpui_kit::test]
+    fn a_plain_terminal_is_closed_rather_than_stopped(cx: &mut TestAppContext) {
+        let (w, cx) = open(cx);
+        cx.update(|window, cx| {
+            w.update(cx, |w, cx| {
+                w.root = Some(std::env::temp_dir());
+                w.start_job(String::new(), window, cx);
+                w.start_job("sleep 20".into(), window, cx);
+            })
+        });
+        cx.run_until_parked();
+        let ids = w.read_with(cx, |w, _| w.sup.jobs().iter().map(|j| j.id).collect::<Vec<_>>());
+        assert!(w.read_with(cx, |w, _| w.plain.contains_key(&ids[0]) && !w.plain.contains_key(&ids[1])));
+        cx.update(|window, cx| w.update(cx, |w, cx| w.close_terminal(ids[0], window, cx)));
+        // 탭은 바로 없어지고, 작업은 셸이 끝난 다음에 버린다.
+        assert_eq!(w.read_with(cx, |w, _| w.jobs.iter().map(|j| j.id).collect::<Vec<_>>()), [ids[1]]);
+        let since = std::time::Instant::now();
+        while w.read_with(cx, |w, _| w.sup.jobs().len()) > 1 {
+            assert!(since.elapsed() < std::time::Duration::from_secs(20), "셸이 끝나지 않는다");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            w.update(cx, |w, cx| w.follow_jobs(cx));
+        }
+        assert!(w.read_with(cx, |w, _| w.closing.is_empty()));
         w.update(cx, |w, _| w.sup.shutdown());
     }
 
