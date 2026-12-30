@@ -1,6 +1,7 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used)]
 use beanlens_run::*;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -161,11 +162,14 @@ fn a_program_that_does_not_read_blocks_nobody() {
 fn an_agent_started_in_a_terminal_is_noticed() {
     let d = std::env::temp_dir().join(format!("beanlens-agent-{}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
-    std::fs::copy("/bin/sleep", d.join("claude")).unwrap();
+    // `sleep`을 이름만 바꿔 베끼면, 이름으로 할 일을 정하는 배포판에서는 돌지 않는다.
+    let agent = d.join("claude");
+    std::fs::write(&agent, "#!/bin/sh\nsleep $1\n").unwrap();
+    std::fs::set_permissions(&agent, PermissionsExt::from_mode(0o755)).unwrap();
     let (s, _) = sup();
     let id = s.submit(job(""));
     assert!(!info(&s, id).agent);
-    s.write(id, format!("'{}' 1.5\n", d.join("claude").display()).as_bytes());
+    s.write(id, format!("'{}' 1.5\n", agent.display()).as_bytes());
     until(&s, "에이전트로 알아보기", |s| info(s, id).agent);
     until(&s, "보통 터미널로 돌아오기", |s| !info(s, id).agent);
     assert!(info(&s, s.submit(job("claude --help"))).agent);
