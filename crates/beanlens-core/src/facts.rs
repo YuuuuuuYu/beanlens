@@ -3,6 +3,13 @@
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+/// 점으로 이은 호출을 거슬러 올라가 타입을 찾는 한도. 이보다 긴 사슬은 담아 두어도 쓰지 않는다.
+pub const MAX_CHAIN: usize = 6;
+
+/// 식, 타입, 선언이 안으로 겹치는 한도. 사람이 쓴 코드는 이만큼 겹치지 않는다. 만들어진 코드가 수천 겹이어도 이 구조를
+/// 훑고 버리는 재귀가 스택을 넘기지 않는다.
+pub const MAX_NEST: usize = 32;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
     Java,
@@ -20,6 +27,11 @@ pub struct SourceFacts {
     pub fp: u64,
 }
 
+/// `a.b.C`의 마지막 이름이 `last`인가. 점마다 자르지 않고 끝에서만 견준다.
+pub(crate) fn last_is(path: &str, last: &str) -> bool {
+    path.strip_suffix(last).is_some_and(|front| front.is_empty() || front.ends_with('.'))
+}
+
 #[derive(Debug, Clone)]
 pub struct Import {
     /// `a.b.C`, 와일드카드면 `a.b`
@@ -27,6 +39,13 @@ pub struct Import {
     pub alias: Option<String>,
     pub wildcard: bool,
     pub is_static: bool,
+}
+
+impl Import {
+    /// 이 파일에서 `name`이라고 부르는가
+    pub fn is(&self, name: &str) -> bool {
+        self.alias.as_deref().map_or_else(|| last_is(&self.path, name), |a| a == name)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
@@ -75,6 +94,11 @@ pub struct Annotation {
 impl Annotation {
     pub fn simple(&self) -> &str {
         self.name.rsplit('.').next().unwrap_or(&self.name)
+    }
+
+    /// 패키지까지 적었든 아니든 이름이 `name`인가
+    pub fn is(&self, name: &str) -> bool {
+        last_is(&self.name, name)
     }
 
     pub fn arg(&self, name: &str) -> Option<&Expr> {
@@ -180,6 +204,23 @@ pub enum Recv {
         argc: usize,
     },
     Unknown,
+}
+
+impl Recv {
+    /// `fields`는 점 뒤의 이름을 뒤에서부터 모은 것
+    pub(crate) fn then(self, fields: Vec<String>) -> Self {
+        if fields.is_empty() {
+            return self;
+        }
+        match self {
+            Recv::This => Recv::Path(fields.into_iter().rev().collect()),
+            Recv::Path(mut p) => {
+                p.extend(fields.into_iter().rev());
+                Recv::Path(p)
+            }
+            _ => Recv::Unknown,
+        }
+    }
 }
 
 /// 공백 차이를 무시하고 토큰 목록의 지문을 만든다.

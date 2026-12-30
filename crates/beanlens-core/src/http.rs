@@ -3,6 +3,7 @@
 //! 요청은 IntelliJ의 `.http` 파일과 같은 모양의 글이다. 사용자가 고친 글을 그대로 읽어 보낸다.
 
 use crate::facts::{Annotation, Expr, TypeKind, TypeRef};
+use crate::ids::TypeId;
 use crate::index::{Entry, Index};
 use crate::project::{FileData, FileFacts, Project, module_of};
 use crate::run::{RunConfig, RunKind};
@@ -152,22 +153,22 @@ struct Shape<'a> {
     ix: &'a Index,
     snake: bool,
     /// 지금 펼치고 있는 타입. 자기를 다시 담는 타입에서 멈추기 위한 것
-    open: Vec<usize>,
+    open: Vec<TypeId>,
 }
 
 impl Shape<'_> {
-    fn own(&self, at: usize, t: &TypeRef) -> Option<usize> {
+    fn own(&self, at: TypeId, t: &TypeRef) -> Option<TypeId> {
         let ix = self.ix;
         ix.resolve(ix.types[at].file, &ix.ty(at).name, &t.name)
     }
 
     /// JSON에 나타나는 필드: 이름, 타입, 그 타입의 이름을 찾을 곳. `T`에서 왔으면 넘긴 쪽이라 `None`이다
-    fn fields(&self, t: usize, subst: &HashMap<String, TypeRef>) -> Vec<(String, TypeRef, Option<usize>)> {
+    fn fields(&self, t: TypeId, subst: &HashMap<String, TypeRef>) -> Vec<(String, TypeRef, Option<TypeId>)> {
         let ix = self.ix;
-        let mut owners: Vec<usize> = ix.parents(t).filter(|u| ix.ty(*u).kind == TypeKind::Class).collect();
+        let mut owners: Vec<TypeId> = ix.parents(t).filter(|u| ix.ty(*u).kind == TypeKind::Class).collect();
         owners.reverse();
         owners.push(t);
-        let mut out: Vec<(String, TypeRef, Option<usize>)> = vec![];
+        let mut out: Vec<(String, TypeRef, Option<TypeId>)> = vec![];
         for o in owners {
             let snake = self.snake
                 || ix
@@ -193,7 +194,7 @@ impl Shape<'_> {
         out
     }
 
-    fn json(&mut self, at: usize, t: &TypeRef, depth: usize) -> String {
+    fn json(&mut self, at: TypeId, t: &TypeRef, depth: usize) -> String {
         let pad = |n: usize| "  ".repeat(n);
         if let Some(id) = self.own(at, t) {
             let d = self.ix.ty(id);

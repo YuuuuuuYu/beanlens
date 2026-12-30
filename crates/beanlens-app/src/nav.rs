@@ -1,8 +1,9 @@
 //! 왼쪽 목록에 보여줄 내용. 화면 코드와 떨어져 있어 그대로 테스트한다.
 
-use beanlens_core::flow::{FlowNode, flow, reaching};
+use beanlens_core::flow::{Cut, FlowNode, flow, reaching};
 use beanlens_core::git::FileStatus;
 use beanlens_core::git::history::{Commit, FileChange, Ref};
+use beanlens_core::ids::{MethodId, QueryId};
 use beanlens_core::index::{BeanKind, EntryKind, Index, Query, Target};
 use beanlens_core::project::Project;
 use beanlens_core::review::{ChangeKind, OtherReason, Review, Status};
@@ -145,7 +146,7 @@ impl Node {
 }
 
 /// 메서드가 맡은 층
-fn layer(ix: &Index, m: usize) -> Mark {
+fn layer(ix: &Index, m: MethodId) -> Mark {
     match ix.bean(ix.methods[m].ty).map(|b| b.kind) {
         Some(BeanKind::Controller) => Mark::Controller,
         Some(BeanKind::Service) => Mark::Service,
@@ -170,7 +171,7 @@ fn at(path: &str, line: u32, end: u32) -> Option<Goto> {
     Some(Goto { path: path.into(), line, end_line: end, removed: false })
 }
 
-fn query_details(l: Lang, ix: &Index, q: usize) -> Vec<String> {
+fn query_details(l: Lang, ix: &Index, q: QueryId) -> Vec<String> {
     let q = &ix.queries[q];
     let mut d = vec![text::query(l, q)];
     d.extend(q.notes.iter().map(|n| text::note(l, n)));
@@ -190,7 +191,7 @@ fn sql_of(q: &Query) -> Option<String> {
 }
 
 /// 목록에서는 테이블 이름이 가장 먼저 보이게 한다.
-fn query_note(l: Lang, ix: &Index, q: usize) -> String {
+fn query_note(l: Lang, ix: &Index, q: QueryId) -> String {
     let q = &ix.queries[q];
     let rw = if q.write { l.pick("쓰기", "write") } else { l.pick("읽기", "read") };
     let t = if q.tables.is_empty() { "?".into() } else { q.tables.join(", ") };
@@ -238,8 +239,12 @@ fn flow_node(l: Lang, ix: &Index, n: &FlowNode, id: &str, marks: &HashMap<Target
             }
         }
     };
-    if n.repeated {
-        out.note = format!("{} {}", out.note, l.pick("(위에 있음)", "(shown above)")).trim().into();
+    if let Some(c) = n.cut {
+        let why = match c {
+            Cut::Above => l.pick("(위에 있음)", "(shown above)"),
+            Cut::Deep => l.pick("(더 있음)", "(goes deeper)"),
+        };
+        out.note = format!("{} {why}", out.note).trim().into();
     }
     if !n.sure {
         out.unsure = true;
@@ -485,8 +490,8 @@ pub fn structure(l: Lang, ix: &Index, open: &HashSet<String>) -> Vec<Node> {
         })
         .collect();
 
-    let mut tables: BTreeMap<String, (String, Vec<usize>)> = BTreeMap::new();
-    for (i, q) in ix.queries.iter().enumerate() {
+    let mut tables: BTreeMap<String, (String, Vec<QueryId>)> = BTreeMap::new();
+    for (i, q) in ix.queries.pairs() {
         for t in &q.tables {
             tables.entry(t.to_lowercase()).or_insert_with(|| (t.clone(), vec![])).1.push(i);
         }
@@ -513,7 +518,7 @@ pub fn structure(l: Lang, ix: &Index, open: &HashSet<String>) -> Vec<Node> {
     out
 }
 
-fn table_query(l: Lang, ix: &Index, q: usize, id: &str) -> Node {
+fn table_query(l: Lang, ix: &Index, q: QueryId, id: &str) -> Node {
     let y = &ix.queries[q];
     let id = format!("{id}/q{q}");
     let hit = reaching(ix, &[Target::Query(q)]);

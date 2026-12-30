@@ -2,7 +2,8 @@ use super::*;
 use crate::facts::*;
 use tree_sitter::{Node, Parser};
 
-pub fn parse(src: &str) -> SourceFacts {
+/// `bodies`가 거짓이면 메서드의 안쪽은 읽지 않는다.
+pub fn parse(src: &str, bodies: bool) -> SourceFacts {
     let mut p = Parser::new();
     p.set_language(&tree_sitter_java::LANGUAGE.into()).expect("java grammar");
     let Some(tree) = p.parse(src, None) else {
@@ -27,13 +28,14 @@ pub fn parse(src: &str) -> SourceFacts {
                     });
                 }
             }
-            _ => type_decl(n, src, None, &mut f.types),
+            _ => type_decl(n, src, None, bodies, MAX_NEST, &mut f.types),
         }
     }
     f
 }
 
-fn type_decl(n: Node, src: &str, outer: Option<&str>, out: &mut Vec<TypeDecl>) {
+fn type_decl(n: Node, src: &str, outer: Option<&str>, bodies: bool, left: usize, out: &mut Vec<TypeDecl>) {
+    let Some(left) = left.checked_sub(1) else { return };
     let kind = match n.kind() {
         "class_declaration" => TypeKind::Class,
         "interface_declaration" => TypeKind::Interface,
@@ -85,7 +87,7 @@ fn type_decl(n: Node, src: &str, outer: Option<&str>, out: &mut Vec<TypeDecl>) {
                     });
                 }
             }
-            k if k.ends_with("_body") => body(c, src, &name, &mut t, out),
+            k if k.ends_with("_body") => body(c, src, &name, bodies, left, &mut t, out),
             _ => {}
         }
     }
@@ -97,7 +99,7 @@ fn ann_key(a: &[Annotation]) -> Vec<(&str, &Vec<(String, Expr)>)> {
     a.iter().map(|a| (a.name.as_str(), &a.args)).collect()
 }
 
-fn body(b: Node, src: &str, name: &str, t: &mut TypeDecl, out: &mut Vec<TypeDecl>) {
+fn body(b: Node, src: &str, name: &str, bodies: bool, left: usize, t: &mut TypeDecl, out: &mut Vec<TypeDecl>) {
     for m in children(b) {
         match m.kind() {
             "field_declaration" | "constant_declaration" => {
@@ -122,8 +124,8 @@ fn body(b: Node, src: &str, name: &str, t: &mut TypeDecl, out: &mut Vec<TypeDecl
             "method_declaration"
             | "constructor_declaration"
             | "compact_constructor_declaration"
-            | "annotation_type_element_declaration" => t.methods.push(method(m, src)),
-            "enum_body_declarations" => body(m, src, name, t, out),
+            | "annotation_type_element_declaration" => t.methods.push(method(m, src, bodies)),
+            "enum_body_declarations" => body(m, src, name, bodies, left, t, out),
             "enum_constant" => {
                 if let Some(n) = m.child_by_field_name("name") {
                     t.fields.push(FieldDecl {
@@ -138,12 +140,12 @@ fn body(b: Node, src: &str, name: &str, t: &mut TypeDecl, out: &mut Vec<TypeDecl
                     });
                 }
             }
-            _ => type_decl(m, src, Some(name), out),
+            _ => type_decl(m, src, Some(name), bodies, left, out),
         }
     }
 }
 
-fn method(m: Node, src: &str) -> MethodDecl {
+fn method(m: Node, src: &str, bodies: bool) -> MethodDecl {
     let mods = child_of_kind(m, &["modifiers"]);
     let ctor = m.kind().contains("constructor");
     let body = m.child_by_field_name("body");
@@ -160,14 +162,16 @@ fn method(m: Node, src: &str) -> MethodDecl {
         has_body: body.is_some(),
         locals: vec![],
         calls: vec![],
-        uses: names(m, src),
+        uses: if bodies { names(m, src) } else { vec![] },
         line: line(m),
         end_line: end_line(m),
         fp: node_fp(m, src),
     };
-    if let Some(b) = body {
-        walk(b, src, &mut d);
+    for n in body.filter(|_| bodies).into_iter().flat_map(below) {
+        read(n, src, &mut d);
     }
+    d.calls.shrink_to_fit();
+    d.locals.shrink_to_fit();
     d
 }
 
@@ -202,37 +206,40 @@ fn type_params(p: Node, src: &str) -> Vec<String> {
 }
 
 fn type_ref(n: Node, src: &str) -> TypeRef {
+    type_in(n, src, MAX_NEST)
+}
+
+fn type_in(n: Node, src: &str, left: usize) -> TypeRef {
+    let Some(left) = left.checked_sub(1) else { return TypeRef::new("?") };
     match n.kind() {
-        "generic_type" => {
-            let ch = children(n);
-            let name = ch.first().map(|c| text(*c, src).to_string()).unwrap_or_default();
-            let args = child_of_kind(n, &["type_arguments"])
-                .map(|a| children(a).into_iter().map(|c| type_ref(c, src)).collect())
-                .unwrap_or_default();
-            TypeRef { name, args }
-        }
-        "array_type" => n.child_by_field_name("element").map(|e| type_ref(e, src)).unwrap_or_default(),
-        "annotated_type" => children(n).last().map(|e| type_ref(*e, src)).unwrap_or_default(),
-        "wildcard" => children(n).last().map(|e| type_ref(*e, src)).unwrap_or_else(|| TypeRef::new("?")),
+        "generic_type" => TypeRef {
+            name: kids(n).next().map(|c| text(c, src).to_string()).unwrap_or_default(),
+            args: child_of_kind(n, &["type_arguments"])
+                .map(|a| kids(a).map(|c| type_in(c, src, left)).collect())
+                .unwrap_or_default(),
+        },
+        "array_type" => n.child_by_field_name("element").map(|e| type_in(e, src, left)).unwrap_or_default(),
+        "annotated_type" => kids(n).last().map(|e| type_in(e, src, left)).unwrap_or_default(),
+        "wildcard" => kids(n).last().map(|e| type_in(e, src, left)).unwrap_or_else(|| TypeRef::new("?")),
         _ => TypeRef::new(text(n, src)),
     }
 }
 
 fn annotations(mods: Option<Node>, src: &str) -> Vec<Annotation> {
     let Some(m) = mods else { return vec![] };
-    children(m).into_iter().filter(|c| c.kind().contains("annotation")).map(|a| annotation(a, src)).collect()
+    kids(m).filter(|c| c.kind().contains("annotation")).map(|a| annotation(a, src, MAX_NEST)).collect()
 }
 
-fn annotation(a: Node, src: &str) -> Annotation {
+fn annotation(a: Node, src: &str, left: usize) -> Annotation {
     let mut args = vec![];
     if let Some(list) = a.child_by_field_name("arguments") {
-        for c in children(list) {
+        for c in kids(list) {
             if c.kind() == "element_value_pair" {
                 if let (Some(k), Some(v)) = (c.child_by_field_name("key"), c.child_by_field_name("value")) {
-                    args.push((text(k, src).to_string(), expr(v, src)));
+                    args.push((text(k, src).to_string(), expr_in(v, src, left)));
                 }
             } else {
-                args.push(("value".to_string(), expr(c, src)));
+                args.push(("value".to_string(), expr_in(c, src, left)));
             }
         }
     }
@@ -252,61 +259,70 @@ fn string_value(n: Node, src: &str) -> String {
 }
 
 fn expr(n: Node, src: &str) -> Expr {
+    expr_in(n, src, MAX_NEST)
+}
+
+fn expr_in(n: Node, src: &str, left: usize) -> Expr {
+    let Some(left) = left.checked_sub(1) else { return other(n, src) };
     match n.kind() {
         "string_literal" => Expr::Str(string_value(n, src)),
         "identifier" | "field_access" => Expr::Ref(text(n, src).split_whitespace().collect()),
         "binary_expression" if has_token(n, "+") => {
-            Expr::Concat(children(n).into_iter().map(|c| expr(c, src)).collect())
+            Expr::Concat(sum(n, "binary_expression").into_iter().map(|c| expr_in(c, src, left)).collect())
         }
-        "parenthesized_expression" => match children(n).first() {
-            Some(c) => expr(*c, src),
+        "parenthesized_expression" => match kids(n).next() {
+            Some(c) => expr_in(c, src, left),
             None => Expr::Other(String::new()),
         },
         "element_value_array_initializer" | "array_initializer" => {
-            Expr::List(children(n).into_iter().map(|c| expr(c, src)).collect())
+            Expr::List(kids(n).map(|c| expr_in(c, src, left)).collect())
         }
-        "annotation" | "marker_annotation" => Expr::Annotation(Box::new(annotation(n, src))),
-        _ => Expr::Other(text(n, src).chars().take(200).collect()),
+        "annotation" | "marker_annotation" => Expr::Annotation(Box::new(annotation(n, src, left))),
+        _ => other(n, src),
     }
 }
 
 fn recv(n: Option<Node>, src: &str) -> Recv {
-    let Some(n) = n else { return Recv::Implicit };
-    match n.kind() {
+    recv_in(n, src, MAX_CHAIN + 1)
+}
+
+fn recv_in(n: Option<Node>, src: &str, left: usize) -> Recv {
+    let Some(mut n) = n else { return Recv::Implicit };
+    // `(a.b).c`: 괄호를 벗기며 점 뒤의 이름을 뒤에서부터 모은다.
+    let mut fields = vec![];
+    loop {
+        let inner = match n.kind() {
+            "field_access" => {
+                fields.push(n.child_by_field_name("field").map(|f| text(f, src).to_string()).unwrap_or_default());
+                n.child_by_field_name("object")
+            }
+            "parenthesized_expression" => kids(n).next(),
+            _ => break,
+        };
+        match inner {
+            Some(x) => n = x,
+            None => return Recv::Unknown,
+        }
+    }
+    let base = match n.kind() {
         "this" => Recv::This,
         "super" => Recv::Super,
         "identifier" => Recv::Path(vec![text(n, src).to_string()]),
-        "field_access" => {
-            let field = n.child_by_field_name("field").map(|f| text(f, src).to_string()).unwrap_or_default();
-            match recv(n.child_by_field_name("object"), src) {
-                Recv::This => Recv::Path(vec![field]),
-                Recv::Path(mut p) => {
-                    p.push(field);
-                    Recv::Path(p)
-                }
-                _ => Recv::Unknown,
-            }
-        }
-        "method_invocation" => Recv::Call {
-            recv: Box::new(recv(n.child_by_field_name("object"), src)),
+        "method_invocation" if left > 0 => Recv::Call {
+            recv: Box::new(recv_in(n.child_by_field_name("object"), src, left - 1)),
             name: n.child_by_field_name("name").map(|x| text(x, src).to_string()).unwrap_or_default(),
-            argc: n.child_by_field_name("arguments").map(|a| children(a).len()).unwrap_or(0),
+            argc: n.child_by_field_name("arguments").map_or(0, |a| kids(a).count()),
         },
-        "object_creation_expression" => {
-            n.child_by_field_name("type").map(|t| Recv::New(type_ref(t, src))).unwrap_or(Recv::Unknown)
-        }
-        "parenthesized_expression" => match children(n).first() {
-            Some(c) => recv(Some(*c), src),
-            None => Recv::Unknown,
-        },
-        "cast_expression" => {
+        "object_creation_expression" | "cast_expression" => {
             n.child_by_field_name("type").map(|t| Recv::New(type_ref(t, src))).unwrap_or(Recv::Unknown)
         }
         _ => Recv::Unknown,
-    }
+    };
+    base.then(fields)
 }
 
-fn walk(n: Node, src: &str, d: &mut MethodDecl) {
+/// 본문의 노드 하나에서 지역 변수와 호출을 읽는다. 익명·지역 클래스 안의 호출도 바깥 메서드의 것으로 본다.
+fn read(n: Node, src: &str, d: &mut MethodDecl) {
     match n.kind() {
         "local_variable_declaration" => {
             let ty = n.child_by_field_name("type").map(|t| type_ref(t, src)).filter(|t| t.name != "var");
@@ -352,11 +368,7 @@ fn walk(n: Node, src: &str, d: &mut MethodDecl) {
                 });
             }
         }
-        // 익명·지역 클래스 안의 호출도 바깥 메서드의 것으로 본다.
         _ => {}
-    }
-    for c in children(n) {
-        walk(c, src, d);
     }
 }
 
@@ -384,6 +396,7 @@ public class A<T> extends Base<Order> implements Api {
   static class Inner {}
 }
 record R(Long id, @NotNull String name) {}"#,
+            true,
         );
         assert!(!f.partial);
         assert_eq!(f.package, "a.b");
@@ -405,14 +418,14 @@ record R(Long id, @NotNull String name) {}"#,
 
     #[test]
     fn fingerprint_ignores_format_and_comments() {
-        let a = parse("class A { int f(int a) { return a + 1; } }");
-        let b = parse("class A {\n  // 설명\n  int f( int a )\n  {\n    return a+1; /* x */\n  }\n}");
-        let c = parse("class A { int f(int a) { return a + 2; } }");
+        let a = parse("class A { int f(int a) { return a + 1; } }", true);
+        let b = parse("class A {\n  // 설명\n  int f( int a )\n  {\n    return a+1; /* x */\n  }\n}", true);
+        let c = parse("class A { int f(int a) { return a + 2; } }", true);
         assert_eq!(a.types[0].methods[0].fp, b.types[0].methods[0].fp);
         assert_ne!(a.types[0].methods[0].fp, c.types[0].methods[0].fp);
         // 문자열 안의 공백은 의미가 있다.
-        let d = parse(r#"class A { String f() { return "a b"; } }"#);
-        let e = parse(r#"class A { String f() { return "a  b"; } }"#);
+        let d = parse(r#"class A { String f() { return "a b"; } }"#, true);
+        let e = parse(r#"class A { String f() { return "a  b"; } }"#, true);
         assert_ne!(d.types[0].methods[0].fp, e.types[0].methods[0].fp);
     }
 }

@@ -296,7 +296,7 @@ fn installed() -> Vec<Jdk> {
         );
         roots.extend(["/opt/homebrew/opt", "/usr/local/opt", "/home/linuxbrew/.linuxbrew/opt"].map(PathBuf::from));
     }
-    roots.push(home.clone());
+    roots.push(home);
     let mut out: Vec<Jdk> = vec![];
     let mut add = |j: Jdk| {
         // 같은 곳을 가리키는 바로 가기는 한 번만 센다.

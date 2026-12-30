@@ -192,7 +192,7 @@ fn commit_menu(view: &Entity<Workspace>, mut menu: PopupMenu, c: Commit, path: O
             Lang::Ko => format!("골라 둔 커밋({})과 비교", m.short()),
             Lang::En => format!("Compare with the picked commit ({})", m.short()),
         };
-        let (b, p) = (c.clone(), path.clone());
+        let (b, p) = (c.clone(), path);
         menu = menu.item(item(
             view,
             "git-compare",

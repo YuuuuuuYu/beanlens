@@ -19,7 +19,6 @@ use gpui_kit::*;
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const HISTORY: usize = 5000;
@@ -46,13 +45,13 @@ pub fn bind_keys(cx: &mut App) {
 
 /// 터미널이 되돌려 보내는 응답(커서 위치 질의 등)을 모은다.
 #[derive(Clone, Default)]
-struct Replies(Arc<Mutex<Vec<u8>>>);
+struct Replies(Rc<RefCell<Vec<u8>>>);
 
 impl EventListener for Replies {
     fn send_event(&self, e: Event) {
         // 클립보드 읽기·쓰기 요청은 실행한 프로그램이 몰래 쓸 수 있어 받지 않는다.
         if let Event::PtyWrite(s) = e {
-            self.0.lock().unwrap().extend(s.bytes());
+            self.0.borrow_mut().extend(s.bytes());
         }
     }
 }
@@ -159,7 +158,7 @@ impl Terminal {
     pub fn output(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         let text = self.stream.read(bytes);
         self.parser.advance(&mut self.term, &text);
-        let r = std::mem::take(&mut *self.replies.0.lock().unwrap());
+        let r = self.replies.0.take();
         if !r.is_empty() {
             cx.emit(TerminalEvent::Input(r));
         }

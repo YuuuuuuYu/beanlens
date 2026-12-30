@@ -62,7 +62,7 @@ impl Repo {
 
     fn review_from(&self, base: &str) -> Result<Review, String> {
         let p = Project::open(&self.sub).unwrap();
-        review(&p, &Index::build(&p), base)
+        review(&p, &Index::build(&p), base, None)
     }
 }
 
@@ -305,7 +305,7 @@ fn clear_errors() {
     assert!(r.review_from("--output=/tmp/x").is_err());
     let d = tempfile::tempdir().unwrap();
     let p = Project::open(d.path()).unwrap();
-    assert!(review(&p, &Index::build(&p), "HEAD").is_err());
+    assert!(review(&p, &Index::build(&p), "HEAD", None).is_err());
 }
 
 #[test]

@@ -57,6 +57,16 @@ pub struct Project {
 }
 
 /// 빌드 결과와 내려받은 것이 든 폴더. 소스 안에서는 `build` 같은 이름이 패키지일 수 있다.
+impl FileFacts {
+    /// 소스 파일이 아니면 부르지 않는다. 타입의 번호는 소스 파일에서만 나온다
+    pub(crate) fn source(&self) -> &SourceFacts {
+        match &self.data {
+            FileData::Source(_, s) => s,
+            _ => unreachable!("타입은 소스 파일에만 있다"),
+        }
+    }
+}
+
 pub fn is_output(dir: &str, in_src: bool) -> bool {
     dir == "node_modules" || (!in_src && matches!(dir, "target" | "build" | "out" | "bin" | "dist"))
 }
@@ -108,18 +118,20 @@ pub fn module_of(path: &str) -> &str {
 }
 
 pub fn parse_file(path: &str, src: &str) -> FileFacts {
+    // 테스트 코드에서는 무엇을 실행할 수 있는지만 알면 된다. 흐름은 운영 코드에서만 찾는다.
+    let is_test = is_test(path);
     let data = match kind_of(path) {
-        Some(FileKind::Java) => FileData::Source(Lang::Java, java::parse(src)),
+        Some(FileKind::Java) => FileData::Source(Lang::Java, java::parse(src, !is_test)),
         Some(FileKind::Kotlin) => {
             let stem = path.rsplit('/').next().unwrap_or(path).trim_end_matches(".kt");
-            FileData::Source(Lang::Kotlin, kotlin::parse(src, stem))
+            FileData::Source(Lang::Kotlin, kotlin::parse(src, stem, !is_test))
         }
         Some(FileKind::Xml) => mybatis::parse(src).map(FileData::Mapper).unwrap_or(FileData::Other),
         Some(FileKind::Config) => FileData::Config(config::parse(src, path.rsplit('/').next().unwrap_or(path))),
         Some(FileKind::Build) => FileData::Build(build(path, src)),
         None => FileData::Other,
     };
-    FileFacts { path: path.to_string(), is_test: is_test(path), data }
+    FileFacts { path: path.to_string(), is_test, data }
 }
 
 /// 소스의 글과, UTF-8이 아니었는지

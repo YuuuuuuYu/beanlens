@@ -130,7 +130,6 @@ impl Workspace {
             .dropdown_caret(true)
             .tooltip(l.pick("프로젝트 바꾸기", "Switch project"))
             .dropdown_menu({
-                let view = view.clone();
                 move |menu, _, cx| {
                     let this = view.read(cx);
                     let open = this.t("다른 폴더 열기", "Open another folder").to_string();

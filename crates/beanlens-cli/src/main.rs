@@ -1,5 +1,6 @@
-use beanlens_core::flow::{FlowNode, flow};
+use beanlens_core::flow::{Cut, FlowNode, flow};
 use beanlens_core::git::{self, FileStatus};
+use beanlens_core::ids::{MethodId, QueryId};
 use beanlens_core::index::{BeanKind, EntryKind, Index, Target};
 use beanlens_core::project::{FileData, Project};
 use beanlens_core::review::{ChangeKind, Review, Status, review};
@@ -120,7 +121,7 @@ fn run(l: Lang, out: &mut String) -> Result<ExitCode, String> {
     let arg = args.get(1..).unwrap_or_default().join(" ");
     match cmd.as_str() {
         "review" => {
-            let r = review(&p, &ix, &base)?;
+            let r = review(&p, &ix, &base, None)?;
             if json {
                 out.push_str(&serde_json::to_string_pretty(&r).map_err(|e| e.to_string())?);
                 out.push('\n');
@@ -349,14 +350,16 @@ fn api(ix: &Index, q: &str, out: &mut String) {
     }
 }
 
-fn find(ix: &Index, q: &str) -> Vec<(String, usize)> {
+fn find(ix: &Index, q: &str) -> Vec<(String, MethodId)> {
     let l = q.to_lowercase();
     let exact: Vec<_> =
         ix.entries.iter().filter(|e| e.label.to_lowercase() == l).map(|e| (e.label.clone(), e.method)).collect();
     if !exact.is_empty() {
         return exact;
     }
-    let named: Vec<_> = (0..ix.methods.len())
+    let named: Vec<_> = ix
+        .methods
+        .ids()
         .filter(|m| ix.method_name(*m).to_lowercase() == l || ix.methods[*m].key.to_lowercase() == l)
         .map(|m| (ix.method_name(m), m))
         .collect();
@@ -390,7 +393,7 @@ fn show_flow(l: Lang, ix: &Index, q: &str, out: &mut String) -> Result<(), Strin
     Ok(())
 }
 
-fn query_text(l: Lang, ix: &Index, q: usize) -> String {
+fn query_text(l: Lang, ix: &Index, q: QueryId) -> String {
     let q = &ix.queries[q];
     let mut s = format!("[{}]", text::query(l, q));
     if !q.notes.is_empty() {
@@ -425,9 +428,11 @@ fn print_node(
             if let Some(t) = ix.tx(m) {
                 s.push_str(&format!("  {}", t.label()));
             }
-            if n.repeated {
-                s.push_str(l.pick("  (위와 같음)", "  (see above)"));
-            }
+            s.push_str(match n.cut {
+                Some(Cut::Above) => l.pick("  (위와 같음)", "  (see above)"),
+                Some(Cut::Deep) => l.pick("  (더 있음)", "  (goes deeper)"),
+                None => "",
+            });
             out.push_str(&format!("{pad}→ {s}{star}{unsure}  {}:{}\n", ix.method_path(m), ix.method(m).line));
         }
         Target::Query(q) => {
@@ -533,8 +538,8 @@ fn table(l: Lang, ix: &Index, name: &str, out: &mut String) {
     all.sort_by_key(|t| t.to_lowercase());
     all.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     for t in all.iter().filter(|t| name.is_empty() || t.eq_ignore_ascii_case(name)) {
-        let qs: Vec<usize> =
-            (0..ix.queries.len()).filter(|q| ix.queries[*q].tables.iter().any(|x| x.eq_ignore_ascii_case(t))).collect();
+        let qs: Vec<QueryId> =
+            ix.queries.ids().filter(|q| ix.queries[*q].tables.iter().any(|x| x.eq_ignore_ascii_case(t))).collect();
         if name.is_empty() {
             let w = qs.iter().filter(|q| ix.queries[**q].write).count();
             out.push_str(&format!(

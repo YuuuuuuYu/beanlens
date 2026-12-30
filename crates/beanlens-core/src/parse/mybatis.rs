@@ -113,15 +113,12 @@ pub fn parse(src: &str) -> Option<MapperFacts> {
             Event::End(e) => {
                 let name = e.name().as_ref().to_string();
                 all.push(format!("</{name}"));
-                if let Some((s, toks)) = &mut cur {
-                    if name == s.kind {
-                        let (mut s, toks) = cur.take().unwrap();
-                        s.end_line = line_at(r.buffer_position().saturating_sub(1) as usize);
-                        push(&mut m, s, toks);
-                    } else {
-                        toks.push(format!("</{name}"));
-                        s.parts.push(Part::Text(" ".into()));
-                    }
+                if let Some((mut s, toks)) = cur.take_if(|(s, _)| s.kind == name) {
+                    s.end_line = line_at(r.buffer_position().saturating_sub(1) as usize);
+                    push(&mut m, s, toks);
+                } else if let Some((s, toks)) = &mut cur {
+                    toks.push(format!("</{name}"));
+                    s.parts.push(Part::Text(" ".into()));
                 }
             }
             Event::Text(t) => {

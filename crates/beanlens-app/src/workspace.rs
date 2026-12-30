@@ -170,7 +170,7 @@ enum Undo {
     /// 정리하기 전의 글
     Tidy(String, SharedString),
     /// 되돌리기 전의 파일 내용
-    Revert(String, Rc<Vec<u8>>),
+    Revert(String, Vec<u8>),
 }
 
 /// 이 프로젝트를 실행할 자바
@@ -615,6 +615,7 @@ impl Workspace {
         let before = model::Before {
             project: m.filter(|_| !p.all).map(|m| (m.project.clone(), p.files.iter().cloned().collect::<Vec<_>>())),
             git: m.filter(|_| !p.all && !p.git).map(|m| m.git.clone()),
+            model: self.model.clone(),
         };
         let ide = self.settings.ide.get(&root).cloned();
         let repo = p.all || p.git;
@@ -1192,7 +1193,7 @@ impl Workspace {
             }
             Some(Undo::Revert(path, before)) => {
                 if let Some(root) = &self.root
-                    && let Err(e) = std::fs::write(root.join(&path), &*before)
+                    && let Err(e) = std::fs::write(root.join(&path), &before)
                 {
                     self.notice = Some(e.to_string());
                 }
@@ -1251,7 +1252,7 @@ impl Workspace {
                         }
                         let name = path.rsplit('/').next().unwrap_or(&path);
                         this.hint = Some(format!("{}: {name}", l.pick("되돌렸습니다", "Reverted")));
-                        this.undo = before.map(|b| Undo::Revert(path.clone(), Rc::new(b)));
+                        this.undo = before.map(|b| Undo::Revert(path.clone(), b));
                         this.pending.files.insert(path);
                         this.load(window, cx);
                     }

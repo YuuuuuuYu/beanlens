@@ -5,6 +5,7 @@
 use crate::facts::*;
 use crate::flow::reaching;
 use crate::git::{self, ChangedFile, FileStatus};
+use crate::ids::{MethodId, QueryId, TypeId};
 use crate::index::*;
 use crate::parse::config::{self, ConfigEntry};
 use crate::project::{FileData, FileFacts, Project, is_test, kind_of, parse_file};
@@ -94,7 +95,7 @@ pub struct Change {
     #[serde(skip)]
     pub target: Option<Target>,
     #[serde(skip)]
-    pub ty: Option<usize>,
+    pub ty: Option<TypeId>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -112,7 +113,7 @@ pub struct Impact {
     pub reasons: Vec<usize>,
     /// 새 인덱스의 메서드. 지워진 진입점이면 없다.
     #[serde(skip)]
-    pub method: Option<usize>,
+    pub method: Option<MethodId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -185,10 +186,13 @@ pub struct Review {
     /// 바뀐 파일의 기준점 내용
     #[serde(skip)]
     pub base_src: HashMap<String, String>,
+    /// 기준점의 인덱스. 바뀐 파일을 이어서 고치는 동안에는 그대로다
+    #[serde(skip)]
+    old: Arc<Index>,
 }
 
-/// 작업 폴더를 기준점과 비교한다.
-pub fn review(p: &Project, new: &Index, rev: &str) -> Result<Review, String> {
+/// 작업 폴더를 기준점과 비교한다. `before`는 앞서 비교한 결과. 기준점 쪽이 그대로면 다시 만들지 않는다.
+pub fn review(p: &Project, new: &Index, rev: &str, before: Option<&Review>) -> Result<Review, String> {
     let base = git::base(&p.root, rev)?;
     let files = git::changed(&p.root, &base)?;
     let ask: Vec<String> = files
@@ -197,17 +201,39 @@ pub fn review(p: &Project, new: &Index, rev: &str) -> Result<Review, String> {
         .map(|f| f.path.clone())
         .collect();
     let src = git::contents(&p.root, &base, &ask)?;
-    Ok(compare(new, base, &files, src))
+    Ok(compare_after(new, base, &files, src, before))
 }
 
 pub fn compare(new: &Index, base: String, files: &[ChangedFile], base_src: HashMap<String, String>) -> Review {
+    compare_after(new, base, files, base_src, None)
+}
+
+fn compare_after(
+    new: &Index,
+    base: String,
+    files: &[ChangedFile],
+    base_src: HashMap<String, String>,
+    before: Option<&Review>,
+) -> Review {
     let touched: HashSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
     // 바뀌지 않은 파일의 사실은 그대로 공유한다.
     let mut old_files: Vec<Arc<FileFacts>> =
         new.files.iter().filter(|f| !touched.contains(f.path.as_str())).cloned().collect();
-    old_files.extend(base_src.iter().map(|(p, s)| Arc::new(parse_file(p, s))));
+    let known = |p: &str, s: &str| {
+        let b = before.filter(|b| b.base_src.get(p).is_some_and(|x| x == s))?;
+        let at = b.old.files.as_slice().binary_search_by(|f| f.path.as_str().cmp(p)).ok()?;
+        Some(b.old.files.as_slice()[at].clone())
+    };
+    old_files.extend(base_src.iter().map(|(p, s)| known(p, s).unwrap_or_else(|| Arc::new(parse_file(p, s)))));
     old_files.sort_by(|a, b| a.path.cmp(&b.path));
-    let old = Index::from_files(old_files);
+    // 모두 같은 사실을 가리키면 인덱스도 같다.
+    let same = |b: &&Review| {
+        b.old.files.len() == old_files.len() && b.old.files.iter().zip(&old_files).all(|(a, b)| Arc::ptr_eq(a, b))
+    };
+    let old = match before.filter(same) {
+        Some(b) => b.old.clone(),
+        None => Arc::new(Index::from_files(old_files)),
+    };
 
     let mut c = Compare { old: &old, new, touched, changes: vec![], old_target: HashMap::new() };
     c.methods();
@@ -223,7 +249,7 @@ pub fn compare(new: &Index, base: String, files: &[ChangedFile], base_src: HashM
         .filter(|f| !seen.contains(f.path.as_str()))
         .map(|f| OtherFile { path: f.path.clone(), status: f.status, reason: c.other_reason(f) })
         .collect();
-    Review { base, impacts, changes: c.changes, unreached, hints, others, base_src }
+    Review { base, impacts, changes: c.changes, unreached, hints, others, base_src, old: old.clone() }
 }
 
 struct Compare<'a> {
@@ -235,7 +261,7 @@ struct Compare<'a> {
     old_target: HashMap<usize, Target>,
 }
 
-fn signature(ix: &Index, m: usize) -> String {
+fn signature(ix: &Index, m: MethodId) -> String {
     let d = ix.method(m);
     let p: Vec<_> = d.params.iter().map(|p| p.ty.as_ref().map(|t| t.display()).unwrap_or_default()).collect();
     let r = d.ret.as_ref().map(|t| format!(": {}", t.display())).unwrap_or_default();
@@ -249,16 +275,16 @@ fn field_text(f: &FieldDecl) -> String {
 }
 
 impl Compare<'_> {
-    fn is_touched(&self, ix: &Index, t: usize) -> bool {
+    fn is_touched(&self, ix: &Index, t: TypeId) -> bool {
         self.touched.contains(ix.type_path(t))
     }
 
     /// 본문이 없고 쿼리가 딸린 메서드(매퍼, 저장소)는 쿼리 쪽에서 다룬다.
-    fn is_query_method(ix: &Index, m: usize) -> bool {
+    fn is_query_method(ix: &Index, m: MethodId) -> bool {
         !ix.method(m).has_body && ix.edges[m].iter().any(|e| matches!(e.to, Target::Query(_)))
     }
 
-    fn method_change(&self, status: Status, old: Option<usize>, new: Option<usize>) -> Change {
+    fn method_change(&self, status: Status, old: Option<MethodId>, new: Option<MethodId>) -> Change {
         let (ix, m) = match new {
             Some(m) => (self.new, m),
             None => (self.old, old.expect("둘 중 하나는 있다")),
@@ -280,9 +306,9 @@ impl Compare<'_> {
 
     fn methods(&mut self) {
         let (ok, nk) = (self.old.method_by_key(), self.new.method_by_key());
-        let mut added: Vec<usize> = vec![];
-        let mut removed: Vec<usize> = vec![];
-        let mut pairs: Vec<(usize, usize)> = vec![];
+        let mut added: Vec<MethodId> = vec![];
+        let mut removed: Vec<MethodId> = vec![];
+        let mut pairs: Vec<(MethodId, MethodId)> = vec![];
         for (k, &n) in &nk {
             match ok.get(k) {
                 Some(&o) => pairs.push((o, n)),
@@ -294,10 +320,10 @@ impl Compare<'_> {
         added.sort();
         removed.sort();
         // 인자가 바뀌면 키가 달라진다. 같은 이름이 하나씩이면 같은 메서드의 변경으로 본다.
-        let name = |ix: &Index, m: usize| format!("{}#{}", ix.types[ix.methods[m].ty].fqn, ix.method(m).name);
+        let name = |ix: &Index, m: MethodId| format!("{}#{}", ix.types[ix.methods[m].ty].fqn, ix.method(m).name);
         for o in removed.clone() {
             let n = name(self.old, o);
-            let same: Vec<usize> = added.iter().copied().filter(|a| name(self.new, *a) == n).collect();
+            let same: Vec<MethodId> = added.iter().copied().filter(|a| name(self.new, *a) == n).collect();
             if same.len() == 1 && removed.iter().filter(|r| name(self.old, **r) == n).count() == 1 {
                 pairs.push((o, same[0]));
                 added.retain(|a| *a != same[0]);
@@ -359,12 +385,12 @@ impl Compare<'_> {
             ) && !q.key.ends_with("!inherited")
                 && (q.origin != Origin::JpaQuery || q.key.ends_with("!sql"))
         };
-        let map = |ix: &Index| -> BTreeMap<String, usize> {
-            ix.queries.iter().enumerate().filter(|(_, q)| own(q)).map(|(i, q)| (q.key.clone(), i)).collect()
+        let map = |ix: &Index| -> BTreeMap<String, QueryId> {
+            ix.queries.pairs().filter(|(_, q)| own(q)).map(|(i, q)| (q.key.clone(), i)).collect()
         };
         let (o, n) = (map(self.old), map(self.new));
-        let file = |ix: &Index, q: usize| ix.files[ix.queries[q].file].path.clone();
-        let mk = |ix: &Index, i: usize, status, details, base_lines, target| {
+        let file = |ix: &Index, q: QueryId| ix.files[ix.queries[q].file].path.clone();
+        let mk = |ix: &Index, i: QueryId, status, details, base_lines, target| {
             let q = &ix.queries[i];
             Change {
                 kind: ChangeKind::Query,
@@ -416,14 +442,15 @@ impl Compare<'_> {
     }
 
     fn types(&mut self) {
-        let fq = |ix: &Index| -> BTreeMap<String, usize> {
-            (0..ix.types.len())
+        let fq = |ix: &Index| -> BTreeMap<String, TypeId> {
+            ix.types
+                .ids()
                 .filter(|t| self.touched.contains(ix.type_path(*t)))
                 .map(|t| (ix.types[t].fqn.clone(), t))
                 .collect()
         };
         let (o, n) = (fq(self.old), fq(self.new));
-        let mk = |ix: &Index, t: usize, status, details, base_lines| {
+        let mk = |ix: &Index, t: TypeId, status, details, base_lines| {
             let d = ix.ty(t);
             Change {
                 kind: if ix.entity(t).is_some() { ChangeKind::Entity } else { ChangeKind::Type },
@@ -565,11 +592,11 @@ impl Compare<'_> {
     }
 
     /// 요청·응답에 실려 나가는 타입들
-    fn payload(ix: &Index, m: usize) -> HashSet<usize> {
+    fn payload(ix: &Index, m: MethodId) -> HashSet<TypeId> {
         let t = ix.methods[m].ty;
         let d = ix.method(m);
         let mut seen = HashSet::new();
-        let mut work: Vec<(usize, &TypeRef)> =
+        let mut work: Vec<(TypeId, &TypeRef)> =
             d.params.iter().filter_map(|p| p.ty.as_ref()).chain(d.ret.as_ref()).map(|r| (t, r)).collect();
         while let Some((from, r)) = work.pop() {
             work.extend(r.args.iter().map(|a| (from, a)));
@@ -593,8 +620,8 @@ impl Compare<'_> {
             self.new.entries.iter().enumerate().map(|(i, e)| (key(self.new, e), i)).collect();
 
         // 변경마다 닿는 메서드(새 인덱스, 옛 인덱스)
-        let mut hit_new: Vec<HashSet<usize>> = vec![];
-        let mut hit_old: Vec<HashSet<usize>> = vec![];
+        let mut hit_new: Vec<HashSet<MethodId>> = vec![];
+        let mut hit_old: Vec<HashSet<MethodId>> = vec![];
         for (i, c) in self.changes.iter().enumerate() {
             let mut t: Vec<Target> = c.target.into_iter().collect();
             if let (Some(ty), Status::Changed) = (c.ty, c.status) {
@@ -602,7 +629,9 @@ impl Compare<'_> {
                     ChangeKind::Entity => {
                         let table = &self.new.entity(ty).expect("엔티티").table;
                         t.extend(
-                            (0..self.new.queries.len())
+                            self.new
+                                .queries
+                                .ids()
                                 .filter(|q| self.new.queries[*q].tables.iter().any(|x| x.eq_ignore_ascii_case(table)))
                                 .map(Target::Query),
                         );
@@ -775,7 +804,7 @@ impl Compare<'_> {
             }
         }
 
-        for m in 0..ix.methods.len() {
+        for m in ix.methods.ids() {
             let tx = ix.tx(m);
             for e in &ix.edges[m] {
                 let Target::Method(callee) = e.to else { continue };
@@ -849,7 +878,7 @@ impl Compare<'_> {
         out
     }
 
-    fn first_write(&self, m: usize) -> Option<usize> {
+    fn first_write(&self, m: MethodId) -> Option<QueryId> {
         let mut seen = HashSet::from([m]);
         let mut work = vec![m];
         while let Some(x) = work.pop() {
@@ -883,5 +912,36 @@ impl Compare<'_> {
             }
         }
         if is_test(&f.path) { OtherReason::Test } else { OtherReason::Other }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_base_side_is_built_once_while_the_same_files_are_edited() {
+        let file = |p: &str, s: &str| Arc::new(parse_file(p, s));
+        let a = |body: &str| format!("package a;\n@Service class A {{ B b; void go() {{ {body} }} }}");
+        let (pa, pb) = ("src/main/java/a/A.java", "src/main/java/a/B.java");
+        let b = file(pb, "package a;\n@Service class B { void run() {} void stop() {} }");
+        let modified = |p: &str| ChangedFile { path: p.into(), status: FileStatus::Modified };
+        let base = || HashMap::from([(pa.to_string(), a("b.run();"))]);
+        let titles = |r: &Review| r.changes.iter().map(|c| c.title.clone()).collect::<Vec<_>>();
+
+        let ix = Index::from_files(vec![file(pa, &a("b.stop();")), b.clone()]);
+        let first = compare_after(&ix, "x".into(), &[modified(pa)], base(), None);
+        let ix = Index::from_files(vec![file(pa, &a("b.run(); b.stop();")), b.clone()]);
+        let next = compare_after(&ix, "x".into(), &[modified(pa)], base(), Some(&first));
+        assert!(Arc::ptr_eq(&first.old, &next.old));
+        assert_eq!(titles(&next), titles(&compare(&ix, "x".into(), &[modified(pa)], base())));
+
+        // 다른 파일이 바뀌거나 기준점이 달라지면 새로 만든다.
+        let c = file(pb, "package a;\n@Service class B { void run() {} }");
+        let ix = Index::from_files(vec![file(pa, &a("b.run();")), c]);
+        assert!(!Arc::ptr_eq(&next.old, &compare_after(&ix, "x".into(), &[], HashMap::new(), Some(&next)).old));
+        let ix = Index::from_files(vec![file(pa, &a("")), b]);
+        let moved = HashMap::from([(pa.to_string(), a("b.stop();"))]);
+        assert!(!Arc::ptr_eq(&next.old, &compare_after(&ix, "y".into(), &[modified(pa)], moved, Some(&next)).old));
     }
 }

@@ -24,6 +24,8 @@ pub struct Model {
 pub struct Before {
     /// 있으면 이 파일들만 다시 읽는다
     pub project: Option<(Project, Vec<String>)>,
+    /// 앞서 비교한 결과. 기준점 쪽을 다시 만들지 않는다
+    pub model: Option<Arc<Model>>,
     /// 있으면 저장소의 상태를 다시 묻지 않는다
     pub git: Option<Option<Arc<State>>>,
 }
@@ -37,7 +39,7 @@ pub fn load(root: &Path, base: &str, ide: Option<&ide::Options>, before: Before)
         None => Project::open(root).map_err(|e| format!("{}: {e}", root.display()))?,
     };
     let index = Index::build(&project);
-    let review = review(&project, &index, base);
+    let review = review(&project, &index, base, before.model.as_ref().and_then(|m| m.review.as_ref().ok()));
     Ok(Model {
         git: before.git.unwrap_or_else(|| git::work::state(&project.root).map(Arc::new)),
         review,

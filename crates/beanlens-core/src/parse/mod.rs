@@ -20,18 +20,80 @@ pub(crate) fn end_line(n: Node) -> u32 {
     n.end_position().row as u32 + 1
 }
 
-pub(crate) fn children(n: Node) -> Vec<Node> {
+/// 괄호 같은 기호와 주석을 뺀 자식
+pub(crate) fn kids<'a>(n: Node<'a>) -> impl Iterator<Item = Node<'a>> + use<'a> {
     let mut c = n.walk();
-    n.named_children(&mut c).filter(|n| !is_comment(*n)).collect()
+    let mut more = c.goto_first_child();
+    std::iter::from_fn(move || {
+        while more {
+            let x = c.node();
+            more = c.goto_next_sibling();
+            if is_code(x) {
+                return Some(x);
+            }
+        }
+        None
+    })
+}
+
+pub(crate) fn children(n: Node) -> Vec<Node> {
+    kids(n).collect()
+}
+
+/// `n`과 그 아래의 모든 노드를 위에서 아래로. 재귀하지 않으므로 아무리 깊은 코드에서도 스택이 넘치지 않는다.
+pub(crate) fn below<'a>(n: Node<'a>) -> impl Iterator<Item = Node<'a>> + use<'a> {
+    let mut c = n.walk();
+    let mut next = Some(n);
+    std::iter::from_fn(move || {
+        let now = next.take()?;
+        let mut inside = c.goto_first_child();
+        loop {
+            while !inside && !c.goto_next_sibling() {
+                if !c.goto_parent() {
+                    return Some(now);
+                }
+            }
+            if is_code(c.node()) {
+                next = Some(c.node());
+                return Some(now);
+            }
+            inside = false;
+        }
+    })
 }
 
 pub(crate) fn child_of_kind<'a>(n: Node<'a>, kinds: &[&str]) -> Option<Node<'a>> {
-    children(n).into_iter().find(|c| kinds.contains(&c.kind()))
+    kids(n).find(|c| kinds.contains(&c.kind()))
+}
+
+/// `a + b + c`의 항. 나무에는 `(a + b) + c`로 겹쳐 있어, 길게 이어 붙인 SQL은 항의 수만큼 깊어진다.
+pub(crate) fn sum<'a>(mut n: Node<'a>, kind: &str) -> Vec<Node<'a>> {
+    let mut v = vec![];
+    while n.kind() == kind && has_token(n, "+") {
+        let mut terms = kids(n);
+        let Some(first) = terms.next() else { break };
+        let mut rest: Vec<Node> = terms.collect();
+        rest.reverse();
+        v.append(&mut rest);
+        n = first;
+    }
+    v.push(n);
+    v.reverse();
+    v
+}
+
+/// 식을 있는 그대로 담는다. 읽지 못했다는 표시로만 쓰므로 앞부분이면 된다.
+pub(crate) fn other(n: Node, src: &str) -> crate::facts::Expr {
+    crate::facts::Expr::Other(text(n, src).chars().take(200).collect())
 }
 
 pub(crate) fn has_token(n: Node, token: &str) -> bool {
     let mut c = n.walk();
     n.children(&mut c).any(|c| c.kind() == token)
+}
+
+fn is_code(n: Node) -> bool {
+    n.is_named() && !is_comment(n)
 }
 
 fn is_comment(n: Node) -> bool {

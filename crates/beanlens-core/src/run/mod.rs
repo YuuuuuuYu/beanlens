@@ -215,7 +215,7 @@ fn intellij_roots(p: &Project) -> Vec<PathBuf> {
 /// `@SpringBootApplication`이 붙은 타입의 main. Kotlin은 파일의 최상위 `main`일 수 있다.
 fn boot_mains(ix: &Index) -> Vec<String> {
     let mut out = vec![];
-    for (t, node) in ix.types.iter().enumerate() {
+    for (t, node) in ix.types.pairs() {
         if ix.annotated(t, "SpringBootApplication") || ix.annotated(t, "EnableAutoConfiguration") {
             let s = ix.src(node.file);
             let name = &ix.ty(t).name;

@@ -400,7 +400,7 @@ pub fn headings(text: &str) -> Vec<(String, std::ops::Range<usize>)> {
             .collect();
         let n = seen.entry(name.clone()).or_default();
         let from = start + (title.as_ptr() as usize - line.as_ptr() as usize);
-        out.push((if *n == 0 { name.clone() } else { format!("{name}-{n}") }, from..from + title.len()));
+        out.push((if *n == 0 { name } else { format!("{name}-{n}") }, from..from + title.len()));
         *n += 1;
     }
     out

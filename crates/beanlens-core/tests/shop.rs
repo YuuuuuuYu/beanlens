@@ -107,7 +107,9 @@ fn dynamic_sql_is_marked() {
 #[test]
 fn table_change_reaches_every_entry() {
     let ix = index();
-    let q: Vec<Target> = (0..ix.queries.len())
+    let q: Vec<Target> = ix
+        .queries
+        .ids()
         .filter(|q| ix.queries[*q].tables.iter().any(|t| t == "order_history"))
         .map(Target::Query)
         .collect();

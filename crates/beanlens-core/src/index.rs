@@ -1,6 +1,7 @@
 //! 파일별 사실을 모아 Spring 구조와 호출 흐름을 만든다.
 
 use crate::facts::*;
+use crate::ids::{FileId, MethodId, QueryId, Table, TypeId};
 use crate::parse::{config, mybatis, sql};
 use crate::project::{FileData, FileFacts, Project};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -8,41 +9,55 @@ use std::sync::Arc;
 
 #[derive(Debug, Default)]
 pub struct Index {
-    pub files: Vec<Arc<FileFacts>>,
-    pub types: Vec<TypeNode>,
-    pub methods: Vec<MethodNode>,
-    pub queries: Vec<Query>,
+    pub files: Table<FileId, Arc<FileFacts>>,
+    pub types: Table<TypeId, TypeNode>,
+    pub methods: Table<MethodId, MethodNode>,
+    pub queries: Table<QueryId, Query>,
     pub beans: Vec<Bean>,
     pub entries: Vec<Entry>,
     pub entities: Vec<Entity>,
     pub config: Vec<ConfigUse>,
-    /// 메서드 번호별 호출
-    pub edges: Vec<Vec<Edge>>,
-    /// 메서드 번호별 부르는 메서드
-    pub callers: Vec<Vec<usize>>,
-    /// 쿼리 번호별 부르는 메서드
-    pub query_callers: Vec<Vec<usize>>,
-    by_fqn: HashMap<String, usize>,
+    /// 메서드의 호출
+    pub edges: Table<MethodId, Vec<Edge>>,
+    /// 메서드를 부르는 메서드
+    pub callers: Table<MethodId, Vec<MethodId>>,
+    /// 쿼리를 부르는 메서드
+    pub query_callers: Table<QueryId, Vec<MethodId>>,
+    by_fqn: HashMap<String, TypeId>,
+    /// 프로젝트 안의 타입 이름에 나오는 조각. 소스에 나오는 이름은 대부분 여기에 없어서 바로 넘어갈 수 있다
+    known: HashMap<String, Known>,
     /// 부모 타입 → 구현 타입
-    impls: HashMap<usize, Vec<usize>>,
-    supers: Vec<Vec<RType>>,
-    methods_of: Vec<Vec<usize>>,
-    query_by_key: HashMap<String, usize>,
-    bean_of: HashMap<usize, usize>,
+    impls: HashMap<TypeId, Vec<TypeId>>,
+    supers: Table<TypeId, Vec<RType>>,
+    methods_of: Table<TypeId, Vec<MethodId>>,
+    /// 메서드 이름의 번호. 이름이 같은 메서드를 찾을 때 글자 대신 견준다
+    names: HashMap<String, u32>,
+    name_of: Table<MethodId, u32>,
+    query_by_key: HashMap<String, QueryId>,
+    /// 타입 → `beans`에서의 자리
+    bean_of: HashMap<TypeId, usize>,
     props: HashMap<String, String>,
     multi_module: bool,
 }
 
+/// `Outer.Inner`에서 `Outer`는 맨 앞, `Inner`는 안쪽
+#[derive(Debug, Default, Clone, Copy)]
+struct Known {
+    inner: bool,
+}
+
 #[derive(Debug)]
 pub struct TypeNode {
-    pub file: usize,
+    pub file: FileId,
+    /// 파일의 `types`에서의 자리
     pub decl: usize,
     pub fqn: String,
 }
 
 #[derive(Debug)]
 pub struct MethodNode {
-    pub ty: usize,
+    pub ty: TypeId,
+    /// 타입의 `methods`에서의 자리
     pub decl: usize,
     /// `패키지.타입#이름(인자 타입)`. 두 시점의 인덱스를 비교할 때 쓴다.
     pub key: String,
@@ -50,8 +65,8 @@ pub struct MethodNode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Target {
-    Method(usize),
-    Query(usize),
+    Method(MethodId),
+    Query(QueryId),
 }
 
 #[derive(Debug, Clone)]
@@ -96,7 +111,7 @@ pub struct Query {
     /// `OrderMapper.insert`
     pub name: String,
     pub origin: Origin,
-    pub file: usize,
+    pub file: FileId,
     pub line: u32,
     pub end_line: u32,
     pub write: bool,
@@ -136,9 +151,9 @@ pub enum BeanKind {
 pub struct Bean {
     pub name: String,
     pub kind: BeanKind,
-    pub ty: usize,
+    pub ty: TypeId,
     /// `@Bean` 메서드면 그 메서드
-    pub method: Option<usize>,
+    pub method: Option<MethodId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
@@ -157,14 +172,14 @@ pub enum EntryKind {
 #[derive(Debug, Clone)]
 pub struct Entry {
     pub kind: EntryKind,
-    pub method: usize,
+    pub method: MethodId,
     /// `GET /orders/{id}`, `@Scheduled cron=…`
     pub label: String,
 }
 
 #[derive(Debug)]
 pub struct Entity {
-    pub ty: usize,
+    pub ty: TypeId,
     pub name: String,
     pub table: String,
     /// 이름 규칙으로 짐작한 테이블 이름
@@ -177,7 +192,7 @@ pub struct ConfigUse {
     pub key: String,
     /// `@ConfigurationProperties`처럼 앞부분만 가리키는가
     pub prefix: bool,
-    pub ty: usize,
+    pub ty: TypeId,
     /// `@Value`가 붙은 필드. 이 필드를 쓰는 메서드만 영향을 받는다.
     pub field: Option<String>,
     pub line: u32,
@@ -206,7 +221,7 @@ impl Tx {
 #[derive(Debug, Clone, Default)]
 pub struct RType {
     pub name: String,
-    pub id: Option<usize>,
+    pub id: Option<TypeId>,
     pub args: Vec<RType>,
 }
 
@@ -313,7 +328,7 @@ impl Index {
     }
 
     pub fn from_files(files: Vec<Arc<FileFacts>>) -> Self {
-        let mut ix = Index { files, ..Default::default() };
+        let mut ix = Index { files: files.into(), ..Default::default() };
         ix.collect();
         ix.link_types();
         ix.find_beans();
@@ -327,54 +342,51 @@ impl Index {
 
     // ── 조회 ────────────────────────────────────────────────
 
-    pub fn src(&self, file: usize) -> &SourceFacts {
-        match &self.files[file].data {
-            FileData::Source(_, s) => s,
-            _ => unreachable!("타입은 소스 파일에만 있다"),
-        }
+    pub fn src(&self, file: FileId) -> &SourceFacts {
+        self.files[file].source()
     }
 
-    pub fn ty(&self, t: usize) -> &TypeDecl {
+    pub fn ty(&self, t: TypeId) -> &TypeDecl {
         &self.src(self.types[t].file).types[self.types[t].decl]
     }
 
-    pub fn method(&self, m: usize) -> &MethodDecl {
+    pub fn method(&self, m: MethodId) -> &MethodDecl {
         &self.ty(self.methods[m].ty).methods[self.methods[m].decl]
     }
 
-    pub fn type_path(&self, t: usize) -> &str {
+    pub fn type_path(&self, t: TypeId) -> &str {
         &self.files[self.types[t].file].path
     }
 
-    pub fn method_path(&self, m: usize) -> &str {
+    pub fn method_path(&self, m: MethodId) -> &str {
         self.type_path(self.methods[m].ty)
     }
 
     /// 모듈이 둘 이상일 때만 모듈 이름을 돌려준다.
-    pub fn module(&self, m: usize) -> Option<&str> {
+    pub fn module(&self, m: MethodId) -> Option<&str> {
         self.multi_module.then(|| crate::project::module_of(self.method_path(m))).filter(|m| !m.is_empty())
     }
 
     /// `OrderService.create`
-    pub fn method_name(&self, m: usize) -> String {
+    pub fn method_name(&self, m: MethodId) -> String {
         let t = self.methods[m].ty;
         let n = &self.method(m).name;
         let ty = self.ty(t).name.trim_end_matches(".Companion");
         if n == "<init>" { format!("{ty}()") } else { format!("{ty}.{n}") }
     }
 
-    pub fn method_by_key(&self) -> HashMap<&str, usize> {
-        self.methods.iter().enumerate().map(|(i, m)| (m.key.as_str(), i)).collect()
+    pub fn method_by_key(&self) -> HashMap<&str, MethodId> {
+        self.methods.pairs().map(|(i, m)| (m.key.as_str(), i)).collect()
     }
 
-    pub fn methods_in(&self, t: usize) -> &[usize] {
+    pub fn methods_in(&self, t: TypeId) -> &[MethodId] {
         &self.methods_of[t]
     }
 
     /// 이 메서드와, 이것이 구현하는 부모의 선언. 애너테이션이 부모에 있을 수도 있다
-    pub fn declarations(&self, m: usize) -> Vec<usize> {
+    pub fn declarations(&self, m: MethodId) -> Vec<MethodId> {
         let (t, d) = (self.methods[m].ty, self.method(m));
-        let same = |x: &&usize| {
+        let same = |x: &&MethodId| {
             let o = self.method(**x);
             o.name == d.name && o.params.len() == d.params.len()
         };
@@ -383,34 +395,34 @@ impl Index {
     }
 
     /// 프로젝트 안의 부모 타입
-    pub fn parents(&self, t: usize) -> impl Iterator<Item = usize> + '_ {
+    pub fn parents(&self, t: TypeId) -> impl Iterator<Item = TypeId> + '_ {
         self.supers[t].iter().filter_map(|s| s.id)
     }
 
-    pub fn type_by_fqn(&self, f: &str) -> Option<usize> {
+    pub fn type_by_fqn(&self, f: &str) -> Option<TypeId> {
         self.by_fqn.get(f).copied()
     }
 
-    pub fn bean(&self, ty: usize) -> Option<&Bean> {
+    pub fn bean(&self, ty: TypeId) -> Option<&Bean> {
         self.bean_of.get(&ty).map(|b| &self.beans[*b])
     }
 
-    pub fn entity(&self, ty: usize) -> Option<&Entity> {
+    pub fn entity(&self, ty: TypeId) -> Option<&Entity> {
         self.entities.iter().find(|e| e.ty == ty)
     }
 
     /// 애너테이션을 찾는다. 프로젝트가 만든 합성 애너테이션도 펼쳐 본다.
-    fn ann<'a>(&'a self, anns: &'a [Annotation], file: usize, name: &str) -> Option<&'a Annotation> {
+    fn ann<'a>(&'a self, anns: &'a [Annotation], file: FileId, name: &str) -> Option<&'a Annotation> {
         self.ann_depth(anns, file, name, 0)
     }
 
     /// 타입에 이 애너테이션이 붙었는가. 합성 애너테이션도 펼쳐 본다.
-    pub fn annotated(&self, ty: usize, name: &str) -> bool {
+    pub fn annotated(&self, ty: TypeId, name: &str) -> bool {
         self.ann(&self.ty(ty).annotations, self.types[ty].file, name).is_some()
     }
 
-    fn ann_depth<'a>(&'a self, anns: &'a [Annotation], file: usize, name: &str, d: usize) -> Option<&'a Annotation> {
-        anns.iter().find(|a| a.simple() == name).or_else(|| {
+    fn ann_depth<'a>(&'a self, anns: &'a [Annotation], file: FileId, name: &str, d: usize) -> Option<&'a Annotation> {
+        anns.iter().find(|a| a.is(name)).or_else(|| {
             if d >= 3 {
                 return None;
             }
@@ -428,30 +440,37 @@ impl Index {
 
     fn collect(&mut self) {
         let files = self.files.clone();
-        for (fi, f) in files.iter().enumerate() {
+        for (file, f) in files.pairs() {
             match &f.data {
                 FileData::Source(_, s) if !f.is_test => {
-                    for (di, t) in s.types.iter().enumerate() {
+                    for (decl, t) in s.types.iter().enumerate() {
                         let fqn =
                             if s.package.is_empty() { t.name.clone() } else { format!("{}.{}", s.package, t.name) };
-                        let id = self.types.len();
-                        self.by_fqn.entry(fqn.clone()).or_insert(id);
+                        let ty = self.types.push(TypeNode { file, decl, fqn: fqn.clone() });
+                        for (i, part) in t.name.split('.').enumerate() {
+                            match self.known.get_mut(part) {
+                                Some(k) => k.inner |= i > 0,
+                                None => drop(self.known.insert(part.into(), Known { inner: i > 0 })),
+                            }
+                        }
                         let mut own = vec![];
-                        for (mi, m) in t.methods.iter().enumerate() {
+                        for (decl, m) in t.methods.iter().enumerate() {
                             let args: Vec<_> = m
                                 .params
                                 .iter()
                                 .map(|p| p.ty.as_ref().map(|t| t.display()).unwrap_or_default())
                                 .collect();
-                            own.push(self.methods.len());
-                            self.methods.push(MethodNode {
-                                ty: id,
-                                decl: mi,
-                                key: format!("{fqn}#{}({})", m.name, args.join(",")),
-                            });
+                            let next = self.names.len() as u32;
+                            let name = match self.names.get(&m.name) {
+                                Some(n) => *n,
+                                None => *self.names.entry(m.name.clone()).or_insert(next),
+                            };
+                            self.name_of.push(name);
+                            let key = format!("{fqn}#{}({})", m.name, args.join(","));
+                            own.push(self.methods.push(MethodNode { ty, decl, key }));
                         }
                         self.methods_of.push(own);
-                        self.types.push(TypeNode { file: fi, decl: di, fqn });
+                        self.by_fqn.entry(fqn).or_insert(ty);
                     }
                 }
                 FileData::Config(c) if !f.is_test => {
@@ -470,48 +489,52 @@ impl Index {
         let mut modules = self.types.iter().map(|t| crate::project::module_of(&self.files[t.file].path));
         let first = modules.next();
         self.multi_module = modules.any(|m| Some(m) != first);
-        self.edges = vec![vec![]; self.methods.len()];
-        self.callers = vec![vec![]; self.methods.len()];
+        self.edges = self.methods.iter().map(|_| vec![]).collect();
+        self.callers = self.methods.iter().map(|_| vec![]).collect();
     }
 
     // ── 2. 타입 연결 ────────────────────────────────────────
 
     /// 소스에 적힌 이름이 가리키는 프로젝트 안의 타입. 짐작하지 않는다.
-    pub fn resolve(&self, file: usize, outer: &str, name: &str) -> Option<usize> {
-        if name.is_empty() {
-            return None;
-        }
+    pub fn resolve(&self, file: FileId, outer: &str, name: &str) -> Option<TypeId> {
         let s = self.src(file);
-        let pkg = |n: &str| if s.package.is_empty() { n.to_string() } else { format!("{}.{n}", s.package) };
-        let (head, tail) = name.split_once('.').map(|(h, t)| (h, format!(".{t}"))).unwrap_or((name, String::new()));
-        let get = |f: String| self.by_fqn.get(&f).copied();
+        let (head, tail) = name.split_at(name.find('.').unwrap_or(name.len()));
+        let known = self.known.get(head);
+        // `String`, `List`처럼 프로젝트에 없는 이름이 대부분이다. 별명으로 가져온 이름만 소스마다 다르다.
+        let named = |i: &&Import| !i.wildcard && !i.is_static && i.is(head);
+        if known.is_none() && !s.imports.iter().any(|i| i.alias.is_some() && named(&i)) {
+            return if tail.is_empty() { None } else { self.by_fqn.get(name).copied() };
+        }
+        let mut key = String::with_capacity(s.package.len() + outer.len() + name.len() + 2);
+        let mut get = |parts: [&str; 3]| {
+            key.clear();
+            for p in parts.into_iter().filter(|p| !p.is_empty()) {
+                if !key.is_empty() && !p.starts_with('.') {
+                    key.push('.');
+                }
+                key.push_str(p);
+            }
+            self.by_fqn.get(&key).copied()
+        };
 
-        let mut o = outer;
-        loop {
-            if !o.is_empty()
-                && let Some(t) = get(pkg(&format!("{o}.{name}")))
-            {
-                return Some(t);
-            }
-            match o.rsplit_once('.') {
-                Some((p, _)) => o = p,
-                None => break,
+        if known.is_some_and(|k| k.inner) {
+            let mut o = outer;
+            while !o.is_empty() {
+                if let Some(t) = get([&s.package, o, name]) {
+                    return Some(t);
+                }
+                o = o.rsplit_once('.').map_or("", |(p, _)| p);
             }
         }
-        for i in s.imports.iter().filter(|i| !i.wildcard && !i.is_static) {
-            let n = i.alias.as_deref().unwrap_or_else(|| i.path.rsplit('.').next().unwrap_or(""));
-            if n == head {
-                return get(format!("{}{tail}", i.path));
-            }
+        if let Some(i) = s.imports.iter().find(named) {
+            return get([&i.path, tail, ""]);
         }
-        get(pkg(name))
-            .or_else(|| {
-                s.imports.iter().filter(|i| i.wildcard && !i.is_static).find_map(|i| get(format!("{}.{name}", i.path)))
-            })
-            .or_else(|| name.contains('.').then(|| get(name.to_string())).flatten())
+        get([&s.package, name, ""])
+            .or_else(|| s.imports.iter().filter(|i| i.wildcard && !i.is_static).find_map(|i| get([&i.path, name, ""])))
+            .or_else(|| if tail.is_empty() { None } else { get([name, "", ""]) })
     }
 
-    fn rtype(&self, ty: usize, t: &TypeRef, subst: &HashMap<String, RType>) -> RType {
+    fn rtype(&self, ty: TypeId, t: &TypeRef, subst: &HashMap<String, RType>) -> RType {
         if t.args.is_empty()
             && let Some(r) = subst.get(&t.name)
         {
@@ -525,11 +548,11 @@ impl Index {
     }
 
     fn link_types(&mut self) {
-        let mut all = Vec::with_capacity(self.types.len());
-        for t in 0..self.types.len() {
+        let mut all = Table::default();
+        for t in self.types.ids() {
             let mut out: Vec<RType> = vec![];
             let mut seen = HashSet::from([t]);
-            let mut work: Vec<(usize, HashMap<String, RType>)> = vec![(t, HashMap::new())];
+            let mut work: Vec<(TypeId, HashMap<String, RType>)> = vec![(t, HashMap::new())];
             while let Some((cur, subst)) = work.pop() {
                 for s in &self.ty(cur).supers {
                     let r = self.rtype(cur, s, &subst);
@@ -544,7 +567,7 @@ impl Index {
             }
             all.push(out);
         }
-        for (t, s) in all.iter().enumerate() {
+        for (t, s) in all.pairs() {
             let d = self.ty(t);
             if d.kind == TypeKind::Interface || d.is_abstract {
                 continue;
@@ -569,7 +592,7 @@ impl Index {
             })
             .collect();
         let mut out = vec![];
-        for t in 0..self.types.len() {
+        for t in self.types.ids() {
             let d = self.ty(t);
             let file = self.types[t].file;
             if d.kind == TypeKind::Annotation {
@@ -615,7 +638,7 @@ impl Index {
             let name = name.filter(|n| !n.is_empty()).unwrap_or_else(|| bean_name(simple));
             out.push(Bean { name, kind, ty: t, method: None });
         }
-        for m in 0..self.methods.len() {
+        for m in self.methods.ids() {
             let t = self.methods[m].ty;
             let d = self.method(m);
             if let Some(a) = d.annotations.iter().find(|a| a.simple() == "Bean") {
@@ -639,7 +662,7 @@ impl Index {
 
     fn find_entities(&mut self) {
         let mut out = vec![];
-        for t in 0..self.types.len() {
+        for t in self.types.ids() {
             let d = self.ty(t);
             let a = |n: &str| d.annotations.iter().find(|a| a.simple() == n);
             let Some(e) = a("Entity").or(a("TableName")).or(a("Table")).or(a("Document")) else { continue };
@@ -663,17 +686,18 @@ impl Index {
 
     // ── 4. 쿼리 ─────────────────────────────────────────────
 
-    fn add_query(&mut self, q: Query) -> usize {
+    fn add_query(&mut self, q: Query) -> QueryId {
         if let Some(i) = self.query_by_key.get(&q.key) {
             return *i;
         }
-        self.query_by_key.insert(q.key.clone(), self.queries.len());
-        self.queries.push(q);
+        let key = q.key.clone();
+        let id = self.queries.push(q);
         self.query_callers.push(vec![]);
-        self.queries.len() - 1
+        self.query_by_key.insert(key, id);
+        id
     }
 
-    fn edge(&mut self, from: usize, to: Target, line: u32, sure: bool) {
+    fn edge(&mut self, from: MethodId, to: Target, line: u32, sure: bool) {
         if let Some(e) = self.edges[from].iter_mut().find(|e| e.to == to) {
             e.sure |= sure;
             return;
@@ -700,14 +724,14 @@ impl Index {
         let files = self.files.clone();
         // 다른 매퍼의 조각: `namespace.id`
         let mut frags: HashMap<String, &mybatis::Statement> = HashMap::new();
-        for f in &files {
+        for f in files.iter() {
             if let FileData::Mapper(m) = &f.data {
                 for s in &m.fragments {
                     frags.insert(format!("{}.{}", m.namespace, s.id), s);
                 }
             }
         }
-        for (fi, f) in files.iter().enumerate() {
+        for (file, f) in files.pairs() {
             let FileData::Mapper(m) = &f.data else { continue };
             if f.is_test {
                 continue;
@@ -740,7 +764,7 @@ impl Index {
                     key,
                     name: if short.is_empty() { s.id.clone() } else { format!("{short}.{}", s.id) },
                     origin: Origin::MybatisXml,
-                    file: fi,
+                    file,
                     line: s.line,
                     end_line: s.end_line,
                     write: s.kind != "select",
@@ -760,7 +784,7 @@ impl Index {
             }
         }
         // 애너테이션 SQL과 Spring Data 메서드
-        for t in 0..self.types.len() {
+        for t in self.types.ids() {
             let entity = self.repo_entity(t);
             let is_mapper = self.bean(t).is_some_and(|b| b.kind == BeanKind::Mapper);
             if entity.is_none() && !is_mapper {
@@ -811,7 +835,7 @@ impl Index {
                 {
                     let (text, exact) = a.arg("value").map(|e| self.eval_lossy(t, e)).unwrap_or_default();
                     let script = text.contains("<script>");
-                    let clean = if script { strip_tags(&text) } else { text.clone() };
+                    let clean = if script { strip_tags(&text) } else { text };
                     let subs = sql::substitutions(&clean);
                     let mut notes = vec![];
                     if script {
@@ -857,7 +881,7 @@ impl Index {
     }
 
     /// Spring Data 저장소면 (엔티티, MyBatis-Plus인가)
-    fn repo_entity(&self, t: usize) -> Option<(RType, bool)> {
+    fn repo_entity(&self, t: TypeId) -> Option<(RType, bool)> {
         if self.ty(t).kind != TypeKind::Interface {
             return None;
         }
@@ -885,7 +909,7 @@ impl Index {
 
     fn find_entries(&mut self) {
         let mut out = vec![];
-        for t in 0..self.types.len() {
+        for t in self.types.ids() {
             let d = self.ty(t);
             if d.kind == TypeKind::Annotation {
                 continue;
@@ -894,7 +918,7 @@ impl Index {
             let bean = self.bean(t).map(|b| b.kind);
             let controller = bean == Some(BeanKind::Controller);
             // 매핑이 인터페이스에 있을 수도 있다(OpenAPI 생성 코드 등).
-            let ups: Vec<usize> = std::iter::once(t).chain(self.supers[t].iter().filter_map(|s| s.id)).collect();
+            let ups: Vec<TypeId> = std::iter::once(t).chain(self.supers[t].iter().filter_map(|s| s.id)).collect();
             let base = if controller {
                 ups.iter()
                     .find_map(|u| {
@@ -1025,7 +1049,7 @@ impl Index {
         self.entries = out;
     }
 
-    fn mapping(&self, t: usize, anns: &[Annotation]) -> Option<(Vec<String>, Vec<String>)> {
+    fn mapping(&self, t: TypeId, anns: &[Annotation]) -> Option<(Vec<String>, Vec<String>)> {
         let file = self.types[t].file;
         for (n, verb) in HTTP {
             if let Some(a) = self.ann(anns, file, n) {
@@ -1041,7 +1065,7 @@ impl Index {
         Some((verbs, self.paths(t, a)))
     }
 
-    fn paths(&self, t: usize, a: &Annotation) -> Vec<String> {
+    fn paths(&self, t: TypeId, a: &Annotation) -> Vec<String> {
         let v = a.arg("value").or(a.arg("path")).map(|e| self.eval_list(t, e)).unwrap_or_default();
         if v.is_empty() { vec![String::new()] } else { v }
     }
@@ -1049,14 +1073,16 @@ impl Index {
     // ── 6. 호출 연결 ────────────────────────────────────────
 
     fn link_calls(&mut self) {
-        for m in 0..self.methods.len() {
+        for m in self.methods.ids() {
             let t = self.methods[m].ty;
             let file = self.types[t].file;
             let querydsl = self.src(file).imports.iter().any(|i| i.path.starts_with("com.querydsl"));
-            let calls = self.method(m).calls.clone();
+            // 사실은 `Arc`로 나눠 쓴다. 인덱스를 고치는 동안에도 베끼지 않고 읽는다.
+            let facts = self.files[file].clone();
+            let calls = &facts.source().types[self.types[t].decl].methods[self.methods[m].decl].calls;
             let mut dsl: BTreeSet<String> = BTreeSet::new();
             let mut dsl_line = 0;
-            for c in &calls {
+            for c in calls {
                 // 문자열로 부르는 MyBatis/iBATIS: `selectList("order.find", …)`
                 if let Some(id) =
                     c.arg0.as_ref().and_then(|e| self.eval(t, e, 0)).filter(|s| !s.contains(char::is_whitespace))
@@ -1112,7 +1138,7 @@ impl Index {
     }
 
     /// `QOrder.order`, 정적 import한 `order`, 지역 변수 `o` → 테이블
-    fn querydsl_table(&self, m: usize, r: &str) -> Option<String> {
+    fn querydsl_table(&self, m: MethodId, r: &str) -> Option<String> {
         let t = self.methods[m].ty;
         let head = r.split('.').next().unwrap_or(r);
         let q = if head.starts_with('Q') && r.contains('.') {
@@ -1134,7 +1160,7 @@ impl Index {
         self.entities.iter().find(|e| self.ty(e.ty).name == name).map(|e| e.table.clone())
     }
 
-    fn link_call(&mut self, m: usize, c: &Call) {
+    fn link_call(&mut self, m: MethodId, c: &Call) {
         let Some(rt) = self.recv_type(m, &c.recv, 0) else { return };
         let Some(t) = rt.id else {
             if SQL_TEMPLATES.contains(&rt.simple())
@@ -1199,7 +1225,7 @@ impl Index {
             }
             let owner = self.methods[f].ty;
             let (name, argc) = (self.method(f).name.clone(), self.method(f).params.len());
-            let mut impls: Vec<(usize, usize)> = vec![];
+            let mut impls: Vec<(TypeId, MethodId)> = vec![];
             for i in self.impls.get(&t).or_else(|| self.impls.get(&owner)).cloned().unwrap_or_default() {
                 for x in self.find_methods(i, &name, Some(argc)) {
                     if self.method(x).has_body && !impls.iter().any(|(_, y)| *y == x) {
@@ -1219,7 +1245,7 @@ impl Index {
     }
 
     /// 구현체가 여럿이면 `@Qualifier`, 필드 이름, `@Primary` 순서로 고른다. Spring의 규칙과 같다.
-    fn narrow(&self, m: usize, r: &Recv, impls: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    fn narrow(&self, m: MethodId, r: &Recv, impls: Vec<(TypeId, MethodId)>) -> Vec<(TypeId, MethodId)> {
         if impls.len() < 2 {
             return impls;
         }
@@ -1237,7 +1263,7 @@ impl Index {
             .find(|a| matches!(a.simple(), "Qualifier" | "Resource" | "Named"))
             .and_then(|a| a.arg("value").or(a.arg("name")))
             .and_then(|e| self.eval(t, e, 0));
-        let pick = |f: &dyn Fn(usize) -> bool| -> Option<Vec<(usize, usize)>> {
+        let pick = |f: &dyn Fn(TypeId) -> bool| -> Option<Vec<(TypeId, MethodId)>> {
             let v: Vec<_> = impls.iter().copied().filter(|(i, _)| f(*i)).collect();
             (v.len() == 1).then_some(v)
         };
@@ -1249,15 +1275,16 @@ impl Index {
             .unwrap_or(impls)
     }
 
-    fn find_methods(&self, t: usize, name: &str, argc: Option<usize>) -> Vec<usize> {
+    fn find_methods(&self, t: TypeId, name: &str, argc: Option<usize>) -> Vec<MethodId> {
+        let Some(id) = self.names.get(name) else { return vec![] };
+        let named = |u: TypeId| self.methods_of[u].iter().copied().filter(|m| self.name_of[*m] == *id).collect();
         for u in std::iter::once(t).chain(self.supers[t].iter().filter_map(|s| s.id)) {
-            let named: Vec<usize> =
-                self.methods_of[u].iter().copied().filter(|m| self.method(*m).name == name).collect();
+            let named: Vec<MethodId> = named(u);
             if named.is_empty() {
                 continue;
             }
             let Some(n) = argc else { return named };
-            let exact: Vec<usize> = named.iter().copied().filter(|m| self.method(*m).params.len() == n).collect();
+            let exact: Vec<MethodId> = named.iter().copied().filter(|m| self.method(*m).params.len() == n).collect();
             if !exact.is_empty() {
                 return exact;
             }
@@ -1265,14 +1292,11 @@ impl Index {
             return named;
         }
         // Kotlin companion
-        self.by_fqn
-            .get(&format!("{}.Companion", self.types[t].fqn))
-            .map(|c| self.methods_of[*c].iter().copied().filter(|m| self.method(*m).name == name).collect())
-            .unwrap_or_default()
+        self.by_fqn.get(&format!("{}.Companion", self.types[t].fqn)).map(|c| named(*c)).unwrap_or_default()
     }
 
-    fn recv_type(&self, m: usize, r: &Recv, depth: usize) -> Option<RType> {
-        if depth > 6 {
+    fn recv_type(&self, m: MethodId, r: &Recv, depth: usize) -> Option<RType> {
+        if depth > MAX_CHAIN {
             return None;
         }
         let t = self.methods[m].ty;
@@ -1332,7 +1356,7 @@ impl Index {
         }
     }
 
-    fn field_type(&self, t: usize, name: &str) -> Option<RType> {
+    fn field_type(&self, t: TypeId, name: &str) -> Option<RType> {
         // 바깥 타입과 부모의 필드도 볼 수 있다.
         let mut owners = vec![t];
         owners.extend(self.supers[t].iter().filter_map(|s| s.id));
@@ -1364,7 +1388,7 @@ impl Index {
 
     fn find_config(&mut self) {
         let mut out = vec![];
-        for t in 0..self.types.len() {
+        for t in self.types.ids() {
             let d = self.ty(t);
             let mut add = |key: &str, prefix: bool, line: u32, field: Option<&str>| {
                 if !key.is_empty() {
@@ -1431,7 +1455,7 @@ impl Index {
     }
 
     /// 이 필드를 쓰는 메서드. 필드를 모르면(생성자에서 다른 이름으로 옮기는 등) 클래스의 모든 메서드.
-    pub fn field_users(&self, t: usize, field: Option<&str>) -> Vec<usize> {
+    pub fn field_users(&self, t: TypeId, field: Option<&str>) -> Vec<MethodId> {
         let all = &self.methods_of[t];
         let known = field.filter(|f| self.ty(t).fields.iter().any(|x| x.name == *f));
         match known {
@@ -1441,12 +1465,12 @@ impl Index {
     }
 
     /// 본문 없는 메서드를 구현한 메서드들
-    pub fn implementations(&self, m: usize) -> Vec<usize> {
+    pub fn implementations(&self, m: MethodId) -> Vec<MethodId> {
         let d = self.method(m);
         if d.has_body {
             return vec![];
         }
-        let mut out: Vec<usize> = vec![];
+        let mut out: Vec<MethodId> = vec![];
         for i in self.impls.get(&self.methods[m].ty).into_iter().flatten() {
             for x in self.find_methods(*i, &d.name, Some(d.params.len())) {
                 if self.method(x).has_body && !out.contains(&x) {
@@ -1459,7 +1483,7 @@ impl Index {
 
     // ── 상수 계산 ───────────────────────────────────────────
 
-    fn eval_list(&self, t: usize, e: &Expr) -> Vec<String> {
+    fn eval_list(&self, t: TypeId, e: &Expr) -> Vec<String> {
         match e {
             Expr::List(l) => l.iter().flat_map(|e| self.eval_list(t, e)).collect(),
             e => vec![self.fill(&self.eval_lossy(t, e).0)],
@@ -1467,7 +1491,7 @@ impl Index {
     }
 
     /// 정확히 계산되는 문자열만
-    pub(crate) fn eval(&self, t: usize, e: &Expr, depth: usize) -> Option<String> {
+    pub(crate) fn eval(&self, t: TypeId, e: &Expr, depth: usize) -> Option<String> {
         if depth > 6 {
             return None;
         }
@@ -1490,7 +1514,7 @@ impl Index {
     }
 
     /// 계산할 수 없는 부분은 `{이름}`으로 남긴다. 두 번째 값은 전부 계산했는지 여부.
-    fn eval_lossy(&self, t: usize, e: &Expr) -> (String, bool) {
+    fn eval_lossy(&self, t: TypeId, e: &Expr) -> (String, bool) {
         if let Some(s) = self.eval(t, e, 0) {
             return (s, true);
         }
@@ -1514,10 +1538,10 @@ impl Index {
         }
     }
 
-    fn constant(&self, t: usize, name: &str) -> Option<(usize, &FieldDecl)> {
+    fn constant(&self, t: TypeId, name: &str) -> Option<(TypeId, &FieldDecl)> {
         let mut owners = vec![t];
         owners.extend(self.by_fqn.get(&format!("{}.Companion", self.types[t].fqn)));
-        owners.extend(self.supers[t.min(self.supers.len().saturating_sub(1))].iter().filter_map(|s| s.id));
+        owners.extend(self.supers[t].iter().filter_map(|s| s.id));
         let mut n = self.ty(t).name.as_str();
         while let Some((o, _)) = n.rsplit_once('.') {
             owners.extend(self.resolve(self.types[t].file, "", o));
@@ -1530,11 +1554,10 @@ impl Index {
         }
         // `import static a.Paths.ORDER`, Kotlin 최상위 상수
         for i in &self.src(self.types[t].file).imports {
-            let (path, last) = i.path.rsplit_once('.').unwrap_or(("", &i.path));
             let owner = if i.wildcard {
                 self.by_fqn.get(&i.path)
-            } else if last == name {
-                self.by_fqn.get(path)
+            } else if last_is(&i.path, name) {
+                i.path.rsplit_once('.').and_then(|(owner, _)| self.by_fqn.get(owner))
             } else {
                 None
             };
@@ -1572,7 +1595,7 @@ impl Index {
     // ── 트랜잭션 ────────────────────────────────────────────
 
     /// 이 메서드에 적용되는 트랜잭션. 자기 메서드 → 부모·인터페이스의 메서드 → 클래스 순서로 찾는다.
-    pub fn tx(&self, m: usize) -> Option<Tx> {
+    pub fn tx(&self, m: MethodId) -> Option<Tx> {
         let t = self.methods[m].ty;
         let d = self.method(m);
         if d.is_private || d.name == "<init>" {

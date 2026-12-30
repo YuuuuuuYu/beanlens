@@ -440,7 +440,7 @@ fn main_class(
         ]);
         env.extend(java.map(|j| ("BEANLENS_JAVA".to_string(), path(&j))));
         env.extend(debug.map(|d| ("BEANLENS_DEBUG".to_string(), agent(d))));
-        return Ok(vec![Step { argv, cwd: b.root.clone(), env, tool: Tool::Gradle, ..Default::default() }]);
+        return Ok(vec![Step { argv, cwd: b.root, env, tool: Tool::Gradle, ..Default::default() }]);
     }
 
     // Maven: 컴파일하고 클래스패스를 받은 다음 java로 실행한다.
@@ -552,7 +552,7 @@ fn web(
                 let mut env = c.env.clone();
                 env.push(("BEANLENS_MODULE".into(), path(&b.module)));
                 env.push(("BEANLENS_WAR".into(), path(&out)));
-                steps.push(Step { argv, cwd: b.root.clone(), env, tool: Tool::Gradle, ..Default::default() });
+                steps.push(Step { argv, cwd: b.root, env, tool: Tool::Gradle, ..Default::default() });
                 path(&out)
             } else {
                 // 만들어지는 폴더의 이름은 pom을 다 풀어야 알 수 있다. 빌드한 뒤에 찾는다.
@@ -797,5 +797,5 @@ fn tests(
         argv.extend(debug.map(|d| format!("-Dmaven.surefire.debug={}", agent(d))));
     }
     let tool = if b.gradle { Tool::Gradle } else { Tool::Maven };
-    Ok(vec![Step { argv, cwd: b.root.clone(), env, tool, ..Default::default() }])
+    Ok(vec![Step { argv, cwd: b.root, env, tool, ..Default::default() }])
 }
