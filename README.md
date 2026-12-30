@@ -27,6 +27,7 @@ Instead of a list of changed files, it shows which API goes through which servic
 - **Says why a run failed**: picks the reason out of the output, and jumps to the line of a compile error.
 - **Format**: a button appears only when lines an agent changed differ from your project's indentation or import order (`.editorconfig`, IntelliJ, Eclipse settings). It fixes just those lines. Spotless or ktlint from the build can be run too.
 - **Saves by itself**: like IntelliJ, when you pause, switch file or window, or run. A file an agent changed in the meantime is never overwritten; you are asked.
+- **Logs**: right-click the terminal to clear, find, save to a file or run again, and go from a stack trace line to its source. The application, the build tool and the console are told the same encoding, so non-English text stays readable.
 - **Right-click menu**: compare changes, run a test, set a breakpoint, send a request, copy SQL, revert a file, or insert the location into a running agent.
 - **Your own shortcuts**: import the keys you changed in IntelliJ or Eclipse from the settings menu.
 - **API calls** (optional): pick an API, send a request drafted from the code, and read the response. Turn it on under Extras in the settings.
@@ -218,6 +219,23 @@ Pick a run configuration at the top and press **Run** or **Debug**. Click left o
 | format changed lines | ctrl-alt-L | ctrl-shift-F |
 
 Drag over the terminal to copy. Wrapped lines are joined again. With something selected Ctrl+C copies too; with nothing selected it goes to the program.
+
+![Right-click menu of the terminal](docs/images/terminal.png)
+
+| Right-click in the terminal | Key | What it does |
+|---|---|---|
+| `Go to OrderService.java:6` | | opens the source a stack trace or compile error line points to |
+| Find | ctrl-shift-F | starts from the latest match. Enter goes up, shift-Enter goes down |
+| Clear | ctrl-shift-K | clears all output, scrolled-off lines included. The program keeps running |
+| Save to file | | writes the output so far as UTF-8 |
+| Insert into the agent | | pastes the selected log into the running agent |
+| Run again | | stops it if it is up, waits until it has ended, and starts it |
+
+#### Output encoding
+
+The default is **Automatic**: `-Dfile.encoding` in the VM options, then the project encoding imported from the IDE, then UTF-8. The application, Gradle, Maven, Tomcat and the Windows console are all told the same one. If your logging configuration names another encoding, pick it in the terminal's right-click menu or in the settings. The choice is kept per project and applies to a running application once it is run again.
+
+The choices are UTF-8, EUC-KR (CP949), Windows-1252 (ISO-8859-1), Windows-1251, Shift_JIS, GBK and Big5. Terminals and agents you open yourself keep the system's setting until you pick one.
 
 The working folder is the one in the run configuration. If it does not exist, the module folder is used and the first lines of the terminal say so.
 

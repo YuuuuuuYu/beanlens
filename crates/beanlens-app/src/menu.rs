@@ -99,11 +99,16 @@ impl Workspace {
             title.chars().map(|c| if c.is_alphanumeric() || "-_.".contains(c) { c } else { '-' }).collect();
         let to = cx.prompt_for_new_path(&root, Some(&format!("{name}.log")));
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(f))) = to.await else { return };
-            let done = std::fs::write(&f, text.trim_matches('\n'));
+            let done = match to.await {
+                Ok(Ok(Some(f))) => {
+                    std::fs::write(&f, text.trim_matches('\n')).map(|()| f.display().to_string()).map_err(Into::into)
+                }
+                Ok(Err(e)) => Err(e),
+                _ => return,
+            };
             let _ = this.update(cx, |t, cx| {
                 match done {
-                    Ok(()) => t.hint = Some(format!("{}: {}", t.t("저장했습니다", "Saved"), f.display())),
+                    Ok(f) => t.hint = Some(format!("{}: {f}", t.t("저장했습니다", "Saved"))),
                     Err(e) => t.notice = Some(format!("{}: {e}", t.t("저장하지 못했습니다", "Could not save"))),
                 }
                 cx.notify();
