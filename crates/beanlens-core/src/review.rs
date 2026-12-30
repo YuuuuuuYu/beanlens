@@ -192,7 +192,7 @@ pub struct Review {
 }
 
 /// 작업 폴더를 기준점과 비교한다. `before`는 앞서 비교한 결과. 기준점 쪽이 그대로면 다시 만들지 않는다.
-pub fn review(p: &Project, new: &Index, rev: &str, before: Option<&Review>) -> Result<Review, String> {
+pub fn review(p: &Project, new: &Index, rev: &str, before: Option<&Review>) -> Result<Review, git::Error> {
     let base = git::base(&p.root, rev)?;
     let files = git::changed(&p.root, &base)?;
     let ask: Vec<String> = files

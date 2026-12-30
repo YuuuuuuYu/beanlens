@@ -380,13 +380,13 @@ impl Workspace {
             self.t("결과 없음", "No results").into()
         } else if self.tab == NavTab::Changes {
             match self.model.as_ref().map(|m| &m.review) {
-                Some(Err(e)) => e.clone(),
+                Some(Err(e)) => e.text(self.lang),
                 _ => self.t("변경 없음", "No changes").into(),
             }
         } else if self.tab == NavTab::History {
             match (&self.history.error, self.repo()) {
                 (_, None) => self.t("git 저장소가 아닙니다", "Not a git repository").into(),
-                (Some(e), _) => e.clone(),
+                (Some(e), _) => e.text(self.lang),
                 _ if self.history.loading => self.t("읽는 중…", "Reading…").into(),
                 _ => self.t("커밋 없음", "No commits").into(),
             }

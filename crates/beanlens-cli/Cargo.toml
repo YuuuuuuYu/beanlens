@@ -13,3 +13,6 @@ path = "src/main.rs"
 [dependencies]
 beanlens-core.workspace = true
 serde_json.workspace = true
+
+[lints]
+workspace = true

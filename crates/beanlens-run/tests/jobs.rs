@@ -1,4 +1,5 @@
 #![cfg(unix)]
+#![allow(clippy::unwrap_used)]
 use beanlens_run::*;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

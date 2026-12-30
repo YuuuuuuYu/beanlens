@@ -3,7 +3,7 @@
 //! 사용자가 누를 때만 한다. 커밋·올리기·받기는 터미널에서 실행할 명령으로 만든다.
 //! 훅의 출력과 로그인 물음이 그대로 보이고, 사용자가 직접 친 것과 똑같이 동작한다.
 
-use super::{program, text};
+use super::{Error, program, text};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -71,20 +71,20 @@ pub fn state(root: &Path) -> Option<State> {
 }
 
 /// 사용자의 설정과 훅을 그대로 쓴다. 물어볼 수 없는 자리라 입력은 막는다.
-fn own(root: &Path, args: &[&str]) -> Result<String, String> {
+fn own(root: &Path, args: &[&str]) -> Result<String, Error> {
     super::check_thread();
     let mut c = Command::new(program());
     c.current_dir(root).args(args).env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
-    let o = c.output().map_err(|e| format!("git을 실행할 수 없습니다 ({e})"))?;
+    let o = c.output()?;
     let say = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
-    if o.status.success() { Ok(say(&o.stdout)) } else { Err(say(&o.stderr)) }
+    if o.status.success() { Ok(say(&o.stdout)) } else { Err(Error::Said(say(&o.stderr))) }
 }
 
 /// 브랜치를 옮긴다. `origin/x`를 고르면 그것을 따르는 `x`를 만든다.
 /// 고치던 내용이 덮이는 경우에는 git이 거절하고, 아무것도 바뀌지 않는다.
-pub fn switch(root: &Path, s: &State, name: &str) -> Result<(), String> {
+pub fn switch(root: &Path, s: &State, name: &str) -> Result<(), Error> {
     if s.local.iter().any(|b| b == name) {
         return own(root, &["switch", "--end-of-options", name]).map(drop);
     }
@@ -96,9 +96,9 @@ pub fn switch(root: &Path, s: &State, name: &str) -> Result<(), String> {
 }
 
 /// 새 브랜치를 만들고 옮긴다. `from`이 없으면 지금 커밋에서 시작한다.
-pub fn create(root: &Path, name: &str, from: Option<&str>) -> Result<(), String> {
+pub fn create(root: &Path, name: &str, from: Option<&str>) -> Result<(), Error> {
     if name.starts_with('-') || text(root, &["check-ref-format", "--branch", name]).is_err() {
-        return Err(format!("브랜치 이름으로 쓸 수 없습니다: {name}"));
+        return Err(Error::BadBranchName(name.into()));
     }
     let mut a = vec!["switch", "-c", name];
     if let Some(f) = from {
@@ -108,12 +108,12 @@ pub fn create(root: &Path, name: &str, from: Option<&str>) -> Result<(), String>
 }
 
 /// 커밋하지 않은 변경을 잠시 치운다. 새 파일도 함께 치운다.
-pub fn stash(root: &Path) -> Result<(), String> {
+pub fn stash(root: &Path) -> Result<(), Error> {
     own(root, &["stash", "push", "--include-untracked"]).map(drop)
 }
 
 /// 마지막으로 치운 것을 되살린다. 겹쳐서 실패하면 치운 것은 그대로 남는다.
-pub fn unstash(root: &Path) -> Result<(), String> {
+pub fn unstash(root: &Path) -> Result<(), Error> {
     own(root, &["stash", "pop"]).map(drop)
 }
 

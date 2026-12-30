@@ -121,7 +121,7 @@ fn run(l: Lang, out: &mut String) -> Result<ExitCode, String> {
     let arg = args.get(1..).unwrap_or_default().join(" ");
     match cmd.as_str() {
         "review" => {
-            let r = review(&p, &ix, &base, None)?;
+            let r = review(&p, &ix, &base, None).map_err(|e| e.text(l))?;
             if json {
                 out.push_str(&serde_json::to_string_pretty(&r).map_err(|e| e.to_string())?);
                 out.push('\n');
@@ -156,11 +156,11 @@ fn tidy_files(
     if all {
         files.extend(p.files.iter().map(|f| f.path.clone()).filter(|f| wanted(f)));
     } else {
-        let b = git::base(&p.root, base)?;
-        let changed = git::changed(&p.root, &b)?;
+        let b = git::base(&p.root, base).map_err(|e| e.text(l))?;
+        let changed = git::changed(&p.root, &b).map_err(|e| e.text(l))?;
         files
             .extend(changed.into_iter().filter(|c| c.status != FileStatus::Deleted && wanted(&c.path)).map(|c| c.path));
-        old = git::contents(&p.root, &b, &files)?;
+        old = git::contents(&p.root, &b, &files).map_err(|e| e.text(l))?;
     }
     let mut left = false;
     for f in &files {

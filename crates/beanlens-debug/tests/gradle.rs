@@ -1,5 +1,6 @@
 //! IntelliJ 구성을 실제 Gradle로 실행하고 디버거를 붙인다. Gradle이 있을 때만 돈다.
 #![cfg(unix)]
+#![allow(clippy::unwrap_used)]
 
 mod util;
 

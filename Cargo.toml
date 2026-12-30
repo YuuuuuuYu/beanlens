@@ -16,6 +16,16 @@ beanlens-debug = { path = "crates/beanlens-debug" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+[workspace.lints.rust]
+# 꼭 필요한 두 곳에서만 까닭을 적고 연다.
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+# 깨질 수 있는 가정은 `expect`에 까닭을 적거나 `?`로 넘긴다.
+unwrap_used = "warn"
+undocumented_unsafe_blocks = "warn"
+dbg_macro = "warn"
+
 [profile.dev]
 debug = "line-tables-only"
 

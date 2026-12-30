@@ -362,6 +362,7 @@ impl Job {
 /// 프로세스 하나를 바로 끝낸다. sysinfo는 하나마다 `taskkill.exe`를 띄우고 끝나기를 기다려서, 자식이 많은
 /// 에이전트를 멈추면 그동안 화면이 굳는다.
 #[cfg(windows)]
+#[allow(unsafe_code)]
 fn kill(pid: Pid) {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};

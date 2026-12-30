@@ -1,4 +1,5 @@
 //! 진짜 JVM을 띄워 확인한다. JDK가 없으면 건너뛴다(CI에서는 `BEANLENS_NEED_JDK`로 막는다).
+#![allow(clippy::unwrap_used)]
 
 use beanlens_debug::*;
 use std::path::{Path, PathBuf};

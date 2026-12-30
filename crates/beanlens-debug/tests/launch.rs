@@ -1,4 +1,5 @@
 //! IDE에 적힌 대로 진짜 Gradle과 자바를 띄운다. Windows에서도 돈다.
+#![allow(clippy::unwrap_used)]
 
 mod util;
 

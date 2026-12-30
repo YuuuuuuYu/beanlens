@@ -2,6 +2,7 @@
 
 mod assets;
 mod code;
+mod crash;
 mod keys;
 #[cfg(unix)]
 mod launch;
@@ -56,6 +57,7 @@ fn main() {
                 .any(|f| d.join(f).is_file())
         }),
     };
+    crash::record();
     beanlens_core::git::keep_off_this_thread();
     application().with_assets(assets::Assets).run(move |cx| {
         gpui_kit::init(cx);

@@ -1,5 +1,6 @@
 //! 만들어진 코드는 사람이 쓴 코드보다 훨씬 깊게 겹친다. 스택이 넘치면 프로그램이 통째로 꺼지므로, 작은 스택에서 읽고
 //! 비교하고 버리는 데까지 해 본다.
+#![allow(clippy::unwrap_used)]
 
 use beanlens_core::facts::Lang;
 use beanlens_core::git::{ChangedFile, FileStatus};

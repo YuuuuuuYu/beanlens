@@ -13,7 +13,7 @@ use std::sync::Arc;
 pub struct Model {
     pub project: Project,
     pub index: Index,
-    pub review: Result<Review, String>,
+    pub review: Result<Review, git::Error>,
     pub configs: RunConfigs,
     /// git 저장소가 아니면 없다
     pub git: Option<Arc<State>>,

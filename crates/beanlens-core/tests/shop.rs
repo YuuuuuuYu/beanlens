@@ -1,4 +1,5 @@
 //! 회사 프로젝트에서 흔한 까다로운 형태를 모은 작은 프로젝트로 확인한다.
+#![allow(clippy::unwrap_used)]
 
 use beanlens_core::flow::{FlowNode, flow, reaching};
 use beanlens_core::index::{Index, Note, Target};

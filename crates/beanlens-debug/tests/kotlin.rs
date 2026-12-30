@@ -1,4 +1,5 @@
 //! Kotlin. 인라인 함수가 만드는 가짜 줄에 멈추지 않는지 본다. `kotlinc`가 있을 때만 돈다.
+#![allow(clippy::unwrap_used)]
 
 use beanlens_debug::*;
 use std::path::{Path, PathBuf};

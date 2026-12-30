@@ -1,4 +1,5 @@
 //! IDE에 적은 값이 빠짐없이, 풀린 채로 실행에 들어가는지와 톰캣 구성을 읽는 과정
+#![allow(clippy::unwrap_used)]
 
 use beanlens_core::index::Index;
 use beanlens_core::project::Project;

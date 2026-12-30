@@ -340,7 +340,7 @@ impl Workspace {
             });
         let say = |text: String| div().p_4().text_color(muted).child(text).into_any_element();
         let body = match (&p.state, &p.error) {
-            (_, Some(e)) => div().p_4().text_color(Tone::Red.color(cx)).child(e.clone()).into_any_element(),
+            (_, Some(e)) => div().p_4().text_color(Tone::Red.color(cx)).child(e.text(l)).into_any_element(),
             (None, None) => say(l.pick("읽는 중…", "Reading…").into()),
             (Some(_), None) if p.files == 0 => say(l.pick("차이 없음", "No differences").into()),
             (Some(d), None) => Diff::new(d).header_visible(p.files > 1).size_full().into_any_element(),

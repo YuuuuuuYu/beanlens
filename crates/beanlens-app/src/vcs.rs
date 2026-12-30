@@ -16,7 +16,7 @@ pub struct History {
     pub commits: Vec<Commit>,
     pub files: HashMap<String, Vec<FileChange>>,
     pub unpushed: HashSet<String>,
-    pub error: Option<String>,
+    pub error: Option<git::Error>,
     pub loading: bool,
     count: usize,
     /// 그 사이 저장소가 바뀌어 다시 읽어야 한다
@@ -56,7 +56,7 @@ pub struct Patch {
     pub state: Option<Entity<DiffState>>,
     /// 너무 커서 앞부분만 담았다
     pub cut: bool,
-    pub error: Option<String>,
+    pub error: Option<git::Error>,
     no: usize,
 }
 
@@ -75,7 +75,7 @@ pub struct BranchSheet {
     pub name: Entity<InputState>,
     /// 시작할 커밋. 없으면 지금 커밋
     pub from: Option<Commit>,
-    pub error: Option<String>,
+    pub error: Option<git::Error>,
 }
 
 pub(super) fn now() -> i64 {
@@ -311,7 +311,8 @@ impl Workspace {
                     }
                 }
             }
-            let files = diff.and_then(|(t, cut)| Ok((DiffFile::parse(&t).map_err(|e| e.to_string())?, cut)));
+            let files =
+                diff.and_then(|(t, cut)| Ok((DiffFile::parse(&t).map_err(|e| git::Error::Said(e.to_string()))?, cut)));
             (files, id.map(|id| history::body(&root, &id)).unwrap_or_default())
         });
         cx.spawn(async move |this, cx| {
@@ -430,7 +431,7 @@ impl Workspace {
                         let sheet = CommitSheet { files, message, amend: false, draft: String::new(), last };
                         this.sheet = Some(Sheet::Commit(sheet));
                     }
-                    Err(e) => this.notice = Some(e),
+                    Err(e) => this.notice = Some(e.text(this.lang)),
                 }
                 cx.notify();
             });
@@ -630,7 +631,7 @@ impl Workspace {
     fn quick_git(
         &mut self,
         done: String,
-        f: impl FnOnce(&std::path::Path) -> Result<(), String> + Send + 'static,
+        f: impl FnOnce(&std::path::Path) -> Result<(), git::Error> + Send + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -643,7 +644,7 @@ impl Workspace {
                 (this.notice, this.hint, this.undo) = (None, None, None);
                 match r {
                     Ok(()) => this.hint = Some(done),
-                    Err(e) => this.notice = Some(e),
+                    Err(e) => this.notice = Some(e.text(this.lang)),
                 }
                 this.after_git(window, cx);
             });
@@ -717,7 +718,7 @@ impl Workspace {
 }
 
 /// 커밋할 수 있는 파일과 마지막 커밋의 메시지
-fn to_commit(root: &std::path::Path) -> Result<(Vec<git::ChangedFile>, String), String> {
+fn to_commit(root: &std::path::Path) -> Result<(Vec<git::ChangedFile>, String), git::Error> {
     Ok((git::changed(root, "HEAD")?, work::last_message(root)))
 }
 

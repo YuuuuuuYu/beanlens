@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 const MARK: &str = "__BEANLENS_ENV__";
 
 /// 프로그램 맨 앞, 다른 스레드가 없을 때만 부른다.
+#[allow(unsafe_code)]
 pub fn adopt_shell_env() {
     if std::io::stdin().is_terminal() {
         return;

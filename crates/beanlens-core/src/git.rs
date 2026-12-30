@@ -3,6 +3,7 @@
 pub mod history;
 pub mod work;
 
+use crate::text::Lang;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -22,6 +23,56 @@ pub struct ChangedFile {
     /// 프로젝트 폴더 기준 경로
     pub path: String,
     pub status: FileStatus,
+}
+
+/// git을 쓰다 난 문제
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// git을 띄우지 못했거나 말을 주고받다 끊겼다
+    NoGit(String),
+    NotARepository,
+    /// 커밋이 하나도 없다
+    NoCommits,
+    UnknownBase(String),
+    /// 고른 기준과 지금 브랜치가 이어지지 않는다
+    Unrelated(String),
+    BadBranchName(String),
+    /// git이 한 말 그대로
+    Said(String),
+}
+
+impl Error {
+    pub fn text(&self, l: Lang) -> String {
+        match (l, self) {
+            (Lang::Ko, Error::NoGit(e)) => format!("git을 실행할 수 없습니다 ({e})"),
+            (Lang::En, Error::NoGit(e)) => format!("Could not run git ({e})"),
+            (Lang::Ko, Error::NotARepository) => "git 저장소가 아닙니다".into(),
+            (Lang::En, Error::NotARepository) => "Not a git repository".into(),
+            (Lang::Ko, Error::NoCommits) => "아직 커밋이 없습니다".into(),
+            (Lang::En, Error::NoCommits) => "No commits yet".into(),
+            (Lang::Ko, Error::UnknownBase(r)) => format!("기준점 '{r}'을 찾을 수 없습니다"),
+            (Lang::En, Error::UnknownBase(r)) => format!("Cannot find '{r}' to compare with"),
+            (Lang::Ko, Error::Unrelated(r)) => format!("'{r}'과 현재 브랜치 사이에 공통 조상이 없습니다"),
+            (Lang::En, Error::Unrelated(r)) => format!("'{r}' and the current branch have no common ancestor"),
+            (Lang::Ko, Error::BadBranchName(n)) => format!("브랜치 이름으로 쓸 수 없습니다: {n}"),
+            (Lang::En, Error::BadBranchName(n)) => format!("Not a valid branch name: {n}"),
+            (_, Error::Said(s)) => s.clone(),
+        }
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text(Lang::En))
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Error::NoGit(e.to_string())
+    }
 }
 
 thread_local! {
@@ -67,6 +118,8 @@ fn git(root: &Path) -> Command {
         .args(["-c", "core.fsmonitor=false", "-c", "core.quotepath=false", "-c", "core.pager=cat"])
         .args(["-c", "log.showSignature=false"])
         .args(["-c", if cfg!(windows) { "core.hooksPath=NUL" } else { "core.hooksPath=/dev/null" }])
+        // 오류를 글로 알아봐야 하는 때가 있다. 사용자의 언어로 옮긴 글은 알아볼 수 없다.
+        .env("LC_ALL", "C")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null());
@@ -76,36 +129,33 @@ fn git(root: &Path) -> Command {
     c
 }
 
-fn run(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let o = git(root).args(args).output().map_err(|e| format!("git을 실행할 수 없습니다 ({e})"))?;
-    if o.status.success() { Ok(o.stdout) } else { Err(String::from_utf8_lossy(&o.stderr).trim().to_string()) }
+fn run(root: &Path, args: &[&str]) -> Result<Vec<u8>, Error> {
+    let o = git(root).args(args).output()?;
+    if o.status.success() { Ok(o.stdout) } else { Err(Error::Said(String::from_utf8_lossy(&o.stderr).trim().into())) }
 }
 
-fn text(root: &Path, args: &[&str]) -> Result<String, String> {
+fn text(root: &Path, args: &[&str]) -> Result<String, Error> {
     run(root, args).map(|b| String::from_utf8_lossy(&b).trim().to_string())
 }
 
 /// 기준점을 커밋 번호로 바꾼다. `HEAD`가 아니면 현재 커밋과의 공통 조상을 쓴다.
-pub fn base(root: &Path, rev: &str) -> Result<String, String> {
-    text(root, &["rev-parse", "--is-inside-work-tree"]).map_err(|_| "git 저장소가 아닙니다".to_string())?;
+pub fn base(root: &Path, rev: &str) -> Result<String, Error> {
+    text(root, &["rev-parse", "--is-inside-work-tree"]).map_err(|e| match e {
+        Error::Said(_) => Error::NotARepository,
+        e => e,
+    })?;
     // `-`로 시작하는 값이 옵션으로 읽히지 않게 한다.
     let commit =
         |r: &str| text(root, &["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{r}^{{commit}}")]);
-    let c = commit(rev).map_err(|_| {
-        if rev == "HEAD" {
-            "아직 커밋이 없어 비교할 기준이 없습니다".to_string()
-        } else {
-            format!("기준점 '{rev}'을 찾을 수 없습니다")
-        }
-    })?;
+    let c = commit(rev).map_err(|_| if rev == "HEAD" { Error::NoCommits } else { Error::UnknownBase(rev.into()) })?;
     if rev == "HEAD" {
         return Ok(c);
     }
-    text(root, &["merge-base", &c, "HEAD"]).map_err(|_| format!("'{rev}'과 현재 브랜치 사이에 공통 조상이 없습니다"))
+    text(root, &["merge-base", &c, "HEAD"]).map_err(|_| Error::Unrelated(rev.into()))
 }
 
 /// 커밋하지 않은 변경과 추적하지 않는 새 파일까지 포함한다.
-pub fn changed(root: &Path, base: &str) -> Result<Vec<ChangedFile>, String> {
+pub fn changed(root: &Path, base: &str) -> Result<Vec<ChangedFile>, Error> {
     let d = run(
         root,
         &[
@@ -146,7 +196,7 @@ pub fn changed(root: &Path, base: &str) -> Result<Vec<ChangedFile>, String> {
 }
 
 /// 기준점의 파일 내용. 없는 파일은 결과에서 빠진다.
-pub fn contents(root: &Path, base: &str, paths: &[String]) -> Result<HashMap<String, String>, String> {
+pub fn contents(root: &Path, base: &str, paths: &[String]) -> Result<HashMap<String, String>, Error> {
     let mut out = HashMap::new();
     // 줄 단위 규약이라 줄바꿈이 든 경로는 물어볼 수 없다.
     let paths: Vec<&String> = paths.iter().filter(|p| !p.contains('\n')).collect();
@@ -158,22 +208,21 @@ pub fn contents(root: &Path, base: &str, paths: &[String]) -> Result<HashMap<Str
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("git을 실행할 수 없습니다 ({e})"))?;
-    let mut stdin = c.stdin.take().ok_or("git 입력을 열 수 없습니다")?;
-    let mut r = BufReader::new(c.stdout.take().ok_or("git 출력을 열 수 없습니다")?);
+        .spawn()?;
+    let mut stdin = c.stdin.take().ok_or_else(|| Error::NoGit("stdin".into()))?;
+    let mut r = BufReader::new(c.stdout.take().ok_or_else(|| Error::NoGit("stdout".into()))?);
     // 하나씩 묻고 읽어야 양쪽 버퍼가 차서 멈추는 일이 없다.
     for p in paths {
-        writeln!(stdin, "{base}:./{p}").map_err(|e| e.to_string())?;
-        stdin.flush().map_err(|e| e.to_string())?;
+        writeln!(stdin, "{base}:./{p}")?;
+        stdin.flush()?;
         let mut head = String::new();
-        r.read_line(&mut head).map_err(|e| e.to_string())?;
+        r.read_line(&mut head)?;
         let mut w = head.trim_end().rsplitn(3, ' ');
         let size = w.next().and_then(|s| s.parse::<usize>().ok());
         let kind = w.next();
         let Some(size) = size else { continue };
         let mut b = vec![0; size + 1];
-        r.read_exact(&mut b).map_err(|e| e.to_string())?;
+        r.read_exact(&mut b)?;
         b.pop();
         if kind == Some("blob") {
             out.insert(p.clone(), crate::charset::text(b));
@@ -200,7 +249,7 @@ pub fn toplevel(root: &Path) -> Option<PathBuf> {
 }
 
 /// 한 파일의 통합 diff. 추적하지 않는 새 파일은 전체를 추가로 만든다.
-pub fn patch(root: &Path, base: &str, path: &str, context: usize) -> Result<String, String> {
+pub fn patch(root: &Path, base: &str, path: &str, context: usize) -> Result<String, Error> {
     let u = format!("-U{context}");
     let d = run(
         root,
@@ -230,7 +279,7 @@ pub fn patch(root: &Path, base: &str, path: &str, context: usize) -> Result<Stri
 }
 
 /// 작업 폴더의 파일 하나를 기준점의 내용으로 되돌린다. 스테이징한 것은 건드리지 않는다.
-pub fn restore(root: &Path, base: &str, path: &str) -> Result<(), String> {
+pub fn restore(root: &Path, base: &str, path: &str) -> Result<(), Error> {
     run(root, &["--literal-pathspecs", "restore", "--source", base, "--worktree", "--", path]).map(drop)
 }
 

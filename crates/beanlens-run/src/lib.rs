@@ -3,8 +3,6 @@
 //! 작업은 전용 스레드 하나([`worker`])가 가진다. 화면은 [`Supervisor`]로 부탁만 하고 기다리지 않는다. 프로세스를 훑거나
 //! 바쁜 프로그램에 글을 쓰는 동안에도 화면이 멈추지 않는다.
 
-#![deny(unsafe_op_in_unsafe_fn)]
-
 mod agent;
 mod command;
 mod worker;

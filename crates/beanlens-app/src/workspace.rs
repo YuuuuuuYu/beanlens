@@ -497,6 +497,10 @@ impl Workspace {
         if let Some(r) = root {
             this.open_root(r, window, cx);
         }
+        if let Some(f) = crate::crash::last() {
+            let why = this.t("지난번에 오류로 꺼졌습니다. 기록", "beanlens crashed last time. Details");
+            this.notice = Some(format!("{why}: {}", f.display()));
+        }
         this.focus.focus(window, cx);
         this
     }
@@ -1256,7 +1260,7 @@ impl Workspace {
                         this.pending.files.insert(path);
                         this.load(window, cx);
                     }
-                    Err(e) => this.notice = Some(e),
+                    Err(e) => this.notice = Some(e.text(this.lang)),
                 }
                 cx.notify();
             });

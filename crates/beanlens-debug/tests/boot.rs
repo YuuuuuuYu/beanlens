@@ -1,6 +1,7 @@
 //! 진짜 Spring Boot 애플리케이션을 실행하고 디버깅한다.
 //! 의존성을 내려받아야 하므로 `BEANLENS_E2E`가 있을 때만 돈다. CI가 매번 돌린다.
 #![cfg(unix)]
+#![allow(clippy::unwrap_used)]
 
 mod util;
 

@@ -1,4 +1,5 @@
 //! 진짜 톰캣에 웹 애플리케이션을 올려 실행하고 디버깅한다. `BEANLENS_TOMCAT`이 설치 폴더다.
+#![allow(clippy::unwrap_used)]
 
 mod util;
 

@@ -1,6 +1,6 @@
 //! 지난 커밋: 목록, 커밋 하나의 변경, 두 지점의 비교, 줄마다 마지막 커밋. 모두 읽기만 한다.
 
-use super::{FileStatus, run, text};
+use super::{Error, FileStatus, run, text};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -79,7 +79,7 @@ pub struct Scope {
 
 const FORMAT: &str = "--format=%x1e%H%x1f%P%x1f%an%x1f%at%x1f%ad%x1f%D%x1f%s";
 
-pub fn log(root: &Path, scope: &Scope, count: usize) -> Result<Vec<Commit>, String> {
+pub fn log(root: &Path, scope: &Scope, count: usize) -> Result<Vec<Commit>, Error> {
     let n = format!("-n{count}");
     let mut a = vec!["log", &n, FORMAT, "--date=format-local:%Y-%m-%d %H:%M", "--no-color", "--decorate=full"];
     let range = scope.lines.zip(scope.path.as_ref()).map(|((s, e), p)| format!("-L{s},{e}:{p}"));
@@ -103,13 +103,10 @@ pub fn log(root: &Path, scope: &Scope, count: usize) -> Result<Vec<Commit>, Stri
         }
     }
     let out = run(root, &a).map_err(|e| {
-        if e.contains("does not have any commits")
-            || e.contains("ambiguous argument 'HEAD'")
-            || e.contains("bad revision 'HEAD'")
-        {
-            "아직 커밋이 없습니다".to_string()
-        } else {
-            e
+        let none = ["does not have any commits", "ambiguous argument 'HEAD'", "bad revision 'HEAD'"];
+        match e {
+            Error::Said(s) if none.iter().any(|n| s.contains(n)) => Error::NoCommits,
+            e => e,
         }
     })?;
     Ok(parse_log(&String::from_utf8_lossy(&out)))
@@ -198,7 +195,7 @@ fn diff_args<'a>(from: &'a str, to: Option<&'a str>) -> Vec<&'a str> {
 }
 
 /// 두 지점에서 다른 파일. `to`가 없으면 지금 작업 폴더와 견준다.
-pub fn files(root: &Path, from: &str, to: Option<&str>) -> Result<Vec<FileChange>, String> {
+pub fn files(root: &Path, from: &str, to: Option<&str>) -> Result<Vec<FileChange>, Error> {
     let mut a = vec!["diff", "--name-status", "-z"];
     a.extend(diff_args(from, to));
     a.push("--");
@@ -221,7 +218,7 @@ pub fn files(root: &Path, from: &str, to: Option<&str>) -> Result<Vec<FileChange
 }
 
 /// 두 지점의 차이. 너무 크면 앞의 파일들만 담고 참을 함께 돌려준다.
-pub fn compare(root: &Path, from: &str, to: Option<&str>, paths: &[&str]) -> Result<(String, bool), String> {
+pub fn compare(root: &Path, from: &str, to: Option<&str>, paths: &[&str]) -> Result<(String, bool), Error> {
     let mut a = vec!["--literal-pathspecs", "diff", "-U4"];
     a.extend(diff_args(from, to));
     a.push("--");
@@ -256,7 +253,7 @@ impl Blame {
 }
 
 /// 디스크에 있는 파일의 줄마다 마지막 커밋
-pub fn blame(root: &Path, path: &str) -> Result<Blame, String> {
+pub fn blame(root: &Path, path: &str) -> Result<Blame, Error> {
     let out = run(root, &["blame", "--no-textconv", "--porcelain", "--", path])?;
     Ok(parse_blame(&String::from_utf8_lossy(&out)))
 }

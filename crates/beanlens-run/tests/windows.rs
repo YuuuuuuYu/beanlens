@@ -1,5 +1,6 @@
 //! Windows에서만 다른 것: 따옴표, 배치 파일, 끝내기
 #![cfg(windows)]
+#![allow(clippy::unwrap_used)]
 use beanlens_run::*;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

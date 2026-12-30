@@ -1,4 +1,5 @@
 //! 히스토리와 커밋: 진짜 git 저장소를 만들어 확인한다.
+#![allow(clippy::unwrap_used)]
 
 use beanlens_core::git::history::{self, Ref, Scope};
 use beanlens_core::git::work::{self, CommitPlan, Pull};
@@ -59,7 +60,7 @@ fn subjects(c: &[history::Commit]) -> Vec<&str> {
 #[test]
 fn log_follows_files_and_lines() {
     let r = Repo::new();
-    assert_eq!(history::log(&r.1, &Scope::default(), 10), Err("아직 커밋이 없습니다".into()));
+    assert_eq!(history::log(&r.1, &Scope::default(), 10), Err(beanlens_core::git::Error::NoCommits));
     r.put("a/Old.java", "class A {\n  int x() {\n    return 1;\n  }\n  int y() {\n    return 1;\n  }\n}\n");
     r.put("b.txt", "1\n");
     let first = r.commit("처음 | 넣음");

@@ -12,3 +12,6 @@ repository.workspace = true
 beanlens-core.workspace = true
 beanlens-run.workspace = true
 tempfile = "3"
+
+[lints]
+workspace = true

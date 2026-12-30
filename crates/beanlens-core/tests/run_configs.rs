@@ -1,4 +1,5 @@
 //! IntelliJ·Eclipse 실행 구성을 읽고 명령으로 푸는 과정
+#![allow(clippy::unwrap_used)]
 
 use beanlens_core::index::Index;
 use beanlens_core::project::Project;

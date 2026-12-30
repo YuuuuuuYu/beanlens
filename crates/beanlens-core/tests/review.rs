@@ -1,6 +1,9 @@
+#![allow(clippy::unwrap_used)]
+use beanlens_core::git;
 use beanlens_core::index::Index;
 use beanlens_core::project::Project;
 use beanlens_core::review::{ChangeKind, Detail, Hint, OtherReason, Review, Status, review};
+use beanlens_core::text::Lang;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -60,7 +63,7 @@ impl Repo {
         self.review_from("HEAD").unwrap()
     }
 
-    fn review_from(&self, base: &str) -> Result<Review, String> {
+    fn review_from(&self, base: &str) -> Result<Review, git::Error> {
         let p = Project::open(&self.sub).unwrap();
         review(&p, &Index::build(&p), base, None)
     }
@@ -301,11 +304,18 @@ fn project_in_subdirectory() {
 #[test]
 fn clear_errors() {
     let r = Repo::new();
-    assert!(r.review_from("no-such").unwrap_err().contains("no-such"));
+    assert_eq!(r.review_from("no-such").unwrap_err(), git::Error::UnknownBase("no-such".into()));
     assert!(r.review_from("--output=/tmp/x").is_err());
     let d = tempfile::tempdir().unwrap();
     let p = Project::open(d.path()).unwrap();
-    assert!(review(&p, &Index::build(&p), "HEAD", None).is_err());
+    let e = review(&p, &Index::build(&p), "HEAD", None).unwrap_err();
+    assert_eq!(e, git::Error::NotARepository);
+    assert_eq!(
+        (e.text(Lang::Ko).as_str(), e.text(Lang::En).as_str()),
+        ("git 저장소가 아닙니다", "Not a git repository")
+    );
+    assert!(std::process::Command::new("git").arg("init").arg("-q").current_dir(&p.root).status().unwrap().success());
+    assert_eq!(review(&p, &Index::build(&p), "HEAD", None).unwrap_err(), git::Error::NoCommits);
 }
 
 #[test]

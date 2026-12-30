@@ -815,11 +815,9 @@ impl Workspace {
                 Some(&about),
                 cx,
             ))
-            .child(
-                v_flex().px_5().pb_4().gap_2().child(Input::new(&s.name)).children(
-                    s.error.clone().map(|e| div().text_size(px(12.)).text_color(Tone::Red.color(cx)).child(e)),
-                ),
-            )
+            .child(v_flex().px_5().pb_4().gap_2().child(Input::new(&s.name)).children(
+                s.error.as_ref().map(|e| div().text_size(px(12.)).text_color(Tone::Red.color(cx)).child(e.text(l))),
+            ))
             .child(
                 self.sheet_foot(cx).child(div().flex_1()).child(self.later(l.pick("취소", "Cancel"), cx)).child(
                     Button::new("branch-create")
